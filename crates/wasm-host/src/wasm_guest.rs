@@ -58,8 +58,8 @@ impl WasmGuest {
     /// Load and instantiate a guest from in-memory wasm bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GuestError> {
         let engine = Engine::default();
-        let module = Module::new(&engine, bytes)
-            .map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
+        let module =
+            Module::new(&engine, bytes).map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
         Self::from_module(&engine, &module)
     }
 
@@ -72,8 +72,9 @@ impl WasmGuest {
                 |mut caller: Caller<'_, GuestState>, ptr: i64, len: i64| {
                     // Read the log line the guest pointed at, then record it.
                     let mut buf = vec![0u8; len.max(0) as usize];
-                    if let Some(memory) =
-                        caller.get_export(MEMORY_EXPORT).and_then(|e| e.into_memory())
+                    if let Some(memory) = caller
+                        .get_export(MEMORY_EXPORT)
+                        .and_then(|e| e.into_memory())
                     {
                         let _ = memory.read(&caller, ptr.max(0) as usize, &mut buf);
                     }
@@ -95,7 +96,11 @@ impl WasmGuest {
         let step = instance
             .get_func(&mut store, STEP_EXPORT)
             .ok_or(GuestError::MissingExport(STEP_EXPORT))?;
-        Ok(Self { store, memory, step })
+        Ok(Self {
+            store,
+            memory,
+            step,
+        })
     }
 
     /// Ensure guest linear memory is at least `needed` bytes, growing it if
@@ -118,14 +123,15 @@ impl WasmGuest {
 }
 
 impl Guest for WasmGuest {
-    fn step(&mut self, snapshot_json: &str, events_json: &str)
-        -> Result<Vec<Command>, GuestError>
-    {
+    fn step(&mut self, snapshot_json: &str, events_json: &str) -> Result<Vec<Command>, GuestError> {
         // Build the step input wrapper the guest expects:
         //   {"snapshot": <Snapshot json>, "events": [<Event json>, ...]}
         // Both inputs are already serialized JSON, so splicing them in is
         // valid without re-parsing.
-        let input = format!(r#"{{"snapshot":{},"events":{}}}"#, snapshot_json, events_json);
+        let input = format!(
+            r#"{{"snapshot":{},"events":{}}}"#,
+            snapshot_json, events_json
+        );
         let input_bytes = input.as_bytes();
 
         self.ensure_memory(INPUT_BASE + input_bytes.len())?;
@@ -166,8 +172,8 @@ impl Guest for WasmGuest {
         self.memory
             .read(&self.store, ptr, &mut buf)
             .map_err(|e| GuestError::MemoryAccess(e.to_string()))?;
-        let commands: Vec<Command> = serde_json::from_slice(&buf)
-            .map_err(|e| GuestError::BadJson(e.to_string()))?;
+        let commands: Vec<Command> =
+            serde_json::from_slice(&buf).map_err(|e| GuestError::BadJson(e.to_string()))?;
         Ok(commands)
     }
 

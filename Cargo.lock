@@ -254,6 +254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcana-foundry-mile"
+version = "0.1.0"
+dependencies = [
+ "arcana-project",
+ "foundry_mile",
+]
+
+[[package]]
 name = "arcana-gameplay-sdk"
 version = "0.1.0"
 dependencies = [

@@ -118,10 +118,16 @@ mod tests {
         // The table must be a plain C aggregate: two u32s followed by five
         // optional C function pointers, with no padding surprises beyond the
         // pointer alignment the C compiler applies.
-        assert_eq!(std::mem::size_of::<ArcanaPluginEntry>() % std::mem::align_of::<usize>(), 0);
+        assert_eq!(
+            std::mem::size_of::<ArcanaPluginEntry>() % std::mem::align_of::<usize>(),
+            0
+        );
         let entry = ArcanaPluginEntry::new(None, None, None, None, None);
         assert_eq!(entry.abi_version, ABI_VERSION);
-        assert_eq!(entry.struct_size, std::mem::size_of::<ArcanaPluginEntry>() as u32);
+        assert_eq!(
+            entry.struct_size,
+            std::mem::size_of::<ArcanaPluginEntry>() as u32
+        );
     }
 
     #[test]

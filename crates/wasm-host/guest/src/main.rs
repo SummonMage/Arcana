@@ -112,9 +112,8 @@ static mut OUTPUT: Vec<u8> = Vec::new();
 #[allow(static_mut_refs)]
 pub extern "C" fn arcana_step(input_ptr: i64, input_len: i64) -> i64 {
     // Read the step input the host wrote into our linear memory.
-    let input_bytes: &[u8] = unsafe {
-        std::slice::from_raw_parts(input_ptr as *const u8, input_len.max(0) as usize)
-    };
+    let input_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(input_ptr as *const u8, input_len.max(0) as usize) };
     let parsed: StepInput = match serde_json::from_slice(input_bytes) {
         Ok(p) => p,
         Err(_) => return 0, // signal an empty batch on malformed input
@@ -153,9 +152,7 @@ mod tests {
     #[test]
     fn echo_guest_emits_one_score_per_event() {
         let events = vec![
-            Event::Spawned {
-                key: "a".into(),
-            },
+            Event::Spawned { key: "a".into() },
             Event::Note {
                 message: "hi".into(),
             },
@@ -163,8 +160,12 @@ mod tests {
         let snap = Snapshot::default();
         let cmds = EchoGuest.step(&snap, &events);
         assert_eq!(cmds.len(), 2);
-        assert!(matches!(&cmds[0], Command::Score { rule, points } if rule == "echo_spawned" && *points == 0));
-        assert!(matches!(&cmds[1], Command::Score { rule, points } if rule == "echo_note" && *points == 1));
+        assert!(
+            matches!(&cmds[0], Command::Score { rule, points } if rule == "echo_spawned" && *points == 0)
+        );
+        assert!(
+            matches!(&cmds[1], Command::Score { rule, points } if rule == "echo_note" && *points == 1)
+        );
         let _ = json!(null);
     }
 }

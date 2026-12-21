@@ -70,7 +70,11 @@ pub trait InferenceProvider: Send + Sync {
     fn capabilities(&self) -> Vec<Capability>;
 
     /// Submit a job; returns its id. Never blocks on the model.
-    fn submit(&self, capability: Capability, request: serde_json::Value) -> Result<String, InferenceError>;
+    fn submit(
+        &self,
+        capability: Capability,
+        request: serde_json::Value,
+    ) -> Result<String, InferenceError>;
 
     /// Poll a job's current state.
     fn state(&self, job_id: &str) -> Result<JobState, InferenceError>;

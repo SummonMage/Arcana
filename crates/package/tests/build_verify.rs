@@ -72,9 +72,21 @@ fn fixture() -> (PathBuf, PathBuf) {
     // Build input.
     let input = ReleaseInput {
         name: "driving-demo".into(),
-        version: Version { major: 0, minor: 1, patch: 0 },
-        engine: Version { major: 0, minor: 1, patch: 0 },
-        format_version: Version { major: 0, minor: 1, patch: 0 },
+        version: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        engine: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        format_version: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
         entry_scene: "scenes/main.scene.json".into(),
         guest_profile: GuestProfile::Native,
         assets: vec![ReleaseAsset {
@@ -182,10 +194,9 @@ fn build_rejects_digest_mismatch() {
 #[test]
 fn build_rejects_unknown_record() {
     let (package_dir, objects_root) = fixture();
-    let mut input: ReleaseInput = toml::from_str(
-        &fs::read_to_string(package_dir.join("release.toml")).expect("read input"),
-    )
-    .expect("parse input");
+    let mut input: ReleaseInput =
+        toml::from_str(&fs::read_to_string(package_dir.join("release.toml")).expect("read input"))
+            .expect("parse input");
     input.assets[0].id = "vehicles/unknown".into();
     fs::write(
         package_dir.join("release.toml"),

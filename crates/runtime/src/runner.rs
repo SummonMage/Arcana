@@ -104,7 +104,9 @@ impl HeadlessRunner {
             entities_spawned: stats.entities_spawned,
             skipped_components: stats.skipped_components,
             skipped_kinds: stats.skipped_kinds,
-            load_errors: loaded.map(|loaded| loaded.errors.clone()).unwrap_or_default(),
+            load_errors: loaded
+                .map(|loaded| loaded.errors.clone())
+                .unwrap_or_default(),
         }
     }
 }

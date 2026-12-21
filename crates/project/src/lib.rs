@@ -252,7 +252,10 @@ pub fn validate_race(race: &Race, scene: &Scene) -> Report {
         if !entities.contains(checkpoint.0.as_str()) {
             report.push(
                 Some(&format!("checkpoints[{i}]")),
-                format!("checkpoint {:?} does not match a scene entity", checkpoint.0),
+                format!(
+                    "checkpoint {:?} does not match a scene entity",
+                    checkpoint.0
+                ),
             );
         }
         if !seen.insert(checkpoint.0.clone()) {
@@ -338,7 +341,8 @@ impl RaceEditor {
         edit(&mut candidate);
         let report = validate_race(&candidate, &self.scene);
         if report.is_valid() {
-            self.undo_stack.push(std::mem::replace(&mut self.current, candidate));
+            self.undo_stack
+                .push(std::mem::replace(&mut self.current, candidate));
             Ok(())
         } else {
             Err(report.issues)
@@ -537,8 +541,16 @@ mod tests {
     fn manifest_roundtrip() {
         let m = Manifest {
             project: ProjectId("driving-demo".into()),
-            format: Version { major: 0, minor: 1, patch: 0 },
-            engine: Version { major: 0, minor: 1, patch: 0 },
+            format: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            engine: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
             entry_scene: "scenes/main.scene.json".into(),
             bevy: Some("0.15.3".into()),
             license: Some("MIT".into()),
@@ -563,7 +575,10 @@ mod tests {
                 Entity {
                     id: EntityId("a".into()),
                     prefab: None,
-                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                    components: vec![Component {
+                        kind: "Transform".into(),
+                        data: serde_json::json!({}),
+                    }],
                 },
                 Entity {
                     id: EntityId("a".into()),
@@ -585,17 +600,26 @@ mod tests {
                 Entity {
                     id: EntityId("start".into()),
                     prefab: None,
-                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                    components: vec![Component {
+                        kind: "Transform".into(),
+                        data: serde_json::json!({}),
+                    }],
                 },
                 Entity {
                     id: EntityId("gate-1".into()),
                     prefab: None,
-                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                    components: vec![Component {
+                        kind: "Transform".into(),
+                        data: serde_json::json!({}),
+                    }],
                 },
                 Entity {
                     id: EntityId("gate-2".into()),
                     prefab: None,
-                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                    components: vec![Component {
+                        kind: "Transform".into(),
+                        data: serde_json::json!({}),
+                    }],
                 },
             ],
         }
@@ -644,7 +668,11 @@ mod tests {
         };
         let report = validate_race(&race, &scene);
         assert!(!report.is_valid());
-        assert_eq!(report.issues.len(), 1, "only the unknown checkpoint is flagged");
+        assert_eq!(
+            report.issues.len(),
+            1,
+            "only the unknown checkpoint is flagged"
+        );
         assert!(report.issues[0].message.contains("nowhere"));
     }
 
@@ -657,7 +685,10 @@ mod tests {
         };
         let report = validate_race(&race, &scene);
         assert!(!report.is_valid());
-        assert!(report.issues.iter().any(|i| i.message.contains("duplicate")));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.message.contains("duplicate")));
     }
 
     #[test]
@@ -669,7 +700,10 @@ mod tests {
         };
         let report = validate_race(&race, &scene);
         assert!(!report.is_valid());
-        assert!(report.issues.iter().any(|i| i.path.as_deref() == Some("time_limit_ms")));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.path.as_deref() == Some("time_limit_ms")));
     }
 
     #[test]
@@ -701,7 +735,11 @@ mod tests {
         // Undo reverts to the original race.
         let reverted = editor.undo().expect("there is an edit to undo");
         assert_eq!(reverted, original, "undo returns the race it reverts to");
-        assert_eq!(editor.race(), &original, "the editor holds the original race again");
+        assert_eq!(
+            editor.race(),
+            &original,
+            "the editor holds the original race again"
+        );
         assert!(!editor.can_undo());
     }
 
@@ -721,7 +759,10 @@ mod tests {
         // The running race is unchanged, and the rejected edit is invisible to undo.
         assert_eq!(editor.race(), &original);
         assert!(!editor.can_undo());
-        assert!(editor.undo().is_none(), "a rejected edit leaves nothing to undo");
+        assert!(
+            editor.undo().is_none(),
+            "a rejected edit leaves nothing to undo"
+        );
     }
 
     #[test]
@@ -729,21 +770,37 @@ mod tests {
         let scene = checkpoint_scene();
         let mut editor = RaceEditor::new(scene, Race::default());
 
-        editor.apply(|race| race.time_limit_ms = Some(1000)).unwrap();
-        editor.apply(|race| race.behaviors.push("traffic".into())).unwrap();
-        editor.apply(|race| race.checkpoints.push(EntityId("gate-1".into()))).unwrap();
+        editor
+            .apply(|race| race.time_limit_ms = Some(1000))
+            .unwrap();
+        editor
+            .apply(|race| race.behaviors.push("traffic".into()))
+            .unwrap();
+        editor
+            .apply(|race| race.checkpoints.push(EntityId("gate-1".into())))
+            .unwrap();
         assert_eq!(editor.race().time_limit_ms, Some(1000));
 
         // Undo reverts in reverse order: the checkpoint edit first, then the
         // behavior edit, then the time-limit edit.
         editor.undo();
-        assert!(editor.race().checkpoints.is_empty(), "the checkpoint edit is undone first");
+        assert!(
+            editor.race().checkpoints.is_empty(),
+            "the checkpoint edit is undone first"
+        );
         assert_eq!(editor.race().time_limit_ms, Some(1000));
         editor.undo();
-        assert!(editor.race().behaviors.is_empty(), "the behavior edit is undone next");
+        assert!(
+            editor.race().behaviors.is_empty(),
+            "the behavior edit is undone next"
+        );
         assert_eq!(editor.race().time_limit_ms, Some(1000));
         editor.undo();
-        assert_eq!(editor.race().time_limit_ms, None, "the time-limit edit is undone last");
+        assert_eq!(
+            editor.race().time_limit_ms,
+            None,
+            "the time-limit edit is undone last"
+        );
         assert!(!editor.can_undo());
     }
 
@@ -787,7 +844,10 @@ mod tests {
         };
         let mut extended = race.clone();
         extended.checkpoints.push(EntityId("gate-2".into()));
-        assert!(edit_preserves_progress(&race, &extended), "appending preserves progress");
+        assert!(
+            edit_preserves_progress(&race, &extended),
+            "appending preserves progress"
+        );
     }
 
     #[test]
@@ -800,16 +860,25 @@ mod tests {
         // Reordering.
         let mut reordered = race.clone();
         reordered.checkpoints.reverse();
-        assert!(!edit_preserves_progress(&race, &reordered), "reordering restarts");
+        assert!(
+            !edit_preserves_progress(&race, &reordered),
+            "reordering restarts"
+        );
 
         // Removing.
         let mut shortened = race.clone();
         shortened.checkpoints.pop();
-        assert!(!edit_preserves_progress(&race, &shortened), "removing restarts");
+        assert!(
+            !edit_preserves_progress(&race, &shortened),
+            "removing restarts"
+        );
 
         // Replacing a checkpoint.
         let mut replaced = race.clone();
         replaced.checkpoints[1] = EntityId("gate-9".into());
-        assert!(!edit_preserves_progress(&race, &replaced), "replacing restarts");
+        assert!(
+            !edit_preserves_progress(&race, &replaced),
+            "replacing restarts"
+        );
     }
 }

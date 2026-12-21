@@ -41,8 +41,7 @@ pub trait Guest {
     /// `snapshot_json` is a serialized [`Snapshot`]; `events_json` is a
     /// serialized `Vec<[Event]>`. The returned [`Command`]s are validated
     /// against the host's [`GuestLimits`](arcana_gameplay_sdk::GuestLimits).
-    fn step(&mut self, snapshot_json: &str, events_json: &str)
-        -> Result<Vec<Command>, GuestError>;
+    fn step(&mut self, snapshot_json: &str, events_json: &str) -> Result<Vec<Command>, GuestError>;
 
     /// Log messages the guest emitted since the last drain.
     ///
@@ -106,9 +105,7 @@ impl ScriptedGuest {
 }
 
 impl Guest for ScriptedGuest {
-    fn step(&mut self, snapshot_json: &str, events_json: &str)
-        -> Result<Vec<Command>, GuestError>
-    {
+    fn step(&mut self, snapshot_json: &str, events_json: &str) -> Result<Vec<Command>, GuestError> {
         let snapshot: Snapshot = serde_json::from_str(snapshot_json)
             .map_err(|e| GuestError::BadSnapshotJson(e.to_string()))?;
         let events: Vec<Event> = serde_json::from_str(events_json)

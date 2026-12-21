@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use arcana_native_loader::{run_scoring, ABI_VERSION, NativePlugin};
+use arcana_native_loader::{run_scoring, NativePlugin, ABI_VERSION};
 
 fn main() {
     let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
@@ -25,7 +25,11 @@ fn main() {
     // and the ABI version the host accepted before any plugin logic ran.
     println!("plugin:        {}", plugin.path().display());
     println!("plugin hash:   {}", plugin.file_hash());
-    println!("abi version:   {} (host accepts {})", plugin.entry().abi_version, ABI_VERSION);
+    println!(
+        "abi version:   {} (host accepts {})",
+        plugin.entry().abi_version,
+        ABI_VERSION
+    );
 
     // Run the fixed workload and record what the plugin produced.
     let baseline = run_scoring(&plugin, 1).expect("the scoring workload runs");
@@ -42,7 +46,10 @@ fn main() {
     let json = serde_json::to_string_pretty(&baseline).expect("the baseline serializes");
     std::fs::write(dir.join("scoring.json"), json).expect("the fixture writes");
     println!();
-    println!("recorded baseline to {}", dir.join("scoring.json").display());
+    println!(
+        "recorded baseline to {}",
+        dir.join("scoring.json").display()
+    );
 }
 
 /// Locate the sample scoring plugin's dynamic library.

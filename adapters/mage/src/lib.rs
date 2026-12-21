@@ -46,34 +46,36 @@ struct MageJob {
 /// concatenates the streamed text into `{"text": ...}`. It clones the engine
 /// per call so a provider can serve many concurrent jobs.
 fn mage_drive(mage: Mage) -> Drive {
-    Arc::new(move |request: &serde_json::Value| -> Result<serde_json::Value, String> {
-        let prompt = request
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "request is missing a string `prompt` field".to_string())?
-            .to_string();
+    Arc::new(
+        move |request: &serde_json::Value| -> Result<serde_json::Value, String> {
+            let prompt = request
+                .get("prompt")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "request is missing a string `prompt` field".to_string())?
+                .to_string();
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
 
-        let mage = mage.clone();
-        runtime.block_on(async move {
-            let mut session = mage.new_session();
-            let mut turn = session.send(prompt).map_err(|e| e.to_string())?;
-            let mut text = String::new();
-            while let Some(event) = turn.recv().await {
-                match event {
-                    Event::Text(chunk) => text.push_str(&chunk),
-                    Event::Error(message) => return Err(message),
-                    Event::Done { .. } => break,
-                    _ => {}
+            let mage = mage.clone();
+            runtime.block_on(async move {
+                let mut session = mage.new_session();
+                let mut turn = session.send(prompt).map_err(|e| e.to_string())?;
+                let mut text = String::new();
+                while let Some(event) = turn.recv().await {
+                    match event {
+                        Event::Text(chunk) => text.push_str(&chunk),
+                        Event::Error(message) => return Err(message),
+                        Event::Done { .. } => break,
+                        _ => {}
+                    }
                 }
-            }
-            Ok(serde_json::json!({ "text": text }))
-        })
-    })
+                Ok(serde_json::json!({ "text": text }))
+            })
+        },
+    )
 }
 
 /// An [`InferenceProvider`] backed by a [`mage_core::Mage`] engine.
@@ -145,10 +147,7 @@ impl MageInferenceProvider {
     ///
     /// Used by tests (and any caller that wants to supply its own inference
     /// backend) to exercise the job lifecycle without a live model.
-    pub fn with_drive(
-        capabilities: impl IntoIterator<Item = Capability>,
-        drive: Drive,
-    ) -> Self {
+    pub fn with_drive(capabilities: impl IntoIterator<Item = Capability>, drive: Drive) -> Self {
         Self {
             state: Arc::new(Mutex::new(ProviderState {
                 queue: JobQueue::default(),
@@ -180,9 +179,13 @@ impl InferenceProvider for MageInferenceProvider {
         let job_id = {
             let mut state = self.lock();
             let job_id = state.queue.next_id("mage");
-            state
-                .jobs
-                .insert(job_id.clone(), MageJob { cancelled: false, outcome: None });
+            state.jobs.insert(
+                job_id.clone(),
+                MageJob {
+                    cancelled: false,
+                    outcome: None,
+                },
+            );
             job_id
         };
 
@@ -217,7 +220,9 @@ impl InferenceProvider for MageInferenceProvider {
         match &job.outcome {
             None => Ok(JobState::Running),
             Some(Ok(_)) => Ok(JobState::Succeeded),
-            Some(Err(reason)) => Ok(JobState::Failed { reason: reason.clone() }),
+            Some(Err(reason)) => Ok(JobState::Failed {
+                reason: reason.clone(),
+            }),
         }
     }
 
@@ -299,7 +304,10 @@ mod tests {
         let err = provider
             .submit(Capability::Image, json!({}))
             .expect_err("image is not declared");
-        assert!(matches!(err, InferenceError::CapabilityUnavailable(Capability::Image)));
+        assert!(matches!(
+            err,
+            InferenceError::CapabilityUnavailable(Capability::Image)
+        ));
     }
 
     #[test]
@@ -321,14 +329,16 @@ mod tests {
     fn drive_error_fails_the_job() {
         let provider = MageInferenceProvider::with_drive(
             [Capability::Text],
-            Arc::new(|_| -> Result<serde_json::Value, String> {
-                Err("model offline".to_string())
-            }),
+            Arc::new(|_| -> Result<serde_json::Value, String> { Err("model offline".to_string()) }),
         );
-        let job = provider.submit(Capability::Text, json!({})).expect("submit");
+        let job = provider
+            .submit(Capability::Text, json!({}))
+            .expect("submit");
         assert_eq!(
             await_terminal(&provider, &job),
-            JobState::Failed { reason: "model offline".to_string() }
+            JobState::Failed {
+                reason: "model offline".to_string()
+            }
         );
         let err = provider.result(&job).expect_err("failed job has no result");
         assert!(
@@ -341,7 +351,9 @@ mod tests {
     fn cancel_marks_job_cancelled() {
         let provider =
             MageInferenceProvider::with_drive([Capability::Text], instant_drive(json!({})));
-        let job = provider.submit(Capability::Text, json!({})).expect("submit");
+        let job = provider
+            .submit(Capability::Text, json!({}))
+            .expect("submit");
         provider.cancel(&job).expect("cancel");
         assert_eq!(provider.state(&job).expect("state"), JobState::Cancelled);
     }
@@ -368,14 +380,19 @@ mod tests {
     fn request_is_passed_to_the_drive() {
         let provider = MageInferenceProvider::with_drive(
             [Capability::Text],
-            Arc::new(|request: &serde_json::Value| -> Result<serde_json::Value, String> {
-                Ok(json!({ "text": request["prompt"].as_str().unwrap_or_default() }))
-            }),
+            Arc::new(
+                |request: &serde_json::Value| -> Result<serde_json::Value, String> {
+                    Ok(json!({ "text": request["prompt"].as_str().unwrap_or_default() }))
+                },
+            ),
         );
         let job = provider
             .submit(Capability::Text, json!({ "prompt": "hello" }))
             .expect("submit");
         assert_eq!(await_terminal(&provider, &job), JobState::Succeeded);
-        assert_eq!(provider.result(&job).expect("result").output["text"], "hello");
+        assert_eq!(
+            provider.result(&job).expect("result").output["text"],
+            "hello"
+        );
     }
 }

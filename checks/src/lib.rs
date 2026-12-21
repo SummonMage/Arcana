@@ -10,7 +10,7 @@
 //! The headless record covers simulated time and race state; frame times and
 //! memory belong to a desktop app run and are recorded there.
 
-use foundry_mile::{traffic, Car, COURSE, Input};
+use foundry_mile::{traffic, Car, Input, COURSE};
 use serde::{Deserialize, Serialize};
 
 /// A captured traffic pose: the deterministic state of one civilian vehicle.
@@ -252,7 +252,11 @@ impl Autopilot {
         }
         let delta = (target - car.position()).to_angle() - car.angle;
         let delta = delta.sin().atan2(delta.cos());
-        let steer = if delta.abs() < 0.05 { 0 } else { delta.signum() as i8 };
+        let steer = if delta.abs() < 0.05 {
+            0
+        } else {
+            delta.signum() as i8
+        };
         let throttle = if car.speed < 8. { 1 } else { 0 };
         [steer, throttle]
     }
@@ -286,9 +290,10 @@ fn step(car: &mut Car, input: &[i8; 2], tick_ms: u64, tick: u64, outcome: &mut O
         });
     }
     if tick.is_multiple_of(RACE_TELEMETRY_EVERY) {
-        outcome
-            .telemetry
-            .push(TelemetrySample { tick, speed: car.speed });
+        outcome.telemetry.push(TelemetrySample {
+            tick,
+            speed: car.speed,
+        });
     }
     if car.laps > 0 && outcome.finish_tick.is_none() {
         outcome.finish_tick = Some(tick);
@@ -340,7 +345,13 @@ pub fn replay_race(recorded: &RaceRecord) -> RaceRecord {
     let mut car = Car::new(1);
     let mut outcome = Outcome::default();
     for (index, input) in recorded.inputs.iter().enumerate() {
-        step(&mut car, input, recorded.tick_ms, index as u64 + 1, &mut outcome);
+        step(
+            &mut car,
+            input,
+            recorded.tick_ms,
+            index as u64 + 1,
+            &mut outcome,
+        );
         if outcome.finish_tick.is_some() {
             break;
         }
@@ -365,7 +376,10 @@ mod tests {
         let first = capture_traffic(12_345, &players);
         let second = capture_traffic(12_345, &players);
         assert_eq!(first, second, "sampling the same snapshot twice must agree");
-        assert!(!first.poses.is_empty(), "the workload should contain traffic");
+        assert!(
+            !first.poses.is_empty(),
+            "the workload should contain traffic"
+        );
     }
 
     #[test]
@@ -381,28 +395,63 @@ mod tests {
         let players = vec![Car::new(0)];
         let recorded = capture_drive(0, 1_000, 12, &players);
         let replayed = capture_drive(0, 1_000, 12, &players);
-        assert_eq!(recorded, replayed, "a replayed drive must match pose-for-pose");
+        assert_eq!(
+            recorded, replayed,
+            "a replayed drive must match pose-for-pose"
+        );
         assert_eq!(recorded.samples.len(), 12, "every tick is captured");
         let times: Vec<u64> = recorded.samples.iter().map(|s| s.time_ms).collect();
-        assert_eq!(times.first(), Some(&0), "the drive starts at the recorded start");
-        assert!(times.windows(2).all(|w| w[1] > w[0]), "the clock advances monotonically");
+        assert_eq!(
+            times.first(),
+            Some(&0),
+            "the drive starts at the recorded start"
+        );
+        assert!(
+            times.windows(2).all(|w| w[1] > w[0]),
+            "the clock advances monotonically"
+        );
     }
 
     #[test]
     fn race_replay_reproduces_the_sequence() {
         let recorded = record_race(RACE_TICK_MS, 7_000);
-        assert_eq!(recorded, record_race(RACE_TICK_MS, 7_000), "the same drive records identically");
+        assert_eq!(
+            recorded,
+            record_race(RACE_TICK_MS, 7_000),
+            "the same drive records identically"
+        );
         let replayed = replay_race(&recorded);
-        assert_eq!(replayed, recorded, "replaying the fixed script reproduces the record");
+        assert_eq!(
+            replayed, recorded,
+            "replaying the fixed script reproduces the record"
+        );
 
-        let finish = recorded.finish_tick.expect("the autopilot completes the lap");
-        assert_eq!(recorded.final_state.laps, 1, "the recorded drive completes one lap");
+        let finish = recorded
+            .finish_tick
+            .expect("the autopilot completes the lap");
+        assert_eq!(
+            recorded.final_state.laps, 1,
+            "the recorded drive completes one lap"
+        );
         assert!(recorded.final_state.best_ms > 0, "the lap time is recorded");
-        assert!(recorded.checkpoints.len() >= COURSE.len(), "every gate is crossed");
+        assert!(
+            recorded.checkpoints.len() >= COURSE.len(),
+            "every gate is crossed"
+        );
         let ticks: Vec<u64> = recorded.checkpoints.iter().map(|c| c.tick).collect();
-        assert!(ticks.windows(2).all(|w| w[1] > w[0]), "checkpoints advance with the clock");
-        assert_eq!(ticks.last(), Some(&finish), "the last checkpoint is the finish");
-        assert!(!recorded.telemetry.is_empty(), "the drive leaves a telemetry profile");
+        assert!(
+            ticks.windows(2).all(|w| w[1] > w[0]),
+            "checkpoints advance with the clock"
+        );
+        assert_eq!(
+            ticks.last(),
+            Some(&finish),
+            "the last checkpoint is the finish"
+        );
+        assert!(
+            !recorded.telemetry.is_empty(),
+            "the drive leaves a telemetry profile"
+        );
     }
 
     /// Load the committed baseline fixture.
@@ -436,15 +485,30 @@ mod tests {
     #[test]
     fn committed_baseline_records_its_environment() {
         let baseline = load_baseline();
-        assert_eq!(baseline.meta.tick_ms, RACE_TICK_MS, "the tick rate is recorded");
-        assert!(!baseline.meta.toolchain.is_empty(), "the toolchain is recorded");
-        assert!(!baseline.meta.hardware.is_empty(), "the hardware is recorded");
+        assert_eq!(
+            baseline.meta.tick_ms, RACE_TICK_MS,
+            "the tick rate is recorded"
+        );
+        assert!(
+            !baseline.meta.toolchain.is_empty(),
+            "the toolchain is recorded"
+        );
+        assert!(
+            !baseline.meta.hardware.is_empty(),
+            "the hardware is recorded"
+        );
         assert!(
             baseline.meta.lockfile.starts_with("fnv1a64:"),
             "the lockfile hash is recorded: {}",
             baseline.meta.lockfile
         );
-        assert_eq!(baseline.meta.seed, None, "the deterministic drive records no seed");
-        assert_eq!(baseline.meta.rendering, None, "the headless drive records no rendering");
+        assert_eq!(
+            baseline.meta.seed, None,
+            "the deterministic drive records no seed"
+        );
+        assert_eq!(
+            baseline.meta.rendering, None,
+            "the headless drive records no rendering"
+        );
     }
 }

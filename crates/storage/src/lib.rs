@@ -28,7 +28,9 @@ impl Digest {
 
     /// Validate that a string is a 64-char lowercase hex SHA-256.
     pub fn is_valid_hex(s: &str) -> bool {
-        s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        s.len() == 64
+            && s.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     }
 }
 

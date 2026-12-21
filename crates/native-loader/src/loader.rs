@@ -83,16 +83,17 @@ impl NativePlugin {
         let path = path.as_ref().to_path_buf();
         // SAFETY: opening a dynamic library by path; the library is owned by
         // the returned `NativePlugin` and stays loaded for its lifetime.
-        let library = unsafe { Library::new(&path) }
-            .map_err(|error| PluginError::Load { path: path.clone(), message: error.to_string() })?;
+        let library = unsafe { Library::new(&path) }.map_err(|error| PluginError::Load {
+            path: path.clone(),
+            message: error.to_string(),
+        })?;
         let file_hash = hash_file(&path)?;
 
         // SAFETY: `arcana_plugin_entry` is a C function exported by the
         // library; resolving a symbol by name is safe while the library lives.
-        let entry_fn: Symbol<unsafe extern "C" fn() -> *const ArcanaPluginEntry> = unsafe {
-            library.get(ENTRY_SYMBOL)
-        }
-        .map_err(|error| PluginError::MissingEntry(error.to_string()))?;
+        let entry_fn: Symbol<unsafe extern "C" fn() -> *const ArcanaPluginEntry> =
+            unsafe { library.get(ENTRY_SYMBOL) }
+                .map_err(|error| PluginError::MissingEntry(error.to_string()))?;
 
         // SAFETY: the symbol returns a pointer to a static entry table that
         // lives as long as the library; dereferencing it once to copy the
@@ -182,11 +183,20 @@ impl NativePlugin {
     /// entry, [`PluginError::NegativeLength`] when it returns a negative
     /// length, or [`PluginError::Callback`] on failure.
     pub fn tick(&self, plugin_id: u32, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let tick = self.entry.tick.ok_or(PluginError::MissingEntryFor("tick"))?;
+        let tick = self
+            .entry
+            .tick
+            .ok_or(PluginError::MissingEntryFor("tick"))?;
         let mut output = vec![0u8; DEFAULT_OUTPUT_CAP];
         // The plugin reads `input` and writes at most `output.len()` bytes; the
         // C ABI function pointer itself is safe to call.
-        let written = tick(plugin_id, input.as_ptr(), input.len(), output.as_mut_ptr(), output.len());
+        let written = tick(
+            plugin_id,
+            input.as_ptr(),
+            input.len(),
+            output.as_mut_ptr(),
+            output.len(),
+        );
         if written < 0 {
             return Err(PluginError::NegativeLength(written));
         }
@@ -202,7 +212,10 @@ impl NativePlugin {
     /// [`PluginError::NegativeLength`] on a negative length, or
     /// [`PluginError::Callback`] on failure.
     pub fn snapshot(&self, plugin_id: u32) -> Result<Vec<u8>, PluginError> {
-        let snapshot = self.entry.snapshot.ok_or(PluginError::MissingEntryFor("snapshot"))?;
+        let snapshot = self
+            .entry
+            .snapshot
+            .ok_or(PluginError::MissingEntryFor("snapshot"))?;
         let mut output = vec![0u8; DEFAULT_OUTPUT_CAP];
         // The plugin writes at most `output.len()` bytes; the C ABI function
         // pointer itself is safe to call.
@@ -221,7 +234,10 @@ impl NativePlugin {
     /// Returns [`PluginError::MissingEntryFor`] when the plugin is stateless
     /// or [`PluginError::Callback`] when the plugin rejects the state.
     pub fn restore(&self, plugin_id: u32, data: &[u8]) -> Result<(), PluginError> {
-        let restore = self.entry.restore.ok_or(PluginError::MissingEntryFor("restore"))?;
+        let restore = self
+            .entry
+            .restore
+            .ok_or(PluginError::MissingEntryFor("restore"))?;
         // The plugin reads `data`; the C ABI function pointer is safe to call.
         let code = restore(plugin_id, data.as_ptr(), data.len());
         if code == 0 {
@@ -260,7 +276,11 @@ impl NativePlugin {
     /// [`NativePlugin::load`], [`NativePlugin::init`] and
     /// [`NativePlugin::restore`]. A stateless plugin cannot be hot-reloaded,
     /// because it has no snapshot entry to carry across.
-    pub fn hot_reload(&self, instance: u32, new_path: impl AsRef<Path>) -> Result<Self, PluginError> {
+    pub fn hot_reload(
+        &self,
+        instance: u32,
+        new_path: impl AsRef<Path>,
+    ) -> Result<Self, PluginError> {
         let state = self.snapshot(instance)?;
         let new_plugin = Self::load(new_path)?;
         new_plugin.init(instance)?;
@@ -284,7 +304,10 @@ impl NativePlugin {
 /// [`PluginError::Layout`] when the table's size differs from the host's.
 fn check_entry(entry: &ArcanaPluginEntry) -> Result<(), PluginError> {
     if entry.abi_version != ABI_VERSION {
-        return Err(PluginError::AbiVersion { found: entry.abi_version, expected: ABI_VERSION });
+        return Err(PluginError::AbiVersion {
+            found: entry.abi_version,
+            expected: ABI_VERSION,
+        });
     }
     if entry.struct_size != std::mem::size_of::<ArcanaPluginEntry>() as u32 {
         return Err(PluginError::Layout {
@@ -307,7 +330,11 @@ fn hash_file(path: &Path) -> Result<String, PluginError> {
     })?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 #[cfg(test)]
@@ -322,11 +349,12 @@ pub(crate) mod tests {
     /// binary finds the freshly built library wherever the target directory
     /// lives, rather than a stale copy elsewhere in the target tree.
     fn target_dir_plugin_path(stem: &str) -> PathBuf {
-        let file_name = format!(
-            "{stem}.{}",
-            std::env::consts::DLL_EXTENSION
-        );
-        let prefixed = if cfg!(windows) { file_name } else { format!("lib{file_name}") };
+        let file_name = format!("{stem}.{}", std::env::consts::DLL_EXTENSION);
+        let prefixed = if cfg!(windows) {
+            file_name
+        } else {
+            format!("lib{file_name}")
+        };
         let mut path = std::env::current_exe().expect("the test binary has a path");
         path.pop(); // the deps directory the test binary and the plugin both live in
         path.push(prefixed);
@@ -346,7 +374,10 @@ pub(crate) mod tests {
     #[test]
     fn a_matching_entry_table_is_accepted() {
         let entry = ArcanaPluginEntry::new(None, None, None, None, None);
-        assert!(check_entry(&entry).is_ok(), "a current-ABI table is accepted");
+        assert!(
+            check_entry(&entry).is_ok(),
+            "a current-ABI table is accepted"
+        );
     }
 
     #[test]
@@ -375,14 +406,25 @@ pub(crate) mod tests {
     #[test]
     fn the_sample_plugin_loads_and_records_its_abi() {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
-        assert_eq!(plugin.entry().abi_version, ABI_VERSION, "the plugin reports the host ABI");
+        assert_eq!(
+            plugin.entry().abi_version,
+            ABI_VERSION,
+            "the plugin reports the host ABI"
+        );
         assert_eq!(
             plugin.entry().struct_size,
             std::mem::size_of::<ArcanaPluginEntry>() as u32,
             "the plugin's layout matches the host's"
         );
-        assert!(!plugin.file_hash().is_empty(), "the plugin records a content hash");
-        assert_eq!(plugin.file_hash().len(), 64, "the hash is a SHA-256 hex string");
+        assert!(
+            !plugin.file_hash().is_empty(),
+            "the plugin records a content hash"
+        );
+        assert_eq!(
+            plugin.file_hash().len(),
+            64,
+            "the hash is a SHA-256 hex string"
+        );
     }
 
     #[test]
@@ -397,10 +439,11 @@ pub(crate) mod tests {
         let mut expected = 0.0_f64;
         for value in [1.0_f64, 2.5, 0.5] {
             expected += value;
-            let input =
-                serde_json::to_vec(&serde_json::json!({ "value": value })).expect("input serializes");
+            let input = serde_json::to_vec(&serde_json::json!({ "value": value }))
+                .expect("input serializes");
             let output = plugin.tick(instance, &input).expect("the tick runs");
-            let reported: serde_json::Value = serde_json::from_slice(&output).expect("output parses");
+            let reported: serde_json::Value =
+                serde_json::from_slice(&output).expect("output parses");
             let score = reported["score"].as_f64().expect("the score is a number");
             assert!(
                 (score - expected).abs() < 1e-9,
@@ -425,7 +468,9 @@ pub(crate) mod tests {
         let snapshot = plugin.snapshot(instance).expect("the state snapshots");
         let fresh = 203;
         plugin.init(fresh).expect("the fresh instance initializes");
-        plugin.restore(fresh, &snapshot).expect("the state restores");
+        plugin
+            .restore(fresh, &snapshot)
+            .expect("the state restores");
 
         let after = plugin.snapshot(fresh).expect("the fresh state snapshots");
         assert_eq!(snapshot, after, "the restored state matches the original");
@@ -474,7 +519,9 @@ pub(crate) mod tests {
         // path, so the host swaps in a genuinely new library. The running score
         // must carry across the swap.
         let rebuilt = copy_sample_to_temp("swap");
-        let swapped = plugin.hot_reload(instance, &rebuilt).expect("the hot reload swaps");
+        let swapped = plugin
+            .hot_reload(instance, &rebuilt)
+            .expect("the hot reload swaps");
 
         // The swapped plugin continues from the carried-over score: 1.5 + 2.5.
         let score = score_tick(&swapped, instance, 2.5);
@@ -507,7 +554,9 @@ pub(crate) mod tests {
             );
 
             let rebuilt = copy_sample_to_temp(&format!("repeat{swap}"));
-            plugin = plugin.hot_reload(instance, &rebuilt).expect("the hot reload swaps");
+            plugin = plugin
+                .hot_reload(instance, &rebuilt)
+                .expect("the hot reload swaps");
             std::fs::remove_file(&rebuilt).ok();
         }
 
@@ -555,7 +604,10 @@ pub(crate) mod tests {
         match plugin.hot_reload(instance, foreign_plugin_path()) {
             Err(PluginError::AbiVersion { found, expected }) => {
                 assert_eq!(found, 999, "the foreign plugin reports its ABI version");
-                assert_eq!(expected, ABI_VERSION, "the host expects its own ABI version");
+                assert_eq!(
+                    expected, ABI_VERSION,
+                    "the host expects its own ABI version"
+                );
             }
             other => panic!("expected an ABI version mismatch, got {other:?}"),
         }

@@ -67,9 +67,7 @@ use arcana_gameplay_sdk::{validate_batch, Command, GuestLimits};
 
 pub use arcana_gameplay_sdk::{Event, Snapshot};
 pub use guest::{Guest, GuestError, ScriptedGuest};
-pub use wasm_guest::{
-    WasmGuest, HOST_MODULE, INPUT_BASE, LOG_EXPORT, MEMORY_EXPORT, STEP_EXPORT,
-};
+pub use wasm_guest::{WasmGuest, HOST_MODULE, INPUT_BASE, LOG_EXPORT, MEMORY_EXPORT, STEP_EXPORT};
 
 /// Which output budget a [`BudgetMiss`] exceeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,10 +133,7 @@ impl WasmGuestHost {
     }
 
     /// Build a host around a wasm guest loaded from a `.wasm` file.
-    pub fn from_wasm_file(
-        path: impl AsRef<Path>,
-        limits: GuestLimits,
-    ) -> Result<Self, GuestError> {
+    pub fn from_wasm_file(path: impl AsRef<Path>, limits: GuestLimits) -> Result<Self, GuestError> {
         Ok(Self::new(WasmGuest::load(path)?, limits))
     }
 
@@ -224,7 +219,9 @@ mod tests {
     fn scripted_echo_round_trip() {
         let events = vec![
             Event::Spawned { key: "a".into() },
-            Event::Note { message: "hi".into() },
+            Event::Note {
+                message: "hi".into(),
+            },
             Event::Action {
                 action: "jump".into(),
                 params: Default::default(),
@@ -345,8 +342,7 @@ mod tests {
 
     /// Path to the prebuilt example guest.
     fn example_wasm_path() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("guest/arcana-guest-example.wasm")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("guest/arcana-guest-example.wasm")
     }
 
     #[test]
@@ -364,7 +360,9 @@ mod tests {
 
         let events = vec![
             Event::Spawned { key: "a".into() },
-            Event::Note { message: "hi".into() },
+            Event::Note {
+                message: "hi".into(),
+            },
         ];
         let events_json = serde_json::to_string(&events).unwrap();
 

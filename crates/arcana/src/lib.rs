@@ -33,14 +33,14 @@ pub use arcana_runtime as runtime;
 pub use arcana_project::{
     default_scene_path, edit_preserves_progress, load_project, validate_race, validate_scene,
     AssetId, Component, ComponentData, Entity, EntityId, Issue, LoadedProject, Manifest,
-    ProjectError, ProjectId, Race, RaceEditor, Report, Scene, Version, RACE_FILE, MAIN_SCENE,
-    PROJECT_MANIFEST,
+    ProjectError, ProjectId, Race, RaceEditor, Report, Scene, Version, MAIN_SCENE,
+    PROJECT_MANIFEST, RACE_FILE,
 };
 
 // Bevy runtime (canonical source: `arcana_runtime`).
 pub use arcana_runtime::{
     detect_checkpoints, load_project_tolerant, parse_transform, parse_velocity, replay_race,
     resolve_checkpoint_positions, spawn_loaded_project, spawn_scene, ArcanaPlugins, CheckpointHit,
-    DEFAULT_PASSAGE_RADIUS, DEFAULT_TIMESTEP, HeadlessPlugin, HeadlessRunner, HeadlessTicker,
-    ProjectPlugin, RaceTiming, SceneSpawnStats, SimulationReport, Velocity,
+    HeadlessPlugin, HeadlessRunner, HeadlessTicker, ProjectPlugin, RaceTiming, SceneSpawnStats,
+    SimulationReport, Velocity, DEFAULT_PASSAGE_RADIUS, DEFAULT_TIMESTEP,
 };

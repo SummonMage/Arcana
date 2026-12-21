@@ -200,7 +200,11 @@ mod tests {
 
         assert_eq!(frames, 5, "one frame per fixed tick");
         assert!(app.should_exit().is_some(), "app exited");
-        let counter = app.world().resource::<TickCounter>().0.load(Ordering::Relaxed);
+        let counter = app
+            .world()
+            .resource::<TickCounter>()
+            .0
+            .load(Ordering::Relaxed);
         assert_eq!(counter, 5, "fixed systems ran per tick");
     }
 

@@ -266,7 +266,9 @@ impl BridgeSession {
     fn create_project(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
         let args: CreateProjectArgs = parse_args(TOOL_CREATE_PROJECT, &request.args)?;
         let project_id = ProjectId(args.project.clone());
-        project_id.validate().map_err(|e| BridgeError::Other(e.to_string()))?;
+        project_id
+            .validate()
+            .map_err(|e| BridgeError::Other(e.to_string()))?;
 
         let manifest = Manifest {
             project: project_id,
@@ -297,7 +299,9 @@ impl BridgeSession {
         let args: SetSceneArgs = parse_args(TOOL_SET_SCENE, &request.args)?;
         let name = args.name.trim();
         if name.is_empty() {
-            return Err(BridgeError::Other("scene name must not be empty".to_string()));
+            return Err(BridgeError::Other(
+                "scene name must not be empty".to_string(),
+            ));
         }
         self.scene = Some(Scene {
             name: name.to_string(),
@@ -321,10 +325,7 @@ impl BridgeSession {
             components: args.components.into_iter().map(Component::from).collect(),
         };
         scene.entities.push(entity);
-        Ok(ToolResponse::ok_msg(format!(
-            "added entity {:?}",
-            args.id
-        )))
+        Ok(ToolResponse::ok_msg(format!("added entity {:?}", args.id)))
     }
 
     fn add_component(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
@@ -338,9 +339,7 @@ impl BridgeSession {
             .entities
             .iter_mut()
             .find(|e| e.id.0 == args.entity)
-            .ok_or_else(|| {
-                BridgeError::Other(format!("no entity {:?}", args.entity))
-            })?;
+            .ok_or_else(|| BridgeError::Other(format!("no entity {:?}", args.entity)))?;
         let message = format!(
             "added component {:?} to entity {:?}",
             args.kind, args.entity
@@ -356,7 +355,10 @@ impl BridgeSession {
         let args: ImportAssetArgs = parse_args(TOOL_IMPORT_ASSET, &request.args)?;
         let asset_id = AssetId(args.id.clone());
         self.assets.push(asset_id);
-        Ok(ToolResponse::ok_msg(format!("imported asset {:?}", args.id)))
+        Ok(ToolResponse::ok_msg(format!(
+            "imported asset {:?}",
+            args.id
+        )))
     }
 
     fn ask_inference(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
@@ -496,7 +498,10 @@ mod tests {
 
         let report = session.validate();
         assert!(!report.is_valid());
-        assert!(report.issues.iter().any(|i| i.message.contains("no components")));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.message.contains("no components")));
     }
 
     #[test]
@@ -545,10 +550,7 @@ mod tests {
         let mut session = BridgeSession::new();
         let response = session.apply(&ToolRequest::new("fly_to_moon", json!({})));
         assert!(!response.ok);
-        assert_eq!(
-            response.message.unwrap(),
-            "unknown tool: fly_to_moon"
-        );
+        assert_eq!(response.message.unwrap(), "unknown tool: fly_to_moon");
     }
 
     #[test]

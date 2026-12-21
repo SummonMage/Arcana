@@ -96,9 +96,7 @@ impl RecordedProvider {
     /// structurally equal to `request`.
     pub fn record(&mut self, request: serde_json::Value, response: serde_json::Value) {
         let mut state = self.lock();
-        state
-            .recordings
-            .insert(canonical(&request), response);
+        state.recordings.insert(canonical(&request), response);
     }
 
     /// How many requests currently have a recording.
@@ -285,7 +283,13 @@ impl InferenceProvider for FakeProvider {
         }
         let mut state = self.lock();
         let job_id = state.queue.next_id("fake");
-        state.jobs.insert(job_id.clone(), FakeJob { polls: 0, cancelled: false });
+        state.jobs.insert(
+            job_id.clone(),
+            FakeJob {
+                polls: 0,
+                cancelled: false,
+            },
+        );
         Ok(job_id)
     }
 
@@ -362,7 +366,10 @@ mod tests {
     fn recorded_submit_rejects_unavailable_capability() {
         let provider = RecordedProvider::new(vec![Capability::Text]);
         let err = provider.submit(Capability::Image, json!({})).unwrap_err();
-        assert!(matches!(err, InferenceError::CapabilityUnavailable(Capability::Image)));
+        assert!(matches!(
+            err,
+            InferenceError::CapabilityUnavailable(Capability::Image)
+        ));
     }
 
     #[test]
@@ -383,7 +390,10 @@ mod tests {
         let job = provider
             .submit(Capability::Text, json!({"prompt": "unrecorded"}))
             .unwrap();
-        assert!(matches!(provider.state(&job).unwrap(), JobState::Failed { .. }));
+        assert!(matches!(
+            provider.state(&job).unwrap(),
+            JobState::Failed { .. }
+        ));
     }
 
     #[test]
@@ -474,7 +484,10 @@ mod tests {
     fn fake_submit_rejects_unavailable_capability() {
         let provider = FakeProvider::new(vec![Capability::Text], 1, json!({}));
         let err = provider.submit(Capability::Image, json!({})).unwrap_err();
-        assert!(matches!(err, InferenceError::CapabilityUnavailable(Capability::Image)));
+        assert!(matches!(
+            err,
+            InferenceError::CapabilityUnavailable(Capability::Image)
+        ));
     }
 
     #[test]

@@ -77,14 +77,24 @@ pub fn detect_checkpoints(
             hits.push(CheckpointHit {
                 checkpoint: checkpoints[next].0.clone(),
                 tick,
-                time_ms: u64::try_from(tick).unwrap_or(u64::MAX).saturating_mul(timestep_ms),
+                time_ms: u64::try_from(tick)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(timestep_ms),
             });
             next += 1;
         }
     }
     let completed = !checkpoints.is_empty() && next == checkpoints.len();
-    let finish_tick = if completed { hits.last().map(|hit| hit.tick) } else { None };
-    let finish_time_ms = if completed { hits.last().map(|hit| hit.time_ms) } else { None };
+    let finish_tick = if completed {
+        hits.last().map(|hit| hit.tick)
+    } else {
+        None
+    };
+    let finish_time_ms = if completed {
+        hits.last().map(|hit| hit.time_ms)
+    } else {
+        None
+    };
     RaceTiming {
         hits,
         completed,
@@ -167,7 +177,9 @@ mod tests {
     /// Point `i` sits at `z = -5i`, so a checkpoint at `z = -5k` is reached at
     /// tick `k`.
     fn straight_trajectory(points: usize) -> Vec<Vec3> {
-        (0..points).map(|i| Vec3::new(0.0, 0.0, -(i as f32) * 5.0)).collect()
+        (0..points)
+            .map(|i| Vec3::new(0.0, 0.0, -(i as f32) * 5.0))
+            .collect()
     }
 
     #[test]
@@ -222,7 +234,10 @@ mod tests {
         assert!(timing.completed);
         assert_eq!(timing.hits.len(), 2);
         assert_eq!(timing.hits[0].checkpoint, EntityId("gate-0".into()));
-        assert_eq!(timing.hits[0].tick, 3, "gate-0 counts only after it is reached in order");
+        assert_eq!(
+            timing.hits[0].tick, 3,
+            "gate-0 counts only after it is reached in order"
+        );
         assert_eq!(timing.hits[1].checkpoint, EntityId("gate-1".into()));
         assert_eq!(timing.hits[1].tick, 5, "gate-1 counts after gate-0");
         assert_eq!(timing.finish_tick, Some(5));
@@ -239,7 +254,10 @@ mod tests {
 
         let timing = detect_checkpoints(&checkpoints, &trajectory, DEFAULT_PASSAGE_RADIUS, 100);
 
-        assert!(!timing.completed, "the racer never reached the last checkpoint");
+        assert!(
+            !timing.completed,
+            "the racer never reached the last checkpoint"
+        );
         assert_eq!(timing.hits.len(), 1, "only gate-0 was passed");
         assert_eq!(timing.hits[0].checkpoint, EntityId("gate-0".into()));
         assert_eq!(timing.finish_tick, None);
@@ -266,7 +284,13 @@ mod tests {
             behaviors: vec!["lap-timing".into()],
         };
 
-        let timing = replay_race(&race, &scene, &straight_trajectory(7), DEFAULT_PASSAGE_RADIUS, 100);
+        let timing = replay_race(
+            &race,
+            &scene,
+            &straight_trajectory(7),
+            DEFAULT_PASSAGE_RADIUS,
+            100,
+        );
 
         assert!(timing.completed);
         assert_eq!(timing.hits.len(), 3);
@@ -297,7 +321,13 @@ mod tests {
             ..Default::default()
         };
 
-        let timing = replay_race(&race, &scene, &straight_trajectory(7), DEFAULT_PASSAGE_RADIUS, 100);
+        let timing = replay_race(
+            &race,
+            &scene,
+            &straight_trajectory(7),
+            DEFAULT_PASSAGE_RADIUS,
+            100,
+        );
 
         // gate-0 and gate-2 are still passed; the missing gate-1 is skipped.
         assert!(timing.completed);

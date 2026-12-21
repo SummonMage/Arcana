@@ -85,10 +85,7 @@ pub enum Command {
     /// Request despawning an entity.
     Despawn { entity: EntityKey },
     /// Emit a typed score/notification event for rules and missions.
-    Score {
-        rule: String,
-        points: i64,
-    },
+    Score { rule: String, points: i64 },
 }
 
 /// The guest entry point. Implementations must be pure functions of
@@ -170,9 +167,7 @@ mod tests {
             }],
             context: Default::default(),
         };
-        let events = vec![Event::Spawned {
-            key: "npc".into(),
-        }];
+        let events = vec![Event::Spawned { key: "npc".into() }];
         let batch = Bouncer.step(&snap, &events);
         assert_eq!(batch.len(), 1);
         // Guests communicate over serde; the JSON must round-trip.

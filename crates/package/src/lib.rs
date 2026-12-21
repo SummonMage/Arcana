@@ -165,8 +165,10 @@ impl ReleaseManifest {
     /// Serialize to pretty JSON with a trailing newline (the content of
     /// `release.json`).
     pub fn to_json(&self) -> Result<String, PackageError> {
-        let mut text = serde_json::to_string_pretty(self)
-            .map_err(|e| PackageError::Invalid { file: RELEASE_FILE.into(), message: e.to_string() })?;
+        let mut text = serde_json::to_string_pretty(self).map_err(|e| PackageError::Invalid {
+            file: RELEASE_FILE.into(),
+            message: e.to_string(),
+        })?;
         text.push('\n');
         Ok(text)
     }
@@ -190,22 +192,30 @@ impl ReleaseManifest {
     /// assert_eq!(manifest.name, "driving-demo");
     /// ```
     pub fn from_json(text: &str) -> Result<Self, PackageError> {
-        serde_json::from_str(text).map_err(|e| PackageError::Invalid { file: RELEASE_FILE.into(), message: e.to_string() })
+        serde_json::from_str(text).map_err(|e| PackageError::Invalid {
+            file: RELEASE_FILE.into(),
+            message: e.to_string(),
+        })
     }
 
     /// Write `release.json` into `package_dir`.
     pub fn write_to(&self, package_dir: &Path) -> Result<(), PackageError> {
         let text = self.to_json()?;
         let path = package_dir.join(RELEASE_FILE);
-        std::fs::write(&path, text).map_err(|e| PackageError::Io { path: path.display().to_string(), source: e })?;
+        std::fs::write(&path, text).map_err(|e| PackageError::Io {
+            path: path.display().to_string(),
+            source: e,
+        })?;
         Ok(())
     }
 
     /// Load `release.json` from `package_dir`.
     pub fn load(package_dir: &Path) -> Result<Self, PackageError> {
         let path = package_dir.join(RELEASE_FILE);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| PackageError::Io { path: path.display().to_string(), source: e })?;
+        let text = std::fs::read_to_string(&path).map_err(|e| PackageError::Io {
+            path: path.display().to_string(),
+            source: e,
+        })?;
         Self::from_json(&text)
     }
 }
@@ -227,7 +237,9 @@ pub enum PackageError {
     RecordNotFound { id: String },
     #[error("duplicate asset record id {id:?} in the objects root")]
     DuplicateRecord { id: String },
-    #[error("asset {id:?}: packaged file {path:?} digest mismatch: expected {expected}, got {actual}")]
+    #[error(
+        "asset {id:?}: packaged file {path:?} digest mismatch: expected {expected}, got {actual}"
+    )]
     DigestMismatch {
         id: String,
         path: String,
@@ -266,8 +278,10 @@ fn validate_rel_path(path_str: &str) -> Result<(), PackageError> {
 
 /// Hash a file's bytes with SHA-256 via [`Digest`].
 fn hash_file(path: &Path) -> Result<(Digest, u64), PackageError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| PackageError::Io { path: path.display().to_string(), source: e })?;
+    let bytes = std::fs::read(path).map_err(|e| PackageError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
     Ok((Digest::of(&bytes), bytes.len() as u64))
 }
 
@@ -284,12 +298,15 @@ fn scan_asset_records(root: &Path) -> Result<BTreeMap<String, AssetRecord>, Pack
     collect_record_files(root, &mut files)?;
     files.sort();
     for path in files {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| PackageError::Io { path: path.display().to_string(), source: e })?;
-        let record: AssetRecord = serde_json::from_str(&text).map_err(|e| PackageError::Invalid {
-            file: path.display().to_string(),
-            message: e.to_string(),
+        let text = std::fs::read_to_string(&path).map_err(|e| PackageError::Io {
+            path: path.display().to_string(),
+            source: e,
         })?;
+        let record: AssetRecord =
+            serde_json::from_str(&text).map_err(|e| PackageError::Invalid {
+                file: path.display().to_string(),
+                message: e.to_string(),
+            })?;
         let id = record.id.clone();
         if records.insert(id.clone(), record).is_some() {
             return Err(PackageError::DuplicateRecord { id });
@@ -299,13 +316,20 @@ fn scan_asset_records(root: &Path) -> Result<BTreeMap<String, AssetRecord>, Pack
 }
 
 /// Recursively collect `*.asset.json` file paths under `root`.
-fn collect_record_files(root: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), PackageError> {
-    let entries = std::fs::read_dir(root)
-        .map_err(|e| PackageError::Io { path: root.display().to_string(), source: e })?;
+fn collect_record_files(
+    root: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+) -> Result<(), PackageError> {
+    let entries = std::fs::read_dir(root).map_err(|e| PackageError::Io {
+        path: root.display().to_string(),
+        source: e,
+    })?;
     let mut paths = Vec::new();
     for entry in entries {
-        let entry =
-            entry.map_err(|e| PackageError::Io { path: root.display().to_string(), source: e })?;
+        let entry = entry.map_err(|e| PackageError::Io {
+            path: root.display().to_string(),
+            source: e,
+        })?;
         paths.push(entry.path());
     }
     paths.sort();
@@ -336,8 +360,10 @@ fn collect_record_files(root: &Path, out: &mut Vec<std::path::PathBuf>) -> Resul
 /// unsafe or duplicate paths.
 pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest, PackageError> {
     let input_path = package_dir.join(RELEASE_INPUT_FILE);
-    let text = std::fs::read_to_string(&input_path)
-        .map_err(|e| PackageError::Io { path: input_path.display().to_string(), source: e })?;
+    let text = std::fs::read_to_string(&input_path).map_err(|e| PackageError::Io {
+        path: input_path.display().to_string(),
+        source: e,
+    })?;
     let input: ReleaseInput = toml::from_str(&text).map_err(|e| PackageError::Invalid {
         file: RELEASE_INPUT_FILE.into(),
         message: e.to_string(),
@@ -350,7 +376,9 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
     for asset in &input.assets {
         let record = records
             .get(&asset.id)
-            .ok_or_else(|| PackageError::RecordNotFound { id: asset.id.clone() })?;
+            .ok_or_else(|| PackageError::RecordNotFound {
+                id: asset.id.clone(),
+            })?;
         let file = package_dir.join(&asset.path);
         if !file.is_file() {
             return Err(PackageError::MissingFile {
@@ -438,18 +466,12 @@ fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest, report: &mut 
         }
         let file = package_dir.join(&asset.path);
         match hash_file(&file) {
-            Err(_) => report.push(
-                Some(&location),
-                format!("missing file: {}", asset.path),
-            ),
+            Err(_) => report.push(Some(&location), format!("missing file: {}", asset.path)),
             Ok((digest, byte_count)) => {
                 if digest != asset.digest {
                     report.push(
                         Some(&format!("{location}.digest")),
-                        format!(
-                            "digest mismatch: expected {}, got {}",
-                            asset.digest, digest
-                        ),
+                        format!("digest mismatch: expected {}, got {}", asset.digest, digest),
                     );
                 }
                 if byte_count != asset.byte_count {
@@ -497,14 +519,32 @@ mod tests {
     fn input_validate_catches_duplicates() {
         let mut input = ReleaseInput {
             name: "demo".into(),
-            version: Version { major: 0, minor: 1, patch: 0 },
-            engine: Version { major: 0, minor: 1, patch: 0 },
-            format_version: Version { major: 0, minor: 1, patch: 0 },
+            version: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            engine: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            format_version: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
             entry_scene: "scenes/main.scene.json".into(),
             guest_profile: GuestProfile::Native,
             assets: vec![
-                ReleaseAsset { id: "a".into(), path: "objects/x".into() },
-                ReleaseAsset { id: "a".into(), path: "objects/y".into() },
+                ReleaseAsset {
+                    id: "a".into(),
+                    path: "objects/x".into(),
+                },
+                ReleaseAsset {
+                    id: "a".into(),
+                    path: "objects/y".into(),
+                },
             ],
         };
         assert!(matches!(
@@ -512,8 +552,14 @@ mod tests {
             Err(PackageError::DuplicateAsset(_))
         ));
         input.assets = vec![
-            ReleaseAsset { id: "a".into(), path: "objects/x".into() },
-            ReleaseAsset { id: "b".into(), path: "objects/x".into() },
+            ReleaseAsset {
+                id: "a".into(),
+                path: "objects/x".into(),
+            },
+            ReleaseAsset {
+                id: "b".into(),
+                path: "objects/x".into(),
+            },
         ];
         assert!(matches!(
             input.validate(),

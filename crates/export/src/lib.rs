@@ -36,9 +36,7 @@
 
 use std::path::{Path, PathBuf};
 
-use arcana_package::{
-    build, GuestProfile, ReleaseAsset, ReleaseInput, ReleaseManifest,
-};
+use arcana_package::{build, GuestProfile, ReleaseAsset, ReleaseInput, ReleaseManifest};
 use arcana_project::{Manifest, Version};
 use arcana_storage::{AssetRecord, Digest};
 use serde::{Deserialize, Serialize};
@@ -53,7 +51,11 @@ pub const COSMOS_MANIFEST_KIND: &str = "arcana.cosmos.manifest";
 /// Release version used by exports until projects carry their own release
 /// version (the project [`Manifest`] pins format and engine only).
 pub fn default_release_version() -> Version {
-    Version { major: 0, minor: 1, patch: 0 }
+    Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    }
 }
 
 /// Errors from export pipelines.
@@ -115,7 +117,10 @@ pub fn export_independent(
     let mut assets = Vec::with_capacity(records.len());
     for record in &records {
         let rel = object_rel_path(&record.digest);
-        copy_file(&original_object_path(project_dir, record)?, &out_dir.join(&rel))?;
+        copy_file(
+            &original_object_path(project_dir, record)?,
+            &out_dir.join(&rel),
+        )?;
         assets.push(ReleaseAsset {
             id: record.id.clone(),
             path: rel,
@@ -210,13 +215,18 @@ pub fn export_cosmos_stub(
         }
 
         let rel = object_rel_path(&record.digest);
-        copy_file(&original_object_path(project_dir, record)?, &out_dir.join(&rel))?;
+        copy_file(
+            &original_object_path(project_dir, record)?,
+            &out_dir.join(&rel),
+        )?;
         object_digests.push(record.digest.clone());
         asset_ids.push(record.id.clone());
 
         let json = serde_json::to_string_pretty(record)
             .map_err(|e| ExportError::InvalidRecord(record.id.clone(), e.to_string()))?;
-        let record_path = out_dir.join("assets").join(format!("{}.asset.json", record.id));
+        let record_path = out_dir
+            .join("assets")
+            .join(format!("{}.asset.json", record.id));
         write_file(&record_path, format!("{json}\n"))?;
     }
 
@@ -270,10 +280,12 @@ fn read_project_manifest(project_dir: &Path) -> Result<Manifest, ExportError> {
     if !path.is_file() {
         return Err(ExportError::MissingManifest(path.display().to_string()));
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| ExportError::Io { path: path.display().to_string(), source: e })?;
-    let manifest = Manifest::from_toml(&text)
-        .map_err(|e| ExportError::InvalidManifest(e.to_string()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| ExportError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    let manifest =
+        Manifest::from_toml(&text).map_err(|e| ExportError::InvalidManifest(e.to_string()))?;
     manifest
         .project
         .validate()
@@ -311,8 +323,10 @@ fn scan_asset_records(project_dir: &Path) -> Result<Vec<AssetRecord>, ExportErro
         collect_record_files(&root, &mut files)?;
         files.sort();
         for path in files {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| ExportError::Io { path: path.display().to_string(), source: e })?;
+            let text = std::fs::read_to_string(&path).map_err(|e| ExportError::Io {
+                path: path.display().to_string(),
+                source: e,
+            })?;
             let record: AssetRecord = serde_json::from_str(&text).map_err(|e| {
                 ExportError::InvalidRecord(path.display().to_string(), e.to_string())
             })?;
@@ -331,11 +345,16 @@ fn scan_asset_records(project_dir: &Path) -> Result<Vec<AssetRecord>, ExportErro
 
 /// Recursively collect `*.asset.json` file paths under `root`.
 fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), ExportError> {
-    let entries = std::fs::read_dir(root)
-        .map_err(|e| ExportError::Io { path: root.display().to_string(), source: e })?;
+    let entries = std::fs::read_dir(root).map_err(|e| ExportError::Io {
+        path: root.display().to_string(),
+        source: e,
+    })?;
     let mut paths = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| ExportError::Io { path: root.display().to_string(), source: e })?;
+        let entry = entry.map_err(|e| ExportError::Io {
+            path: root.display().to_string(),
+            source: e,
+        })?;
         paths.push(entry.path());
     }
     paths.sort();
@@ -344,7 +363,10 @@ fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Expor
             collect_record_files(&path, out)?;
         } else if path
             .file_name()
-            .map(|name| name.to_string_lossy().ends_with(arcana_package::ASSET_RECORD_SUFFIX))
+            .map(|name| {
+                name.to_string_lossy()
+                    .ends_with(arcana_package::ASSET_RECORD_SUFFIX)
+            })
             .unwrap_or(false)
         {
             out.push(path);
@@ -354,23 +376,29 @@ fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Expor
 }
 
 fn make_dir_all(path: &Path) -> Result<(), ExportError> {
-    std::fs::create_dir_all(path)
-        .map_err(|e| ExportError::Io { path: path.display().to_string(), source: e })
+    std::fs::create_dir_all(path).map_err(|e| ExportError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })
 }
 
 fn write_file(path: &Path, text: String) -> Result<(), ExportError> {
     if let Some(parent) = path.parent() {
         make_dir_all(parent)?;
     }
-    std::fs::write(path, text)
-        .map_err(|e| ExportError::Io { path: path.display().to_string(), source: e })
+    std::fs::write(path, text).map_err(|e| ExportError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })
 }
 
 fn copy_file(src: &Path, dst: &Path) -> Result<(), ExportError> {
     if let Some(parent) = dst.parent() {
         make_dir_all(parent)?;
     }
-    std::fs::copy(src, dst)
-        .map_err(|e| ExportError::Io { path: dst.display().to_string(), source: e })?;
+    std::fs::copy(src, dst).map_err(|e| ExportError::Io {
+        path: dst.display().to_string(),
+        source: e,
+    })?;
     Ok(())
 }

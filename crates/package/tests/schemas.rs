@@ -5,12 +5,16 @@
 use std::fs;
 use std::path::Path;
 
-use arcana_package::{ReleaseManifest, IncludedAsset, GuestProfile};
+use arcana_package::{GuestProfile, IncludedAsset, ReleaseManifest};
 use arcana_project::{Component, Entity, EntityId, Manifest, ProjectId, Scene, Version};
 use arcana_storage::{AssetRecord, Digest};
 
 fn version() -> Version {
-    Version { major: 0, minor: 1, patch: 0 }
+    Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    }
 }
 
 fn write_sample(dir: &Path, name: &str, json: &str) {
@@ -22,8 +26,7 @@ fn write_sample(dir: &Path, name: &str, json: &str) {
 
 #[test]
 fn emit_schema_samples() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/arcana-schema-samples");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/arcana-schema-samples");
     fs::create_dir_all(&dir).expect("create samples dir");
 
     // arcana.project.schema.json <- arcana_project::Manifest (TOML shape,

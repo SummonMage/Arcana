@@ -80,9 +80,12 @@ pub fn run_scoring_with(
         let output = plugin.tick(instance, &payload)?;
         let reported: Value = serde_json::from_slice(&output)
             .map_err(|error| PluginError::InvalidPayload(error.to_string()))?;
-        score = reported.get("score").and_then(Value::as_f64).ok_or_else(|| {
-            PluginError::InvalidPayload("the plugin output carries no score".to_string())
-        })?;
+        score = reported
+            .get("score")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| {
+                PluginError::InvalidPayload("the plugin output carries no score".to_string())
+            })?;
         outputs.extend_from_slice(&output);
     }
 
@@ -94,7 +97,11 @@ pub fn run_scoring_with(
         input: input.to_vec(),
         ticks: input.len(),
         score,
-        output_hash: hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+        output_hash: hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
     })
 }
 
@@ -121,9 +128,20 @@ mod tests {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
         let baseline = run_scoring(&plugin, 302).expect("the baseline records");
 
-        assert_eq!(baseline.input, SCORING_WORKLOAD, "the baseline records the input");
-        assert_eq!(baseline.ticks, SCORING_WORKLOAD.len(), "the tick count matches");
-        assert_eq!(baseline.output_hash.len(), 64, "the output hash is a SHA-256 hex string");
+        assert_eq!(
+            baseline.input, SCORING_WORKLOAD,
+            "the baseline records the input"
+        );
+        assert_eq!(
+            baseline.ticks,
+            SCORING_WORKLOAD.len(),
+            "the tick count matches"
+        );
+        assert_eq!(
+            baseline.output_hash.len(),
+            64,
+            "the output hash is a SHA-256 hex string"
+        );
 
         // The sample accumulates value * 1000 per tick in thousandths, so the
         // final score is the exact sum of the workload's deltas.

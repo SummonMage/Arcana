@@ -38,9 +38,7 @@ fn put_get_round_trip_and_idempotence() {
     let store = LocalStore::new(&root);
     let bytes = b"arcana content-addressed bytes".to_vec();
 
-    let digest = store
-        .put(&bytes, Some("application/octet-stream"))
-        .unwrap();
+    let digest = store.put(&bytes, Some("application/octet-stream")).unwrap();
     assert_eq!(digest, Digest::of(&bytes));
     assert!(Digest::is_valid_hex(&digest.0));
     assert!(store.contains(&digest));
@@ -166,7 +164,10 @@ fn contains_and_meta_are_correct() {
 
     let missing = Digest::of(b"never stored");
     assert!(!store.contains(&missing));
-    assert!(matches!(store.meta(&missing), Err(StorageError::NotFound(_))));
+    assert!(matches!(
+        store.meta(&missing),
+        Err(StorageError::NotFound(_))
+    ));
 
     let digest = store.put(&bytes, Some("model/gltf-binary")).unwrap();
     assert!(store.contains(&digest));
@@ -211,7 +212,10 @@ fn asset_record_verifies_against_store() {
     // Unknown digest is NotFound.
     let mut unknown = record.clone();
     unknown.digest = Digest::of(b"some other bytes");
-    assert!(matches!(unknown.verify(&store), Err(StorageError::NotFound(_))));
+    assert!(matches!(
+        unknown.verify(&store),
+        Err(StorageError::NotFound(_))
+    ));
 
     fs::remove_dir_all(&root).ok();
 }
@@ -228,10 +232,7 @@ fn project_layout_maps_plan_paths() {
         layout.arcana_toml(),
         PathBuf::from("/games/my-game/arcana.toml")
     );
-    assert_eq!(
-        layout.scenes_dir(),
-        PathBuf::from("/games/my-game/scenes")
-    );
+    assert_eq!(layout.scenes_dir(), PathBuf::from("/games/my-game/scenes"));
     assert_eq!(
         layout.prefabs_dir(),
         PathBuf::from("/games/my-game/prefabs")

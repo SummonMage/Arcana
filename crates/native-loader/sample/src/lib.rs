@@ -88,7 +88,9 @@ extern "C" fn tick(
         *score
     };
 
-    let out = match serde_json::to_vec(&TickOutput { score: score_milli as f64 / 1000.0 }) {
+    let out = match serde_json::to_vec(&TickOutput {
+        score: score_milli as f64 / 1000.0,
+    }) {
         Ok(out) => out,
         Err(_) => return -1,
     };

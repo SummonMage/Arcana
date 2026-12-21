@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arcana_export::{
     default_release_version, export_cosmos_stub, export_independent, CosmosManifest,
-    COSMOS_MANIFEST_KIND, COSMOS_MANIFEST_FILE, PROJECT_MANIFEST_FILE,
+    COSMOS_MANIFEST_FILE, COSMOS_MANIFEST_KIND, PROJECT_MANIFEST_FILE,
 };
 use arcana_package::{GuestProfile, ReleaseManifest};
 use arcana_project::{Manifest, ProjectId, Version};
@@ -43,8 +43,16 @@ fn project_fixture() -> PathBuf {
 
     let manifest = Manifest {
         project: ProjectId("driving-demo".into()),
-        format: Version { major: 0, minor: 1, patch: 0 },
-        engine: Version { major: 0, minor: 1, patch: 0 },
+        format: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        engine: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
         entry_scene: "scenes/main.scene.json".into(),
         bevy: Some("0.15.3".into()),
         license: Some("MIT".into()),
@@ -62,8 +70,11 @@ fn project_fixture() -> PathBuf {
     .expect("write scene");
 
     let digest = Digest::of(CAR_BYTES);
-    fs::write(project_dir.join("objects/sha256").join(&digest.0), CAR_BYTES)
-        .expect("write object bytes");
+    fs::write(
+        project_dir.join("objects/sha256").join(&digest.0),
+        CAR_BYTES,
+    )
+    .expect("write object bytes");
 
     let record = AssetRecord {
         id: "vehicles/car".into(),
@@ -90,8 +101,22 @@ fn independent_export_creates_expected_files() {
 
     let manifest = export_independent(&project_dir, &out_dir).expect("export");
     assert_eq!(manifest.name, "driving-demo");
-    assert_eq!(manifest.engine, Version { major: 0, minor: 1, patch: 0 });
-    assert_eq!(manifest.format_version, Version { major: 0, minor: 1, patch: 0 });
+    assert_eq!(
+        manifest.engine,
+        Version {
+            major: 0,
+            minor: 1,
+            patch: 0
+        }
+    );
+    assert_eq!(
+        manifest.format_version,
+        Version {
+            major: 0,
+            minor: 1,
+            patch: 0
+        }
+    );
     assert_eq!(manifest.version, default_release_version());
     assert_eq!(manifest.entry_scene, "scenes/main.scene.json");
     assert_eq!(manifest.guest_profile, GuestProfile::Native);
@@ -127,10 +152,9 @@ fn cosmos_stub_creates_manifest_with_correct_digests() {
 
     // The placeholder manifest exists on disk and matches the returned one.
     assert!(result.manifest_path.is_file());
-    let on_disk: CosmosManifest = serde_json::from_str(
-        &fs::read_to_string(&result.manifest_path).expect("read cosmos.json"),
-    )
-    .expect("parse cosmos.json");
+    let on_disk: CosmosManifest =
+        serde_json::from_str(&fs::read_to_string(&result.manifest_path).expect("read cosmos.json"))
+            .expect("parse cosmos.json");
     assert_eq!(on_disk, result.manifest);
     assert_eq!(on_disk.kind, COSMOS_MANIFEST_KIND);
     assert_eq!(on_disk.project, "driving-demo");
@@ -142,10 +166,9 @@ fn cosmos_stub_creates_manifest_with_correct_digests() {
     // Asset record JSON was published with the right digest.
     let record_path = out_dir.join("assets/vehicles/car.asset.json");
     assert!(record_path.is_file(), "asset record");
-    let record: AssetRecord = serde_json::from_str(
-        &fs::read_to_string(&record_path).expect("read record"),
-    )
-    .expect("parse record");
+    let record: AssetRecord =
+        serde_json::from_str(&fs::read_to_string(&record_path).expect("read record"))
+            .expect("parse record");
     assert_eq!(record, result.assets[0]);
     assert_eq!(record.digest, Digest::of(CAR_BYTES));
 
@@ -156,7 +179,10 @@ fn cosmos_stub_creates_manifest_with_correct_digests() {
     assert_eq!(on_disk.objects, vec![Digest::of(&bytes)]);
 
     // The default cosmos.json name was used.
-    assert_eq!(result.manifest_path.file_name().unwrap(), COSMOS_MANIFEST_FILE);
+    assert_eq!(
+        result.manifest_path.file_name().unwrap(),
+        COSMOS_MANIFEST_FILE
+    );
 
     cleanup(&project_dir);
     cleanup(&out_dir);

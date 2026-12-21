@@ -35,8 +35,8 @@ pub mod runner;
 pub mod scene;
 
 pub use arcana_project::{
-    load_project, AssetId, Component, Entity, EntityId, LoadedProject, Manifest, ProjectError,
-    ProjectId, Race, Scene, Version, default_scene_path, MAIN_SCENE, PROJECT_MANIFEST,
+    default_scene_path, load_project, AssetId, Component, Entity, EntityId, LoadedProject,
+    Manifest, ProjectError, ProjectId, Race, Scene, Version, MAIN_SCENE, PROJECT_MANIFEST,
 };
 pub use components::Velocity;
 pub use plugin::{
@@ -48,4 +48,6 @@ pub use race::{
     DEFAULT_PASSAGE_RADIUS,
 };
 pub use runner::{HeadlessRunner, SimulationReport};
-pub use scene::{parse_transform, parse_velocity, spawn_loaded_project, spawn_scene, SceneSpawnStats};
+pub use scene::{
+    parse_transform, parse_velocity, spawn_loaded_project, spawn_scene, SceneSpawnStats,
+};

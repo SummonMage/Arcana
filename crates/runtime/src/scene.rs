@@ -139,7 +139,10 @@ mod tests {
     #[test]
     fn spawns_transform_and_velocity() {
         let scene = scene_with(vec![
-            ("Transform", serde_json::json!({"translation": [1.0, 2.0, 3.0]})),
+            (
+                "Transform",
+                serde_json::json!({"translation": [1.0, 2.0, 3.0]}),
+            ),
             ("Velocity", serde_json::json!({"linear": [0.0, 0.0, -5.0]})),
         ]);
         let mut world = world();
@@ -158,7 +161,10 @@ mod tests {
     #[test]
     fn unknown_kinds_are_skipped_and_counted() {
         let scene = scene_with(vec![
-            ("Transform", serde_json::json!({"translation": [0.0, 0.0, 0.0]})),
+            (
+                "Transform",
+                serde_json::json!({"translation": [0.0, 0.0, 0.0]}),
+            ),
             ("Mesh", serde_json::json!({"primitive": "box"})),
             ("Physics", serde_json::json!({"mass": 1.0})),
         ]);

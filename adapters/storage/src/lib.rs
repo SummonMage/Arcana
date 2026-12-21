@@ -271,7 +271,9 @@ impl ProjectLayout {
 
     /// `<project root>/metadata/asset_records.json` — tracked asset records.
     pub fn asset_records_json(&self) -> PathBuf {
-        self.project_root.join("metadata").join("asset_records.json")
+        self.project_root
+            .join("metadata")
+            .join("asset_records.json")
     }
 
     /// `<project root>/metadata/inference/` — inference task state.
@@ -330,7 +332,10 @@ mod tests {
             store.meta_path(&digest).file_name().unwrap(),
             Path::new(&format!("{}.meta.json", digest.0))
         );
-        assert_eq!(store.meta_path(&digest).parent().unwrap(), expected.parent().unwrap());
+        assert_eq!(
+            store.meta_path(&digest).parent().unwrap(),
+            expected.parent().unwrap()
+        );
 
         // Invalid digests never shard; they simply land somewhere nonexistent.
         let bogus = Digest("zz".to_string());

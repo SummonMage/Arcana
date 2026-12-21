@@ -60,7 +60,10 @@ fn main() {
     // Load the project and its race. The race is data, not code: it names the
     // checkpoints to pass, in order, with a time limit and supported behaviors.
     let loaded = load_project(&project_dir).expect("the driving project loads");
-    let race = loaded.race.clone().expect("the driving project carries a race");
+    let race = loaded
+        .race
+        .clone()
+        .expect("the driving project carries a race");
     println!(
         "race: {} checkpoints {:?}, time limit {:?} ms, behaviors {:?}",
         race.checkpoints.len(),
@@ -103,11 +106,19 @@ fn main() {
             .unwrap_or_default()
     );
 
-    assert!(report.load_errors.is_empty(), "project failed to load: {:?}", report.load_errors);
+    assert!(
+        report.load_errors.is_empty(),
+        "project failed to load: {:?}",
+        report.load_errors
+    );
     assert!(report.entities_spawned >= 2, "ground + car spawn");
     assert_eq!(report.ticks_simulated, TICKS, "ran the full simulation");
     assert!(timing.completed, "the car passed every checkpoint in order");
-    assert_eq!(timing.hits.len(), race.checkpoints.len(), "every checkpoint was recorded once");
+    assert_eq!(
+        timing.hits.len(),
+        race.checkpoints.len(),
+        "every checkpoint was recorded once"
+    );
 }
 
 /// The car entity's starting position, read from the loaded scene.
@@ -118,7 +129,10 @@ fn car_start(loaded: &arcana::LoadedProject) -> Vec3 {
         .iter()
         .find(|entity| entity.id.0 == "car")
         .and_then(|entity| {
-            entity.components.iter().find(|component| component.kind == "Transform")
+            entity
+                .components
+                .iter()
+                .find(|component| component.kind == "Transform")
         })
         .and_then(|component| parse_transform(&component.data))
         .map(|transform| transform.translation)
