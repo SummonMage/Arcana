@@ -1,0 +1,12 @@
+[package]
+name = "arcana-checks"
+description = "Arcana cross-checks: a reproducible Foundry Mile workload and the replay gates that compare runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foundry_mile.workspace = true
+
+[lints]
+workspace = true
