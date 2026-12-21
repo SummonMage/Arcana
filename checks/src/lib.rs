@@ -131,6 +131,69 @@ pub struct RaceRecord {
     pub final_state: RaceState,
 }
 
+/// The performance targets a recorded Foundry Mile drive is held against.
+///
+/// The bounds are the recorded baseline rounded up with a small margin, so a
+/// faithful replay always passes while a materially slower engine — or a drive
+/// that degrades — trips them. [`RaceRecord::check`] compares a record against
+/// the profile and reports the first target missed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetProfile {
+    /// The most ticks the drive may take to finish the first lap.
+    pub max_finish_tick: u64,
+    /// The most milliseconds the best lap may take.
+    pub max_best_ms: u64,
+    /// The fewest gates the drive must cross — every gate of the course.
+    pub min_checkpoints: usize,
+}
+
+impl TargetProfile {
+    /// Check a recorded race against the profile, returning a descriptive error
+    /// for the first target the drive misses.
+    pub fn check(&self, record: &RaceRecord) -> Result<(), String> {
+        match record.finish_tick {
+            None => {
+                return Err(format!(
+                    "the drive never finished a lap (target: {} ticks)",
+                    self.max_finish_tick
+                ))
+            }
+            Some(tick) if tick > self.max_finish_tick => {
+                return Err(format!(
+                    "finish tick {tick} exceeds the target of {}",
+                    self.max_finish_tick
+                ))
+            }
+            _ => {}
+        }
+        if record.final_state.best_ms > self.max_best_ms {
+            return Err(format!(
+                "best lap {} ms exceeds the target of {} ms",
+                record.final_state.best_ms, self.max_best_ms
+            ));
+        }
+        if record.checkpoints.len() < self.min_checkpoints {
+            return Err(format!(
+                "the drive crossed {} gates, below the target of {}",
+                record.checkpoints.len(),
+                self.min_checkpoints
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The target profile the recorded Foundry Mile drive is held against.
+///
+/// The bounds sit just above the recorded baseline (finish tick 5669, best lap
+/// 186018 ms, every gate crossed) with a margin, so a faithful replay always
+/// passes while a slower engine or a degraded drive is caught.
+pub const TARGET_PROFILE: TargetProfile = TargetProfile {
+    max_finish_tick: 5_700,
+    max_best_ms: 190_000,
+    min_checkpoints: COURSE.len(),
+};
+
 /// The deterministic circuit autopilot a recorded drive runs on: the same
 /// control law Foundry Mile's own `full_circuit_is_drivable` test uses —
 /// steer toward the next gate, cut across the inside of a corner when the
@@ -322,5 +385,21 @@ mod tests {
             fixture,
             "the committed fixture replays on this revision"
         );
+    }
+
+    #[test]
+    fn recorded_race_meets_the_target_profile() {
+        let record = record_race(RACE_TICK_MS, 7_000);
+        TARGET_PROFILE
+            .check(&record)
+            .unwrap_or_else(|error| panic!("a recorded race misses the profile: {error}"));
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/race.json");
+        let fixture: RaceRecord =
+            serde_json::from_slice(&std::fs::read(&path).expect("the fixture is committed"))
+                .expect("the fixture parses");
+        TARGET_PROFILE
+            .check(&fixture)
+            .unwrap_or_else(|error| panic!("the committed fixture misses the profile: {error}"));
     }
 }
