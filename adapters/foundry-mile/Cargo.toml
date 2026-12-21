@@ -1,0 +1,13 @@
+[package]
+name = "arcana-foundry-mile"
+description = "Thin Foundry Mile adapter: run a project's race through Foundry Mile's circuit vehicle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arcana-project.workspace = true
+foundry_mile.workspace = true
+
+[lints]
+workspace = true
