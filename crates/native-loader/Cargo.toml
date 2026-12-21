@@ -1,0 +1,18 @@
+[package]
+name = "arcana-native-loader"
+description = "Arcana trusted native plugin loading: a versioned C-compatible entry table and a dynamic-library host loader with ABI and hash checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libloading.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+arcana-sample-scoring.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

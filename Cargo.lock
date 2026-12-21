@@ -303,6 +303,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcana-native-loader"
+version = "0.1.0"
+dependencies = [
+ "arcana-sample-scoring",
+ "libloading",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "arcana-package"
 version = "0.1.0"
 dependencies = [
@@ -340,6 +351,15 @@ version = "0.1.0"
 dependencies = [
  "arcana-project",
  "bevy",
+ "serde_json",
+]
+
+[[package]]
+name = "arcana-sample-scoring"
+version = "0.1.0"
+dependencies = [
+ "arcana-native-loader",
+ "serde",
  "serde_json",
 ]
 
