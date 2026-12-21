@@ -103,22 +103,23 @@ mod tests {
     use super::*;
     use crate::loader::tests::sample_plugin_path;
 
-    /// A dedicated instance id for the scoring baseline tests, isolated from
-    /// the loader tests.
-    const INSTANCE: u32 = 301;
+    // Each test gets its own instance id. The sample plugin keeps its state in
+    // a process-wide map keyed by instance id, and the test harness runs tests
+    // in parallel threads, so two tests sharing an id would interleave their
+    // init/tick/shutdown calls and corrupt each other's scores.
 
     #[test]
     fn the_scoring_baseline_is_deterministic() {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
-        let first = run_scoring(&plugin, INSTANCE).expect("the baseline records");
-        let second = run_scoring(&plugin, INSTANCE).expect("the baseline records again");
+        let first = run_scoring(&plugin, 301).expect("the baseline records");
+        let second = run_scoring(&plugin, 301).expect("the baseline records again");
         assert_eq!(first, second, "the same plugin produces the same baseline");
     }
 
     #[test]
     fn the_scoring_baseline_matches_its_workload() {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
-        let baseline = run_scoring(&plugin, INSTANCE).expect("the baseline records");
+        let baseline = run_scoring(&plugin, 302).expect("the baseline records");
 
         assert_eq!(baseline.input, SCORING_WORKLOAD, "the baseline records the input");
         assert_eq!(baseline.ticks, SCORING_WORKLOAD.len(), "the tick count matches");
@@ -137,7 +138,7 @@ mod tests {
     #[test]
     fn a_different_workload_scores_differently() {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
-        let baseline = run_scoring_with(&plugin, INSTANCE, &[2.0, 2.0]).expect("the baseline records");
+        let baseline = run_scoring_with(&plugin, 303, &[2.0, 2.0]).expect("the baseline records");
         assert_eq!(baseline.ticks, 2);
         assert!((baseline.score - 4.0).abs() < 1e-9, "2.0 + 2.0 scores 4.0");
     }
@@ -152,7 +153,7 @@ mod tests {
     #[test]
     fn the_recorded_baseline_is_reproducible() {
         let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
-        let fresh = run_scoring(&plugin, INSTANCE).expect("the baseline records");
+        let fresh = run_scoring(&plugin, 304).expect("the baseline records");
         let recorded = load_baseline();
         assert_eq!(
             fresh, recorded,
