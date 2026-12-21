@@ -194,6 +194,37 @@ pub const TARGET_PROFILE: TargetProfile = TargetProfile {
     min_checkpoints: COURSE.len(),
 };
 
+/// The environment a recorded baseline was captured in, recorded alongside the
+/// results so the baseline can be attributed and reproduced.
+///
+/// The simulation itself is deterministic and pure; this metadata is filled in
+/// by the `record_race` binary, not by the library.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaselineMeta {
+    /// The fixed simulation tick rate the drive runs at, in milliseconds.
+    pub tick_ms: u64,
+    /// The drive's random seed, or `null`: this drive is deterministic.
+    pub seed: Option<u64>,
+    /// The Rust toolchain the baseline was captured with.
+    pub toolchain: String,
+    /// The hardware the baseline was captured on.
+    pub hardware: String,
+    /// A stable hash of the workspace dependency lockfile.
+    pub lockfile: String,
+    /// The rendering settings, or `null`: this baseline is headless.
+    pub rendering: Option<String>,
+}
+
+/// A committed baseline: the environment it was captured in, plus the recorded
+/// race. The replay and profile gates operate on [`Self::race`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Baseline {
+    /// The environment the drive was captured in.
+    pub meta: BaselineMeta,
+    /// The recorded race.
+    pub race: RaceRecord,
+}
+
 /// The deterministic circuit autopilot a recorded drive runs on: the same
 /// control law Foundry Mile's own `full_circuit_is_drivable` test uses —
 /// steer toward the next gate, cut across the inside of a corner when the
@@ -374,15 +405,19 @@ mod tests {
         assert!(!recorded.telemetry.is_empty(), "the drive leaves a telemetry profile");
     }
 
+    /// Load the committed baseline fixture.
+    fn load_baseline() -> Baseline {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/race.json");
+        serde_json::from_slice(&std::fs::read(&path).expect("the fixture is committed"))
+            .expect("the fixture parses")
+    }
+
     #[test]
     fn recorded_race_fixture_replays() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/race.json");
-        let fixture: RaceRecord =
-            serde_json::from_slice(&std::fs::read(&path).expect("the fixture is committed"))
-                .expect("the fixture parses");
+        let baseline = load_baseline();
         assert_eq!(
-            replay_race(&fixture),
-            fixture,
+            replay_race(&baseline.race),
+            baseline.race,
             "the committed fixture replays on this revision"
         );
     }
@@ -393,13 +428,23 @@ mod tests {
         TARGET_PROFILE
             .check(&record)
             .unwrap_or_else(|error| panic!("a recorded race misses the profile: {error}"));
-
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/race.json");
-        let fixture: RaceRecord =
-            serde_json::from_slice(&std::fs::read(&path).expect("the fixture is committed"))
-                .expect("the fixture parses");
         TARGET_PROFILE
-            .check(&fixture)
+            .check(&load_baseline().race)
             .unwrap_or_else(|error| panic!("the committed fixture misses the profile: {error}"));
+    }
+
+    #[test]
+    fn committed_baseline_records_its_environment() {
+        let baseline = load_baseline();
+        assert_eq!(baseline.meta.tick_ms, RACE_TICK_MS, "the tick rate is recorded");
+        assert!(!baseline.meta.toolchain.is_empty(), "the toolchain is recorded");
+        assert!(!baseline.meta.hardware.is_empty(), "the hardware is recorded");
+        assert!(
+            baseline.meta.lockfile.starts_with("fnv1a64:"),
+            "the lockfile hash is recorded: {}",
+            baseline.meta.lockfile
+        );
+        assert_eq!(baseline.meta.seed, None, "the deterministic drive records no seed");
+        assert_eq!(baseline.meta.rendering, None, "the headless drive records no rendering");
     }
 }
