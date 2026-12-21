@@ -49,6 +49,25 @@ pub fn capture_traffic(time_ms: u64, players: &[Car]) -> TrafficWorkload {
     TrafficWorkload { time_ms, poses }
 }
 
+/// A captured Foundry Mile drive: traffic poses sampled at a fixed sequence of
+/// simulation times, each `step_ms` apart, starting at `start_ms`.
+///
+/// `traffic::sample` is pure — the same `(start_ms, step_ms, ticks, players)`
+/// always yields the same sequence — so a drive recorded once can be replayed
+/// and compared pose-for-pose in a later run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drive {
+    pub samples: Vec<TrafficWorkload>,
+}
+
+/// Record a Foundry Mile traffic drive of `ticks` samples, `step_ms` apart.
+pub fn capture_drive(start_ms: u64, step_ms: u64, ticks: u64, players: &[Car]) -> Drive {
+    let samples = (0..ticks)
+        .map(|tick| capture_traffic(start_ms + tick * step_ms, players))
+        .collect();
+    Drive { samples }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +87,17 @@ mod tests {
         let early = capture_traffic(0, &players);
         let later = capture_traffic(5_000, &players);
         assert_ne!(early, later, "traffic is time-stepped, not static");
+    }
+
+    #[test]
+    fn drive_replay_reproduces_the_sequence() {
+        let players = vec![Car::new(0)];
+        let recorded = capture_drive(0, 1_000, 12, &players);
+        let replayed = capture_drive(0, 1_000, 12, &players);
+        assert_eq!(recorded, replayed, "a replayed drive must match pose-for-pose");
+        assert_eq!(recorded.samples.len(), 12, "every tick is captured");
+        let times: Vec<u64> = recorded.samples.iter().map(|s| s.time_ms).collect();
+        assert_eq!(times.first(), Some(&0), "the drive starts at the recorded start");
+        assert!(times.windows(2).all(|w| w[1] > w[0]), "the clock advances monotonically");
     }
 }
