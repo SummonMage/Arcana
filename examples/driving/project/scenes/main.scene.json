@@ -24,6 +24,36 @@
           "data": { "linear": [0.0, 0.0, -5.0] }
         }
       ]
+    },
+    {
+      "id": "checkpoint-0",
+      "prefab": null,
+      "components": [
+        {
+          "kind": "Transform",
+          "data": { "translation": [0.0, 0.0, -50.0] }
+        }
+      ]
+    },
+    {
+      "id": "checkpoint-1",
+      "prefab": null,
+      "components": [
+        {
+          "kind": "Transform",
+          "data": { "translation": [0.0, 0.0, -100.0] }
+        }
+      ]
+    },
+    {
+      "id": "checkpoint-2",
+      "prefab": null,
+      "components": [
+        {
+          "kind": "Transform",
+          "data": { "translation": [0.0, 0.0, -150.0] }
+        }
+      ]
     }
   ]
 }
