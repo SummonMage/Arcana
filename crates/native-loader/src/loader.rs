@@ -239,6 +239,34 @@ impl NativePlugin {
             shutdown(plugin_id);
         }
     }
+
+    /// Hot-reload the plugin: snapshot `instance`'s state, load the library at
+    /// `new_path`, and restore the state into the new plugin under the same
+    /// instance id.
+    ///
+    /// This is the swap a hot reload performs. The host keeps running, replaces
+    /// the scoring library — for example with a freshly built one — and carries
+    /// the running state across, so a change to the scoring logic does not lose
+    /// the game's progress. The caller owns the returned plugin; the original
+    /// can then be dropped, unloading its library.
+    ///
+    /// The new library is validated exactly as [`NativePlugin::load`] validates
+    /// one: its ABI version and layout size are checked before any of its logic
+    /// runs, and its state is only restored once it has been accepted.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`NativePlugin::snapshot`],
+    /// [`NativePlugin::load`], [`NativePlugin::init`] and
+    /// [`NativePlugin::restore`]. A stateless plugin cannot be hot-reloaded,
+    /// because it has no snapshot entry to carry across.
+    pub fn hot_reload(&self, instance: u32, new_path: impl AsRef<Path>) -> Result<Self, PluginError> {
+        let state = self.snapshot(instance)?;
+        let new_plugin = Self::load(new_path)?;
+        new_plugin.init(instance)?;
+        new_plugin.restore(instance, &state)?;
+        Ok(new_plugin)
+    }
 }
 
 /// Validate an entry table's ABI version and layout size before any plugin
@@ -394,5 +422,55 @@ pub(crate) mod tests {
 
         plugin.shutdown(instance);
         plugin.shutdown(fresh);
+    }
+
+    /// Copy the sample plugin library to a fresh temporary path.
+    ///
+    /// Loading a copy from a new path makes `dlopen` treat it as a genuinely new
+    /// library — with its own data segment — so a hot reload swaps in a real
+    /// second plugin rather than reusing the first. That is what lets the hot
+    /// reload test prove the state was transferred, not merely shared.
+    fn copy_sample_to_temp() -> PathBuf {
+        let mut dst = std::env::temp_dir();
+        dst.push(format!(
+            "arcana_sample_scoring_hot_reload_{}.{}",
+            std::process::id(),
+            std::env::consts::DLL_EXTENSION
+        ));
+        std::fs::copy(sample_plugin_path(), &dst).expect("the sample plugin copies to a temp path");
+        dst
+    }
+
+    #[test]
+    fn a_hot_reload_swaps_the_plugin_and_keeps_the_score() {
+        let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
+        let instance = 204;
+        plugin.init(instance).expect("the instance initializes");
+
+        // Accumulate a score with the original plugin.
+        let input =
+            serde_json::to_vec(&serde_json::json!({ "value": 1.5 })).expect("input serializes");
+        plugin.tick(instance, &input).expect("the tick runs");
+
+        // Simulate a rebuilt plugin: load a copy of the library from a fresh
+        // path, so the host swaps in a genuinely new library. The running score
+        // must carry across the swap.
+        let rebuilt = copy_sample_to_temp();
+        let swapped = plugin.hot_reload(instance, &rebuilt).expect("the hot reload swaps");
+
+        // The swapped plugin continues from the carried-over score: 1.5 + 2.5.
+        let next =
+            serde_json::to_vec(&serde_json::json!({ "value": 2.5 })).expect("input serializes");
+        let output = swapped.tick(instance, &next).expect("the tick runs on the new plugin");
+        let reported: serde_json::Value = serde_json::from_slice(&output).expect("output parses");
+        let score = reported["score"].as_f64().expect("the score is a number");
+        assert!(
+            (score - 4.0).abs() < 1e-9,
+            "the score carried across the hot reload: 1.5 + 2.5 = 4.0, got {score}"
+        );
+
+        swapped.shutdown(instance);
+        plugin.shutdown(instance);
+        std::fs::remove_file(&rebuilt).ok();
     }
 }
