@@ -60,6 +60,10 @@ pub enum PluginError {
     /// The plugin has no entry for the requested operation.
     #[error("the plugin has no {0} entry")]
     MissingEntryFor(&'static str),
+    /// A plugin payload could not be serialized, parsed, or lacked an expected
+    /// field.
+    #[error("invalid plugin payload: {0}")]
+    InvalidPayload(String),
 }
 
 impl NativePlugin {
@@ -279,7 +283,7 @@ fn hash_file(path: &Path) -> Result<String, PluginError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Path to the sample scoring plugin's dynamic library.
@@ -288,7 +292,7 @@ mod tests {
     /// the target directory, one level above the `deps` directory the test
     /// binary itself lives in. Navigating up from the running test binary finds
     /// it wherever the target directory lives.
-    fn sample_plugin_path() -> PathBuf {
+    pub(crate) fn sample_plugin_path() -> PathBuf {
         let file_name = format!(
             "{}arcana_sample_scoring.{}",
             if cfg!(windows) { "" } else { "lib" },

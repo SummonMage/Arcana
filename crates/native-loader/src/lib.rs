@@ -49,6 +49,8 @@
 
 pub mod abi;
 pub mod loader;
+pub mod scoring;
 
 pub use abi::{ArcanaPluginEntry, ABI_VERSION};
 pub use loader::{NativePlugin, PluginError, DEFAULT_OUTPUT_CAP, ENTRY_SYMBOL};
+pub use scoring::{run_scoring, run_scoring_with, ScoringBaseline, SCORING_WORKLOAD};
