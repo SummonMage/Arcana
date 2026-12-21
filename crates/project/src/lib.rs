@@ -367,6 +367,54 @@ impl RaceEditor {
     }
 }
 
+/// Whether an edit to a race preserves the racer's progress.
+///
+/// This is the explicit rule Phase 2 asks for: which changes let a running race
+/// keep going, and which require a restart.
+///
+/// Progress is preserved when the new checkpoint sequence has the old one as a
+/// **prefix** — the checkpoints the racer has already passed, and the ones it
+/// must still pass, are unchanged, and only *trailing* checkpoints may be added.
+/// Changing the time limit or the supported behaviors always preserves progress,
+/// because they do not touch the checkpoint geometry.
+///
+/// An edit that reorders checkpoints, inserts one into the middle, removes one,
+/// or replaces one **requires a restart**: the racer's position in the sequence
+/// is invalidated, so the race starts over from the beginning.
+///
+/// ```
+/// use arcana_project::{edit_preserves_progress, EntityId, Race};
+///
+/// let before = Race {
+///     checkpoints: vec![EntityId("gate-0".into()), EntityId("gate-1".into())],
+///     ..Default::default()
+/// };
+///
+/// // Appending a trailing checkpoint preserves progress.
+/// let mut after = before.clone();
+/// after.checkpoints.push(EntityId("gate-2".into()));
+/// assert!(edit_preserves_progress(&before, &after));
+///
+/// // Reordering the checkpoints requires a restart.
+/// let mut reordered = before.clone();
+/// reordered.checkpoints.reverse();
+/// assert!(!edit_preserves_progress(&before, &reordered));
+/// ```
+#[must_use]
+pub fn edit_preserves_progress(before: &Race, after: &Race) -> bool {
+    // The new sequence must be at least as long as the old one, and agree with
+    // it on every position the old sequence occupied: the old sequence is a
+    // prefix of the new one. Time-limit and behavior changes leave the
+    // checkpoints equal, so they are a prefix of themselves and preserve
+    // progress.
+    after.checkpoints.len() >= before.checkpoints.len()
+        && after
+            .checkpoints
+            .iter()
+            .zip(&before.checkpoints)
+            .all(|(after, before)| after == before)
+}
+
 /// Canonical project-relative paths, shared by the loader and tooling.
 ///
 /// A project directory always contains an `arcana.toml` manifest; the entry
@@ -711,5 +759,57 @@ mod tests {
         let saved = editor.save().expect("the race serializes");
         let back = Race::from_json(&saved).expect("the saved race parses");
         assert_eq!(back, race, "a saved race round-trips to the same race");
+    }
+
+    #[test]
+    fn a_time_limit_or_behavior_change_preserves_progress() {
+        let race = Race {
+            checkpoints: vec![EntityId("gate-0".into()), EntityId("gate-1".into())],
+            time_limit_ms: Some(1_000),
+            ..Default::default()
+        };
+        // Changing the time limit or the behaviors does not touch the checkpoints,
+        // so progress is preserved.
+        let mut retimed = race.clone();
+        retimed.time_limit_ms = Some(2_000);
+        assert!(edit_preserves_progress(&race, &retimed));
+
+        let mut rebehaviored = race.clone();
+        rebehaviored.behaviors.push("traffic".into());
+        assert!(edit_preserves_progress(&race, &rebehaviored));
+    }
+
+    #[test]
+    fn appending_a_trailing_checkpoint_preserves_progress() {
+        let race = Race {
+            checkpoints: vec![EntityId("gate-0".into()), EntityId("gate-1".into())],
+            ..Default::default()
+        };
+        let mut extended = race.clone();
+        extended.checkpoints.push(EntityId("gate-2".into()));
+        assert!(edit_preserves_progress(&race, &extended), "appending preserves progress");
+    }
+
+    #[test]
+    fn reordering_removing_or_replacing_a_checkpoint_requires_a_restart() {
+        let race = Race {
+            checkpoints: vec![EntityId("gate-0".into()), EntityId("gate-1".into())],
+            ..Default::default()
+        };
+
+        // Reordering.
+        let mut reordered = race.clone();
+        reordered.checkpoints.reverse();
+        assert!(!edit_preserves_progress(&race, &reordered), "reordering restarts");
+
+        // Removing.
+        let mut shortened = race.clone();
+        shortened.checkpoints.pop();
+        assert!(!edit_preserves_progress(&race, &shortened), "removing restarts");
+
+        // Replacing a checkpoint.
+        let mut replaced = race.clone();
+        replaced.checkpoints[1] = EntityId("gate-9".into());
+        assert!(!edit_preserves_progress(&race, &replaced), "replacing restarts");
     }
 }
