@@ -1,0 +1,13 @@
+# Patterns to ignore when building packages.
+# This prevents project files (VCS, CI, tooling) from ending up in the chart
+# package. See https://helm.sh/docs/howto/charts_tips_and_tricks/
+.git*
+*.tmproj
+.vscode/
+*.swp
+*.bak
+.helmignore
+CI/
+examples/
+README.md
+CHECKS.md

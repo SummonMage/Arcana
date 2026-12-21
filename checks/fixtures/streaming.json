@@ -1,0 +1,57 @@
+{
+  "note": "Box 617 streaming scenes: the replay gate must fail an incomplete but faster scene and pass a complete-and-faithful one. Each scene is a deterministic arrival schedule; `expect` pins the gate verdict (pass | incomplete | over_target_tick).",
+  "scenes": [
+    {
+      "name": "complete_and_faster",
+      "expect": "pass",
+      "record": {
+        "tick_ms": 33,
+        "target_tick": 200,
+        "finish_tick": 150,
+        "required_assets": [
+          { "id": "terrain", "arrival_tick": 40 },
+          { "id": "decal", "arrival_tick": 120 }
+        ]
+      }
+    },
+    {
+      "name": "incomplete_but_faster",
+      "expect": "incomplete",
+      "record": {
+        "tick_ms": 33,
+        "target_tick": 200,
+        "finish_tick": 100,
+        "required_assets": [
+          { "id": "terrain", "arrival_tick": 40 },
+          { "id": "decal", "arrival_tick": 160 }
+        ]
+      }
+    },
+    {
+      "name": "incomplete_and_slower",
+      "expect": "over_target_tick",
+      "record": {
+        "tick_ms": 33,
+        "target_tick": 200,
+        "finish_tick": 260,
+        "required_assets": [
+          { "id": "terrain", "arrival_tick": 40 },
+          { "id": "decal", "arrival_tick": 300 }
+        ]
+      }
+    },
+    {
+      "name": "complete_and_slower",
+      "expect": "over_target_tick",
+      "record": {
+        "tick_ms": 33,
+        "target_tick": 200,
+        "finish_tick": 240,
+        "required_assets": [
+          { "id": "terrain", "arrival_tick": 40 },
+          { "id": "decal", "arrival_tick": 120 }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+# Representative production-style values for the Arcana cosmos chart.
+#
+#   helm template cosmos ./infra/helm/cosmos -f ./infra/helm/cosmos/examples/production.yaml
+#   helm upgrade --install cosmos ./infra/helm/cosmos \
+#     --namespace cosmos -f ./infra/helm/cosmos/examples/production.yaml
+#
+# Non-secret overrides only: credentials stay in existing Kubernetes Secrets
+# (referenced by name under externalServices.*) so they never enter values
+# or release history. Durable state lives in the external database / queue /
+# object store, so uninstalling the release loses nothing.
+replicaCount: 3
+
+image:
+  repository: ghcr.io/example/arcana-server
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: cosmos.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: cosmos-example-tls
+      hosts:
+        - cosmos.example.com
+
+# Scaling per environment: the HPA owns the replica count in production.
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# Namespace budgeting: the chart owns the ResourceQuota and LimitRange so
+# the deployment checks can verify the pods fit within them.
+quota:
+  enabled: true
+  hard:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi
+    pods: "20"
+  limitRange:
+    enabled: true
+    default:
+      cpu: 500m
+      memory: 512Mi
+    defaultRequest:
+      cpu: 100m
+      memory: 128Mi
+    max:
+      cpu: "2"
+      memory: 2Gi
+
+networkPolicy:
+  enabled: true
+
+externalServices:
+  database:
+    url: postgres://cosmos-db.internal:5432/arcana
+    existingSecret: cosmos-db-credentials
+  queue:
+    url: nats://cosmos-queue.internal:4222
+    existingSecret: cosmos-queue-credentials
+  objectStorage:
+    endpoint: https://s3.example.com
+    bucket: arcana-cosmos
+    existingSecret: cosmos-object-storage-credentials
+
+config:
+  ARCANA_ENV: "production"
+  ARCANA_LOG: "info"
+
+# The helm test pod checks the public route through the Service. The Arcana
+# server has no dedicated health endpoint; GET /releases always answers 200.
+test:
+  image: busybox:1.37
+  path: /releases

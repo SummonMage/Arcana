@@ -7,6 +7,12 @@ description = "Arcana arcana-storage-local"
 
 [dependencies]
 arcana-storage.workspace = true
+git2.workspace = true
+hex.workspace = true
+hmac.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
+zip.workspace = true

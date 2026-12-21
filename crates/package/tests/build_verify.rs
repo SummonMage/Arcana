@@ -61,6 +61,7 @@ fn fixture() -> (PathBuf, PathBuf) {
         digest: car_digest.clone(),
         byte_count: car_bytes.len() as u64,
         rights: "CC0-1.0".into(),
+        source_scope: Default::default(),
         import: serde_json::Map::new(),
     };
     fs::write(

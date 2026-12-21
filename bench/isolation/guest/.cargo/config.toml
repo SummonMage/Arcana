@@ -1,0 +1,7 @@
+# The isolation guest deserializes its `Snapshot` input with serde's
+# recursive-descent `Deserialize` impls. At the bench's representative
+# 32-entity scene that path needs more stack than wasm-ld's small default
+# provides, so the guest is linked with a larger stack. Without this, the
+# guest traps inside `Snapshot::deserialize` (fmt::write) at 32 entities.
+[build]
+rustflags = ["-C", "link-arg=-zstack-size=4194304"]

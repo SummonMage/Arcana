@@ -1,0 +1,13 @@
+[package]
+name = "arcana-gameplay-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana native-vs-WASM gameplay measurement harness (Phase 4)"
+
+[dependencies]
+arcana-gameplay-sdk.workspace = true
+arcana-wasm-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -74,7 +74,16 @@
 //!
 //! A native crash can take down the process, which is why restart stays the
 //! fallback: persistence of the last good revision is what makes recovery on
-//! the next launch possible.
+//! the next launch possible. [`GoodRevisionStore`] records the last good
+//! revision as a JSON sidecar next to the plugin library, and a fresh loader
+//! instance recovers it with [`GoodRevisionStore::recover`] — after a crash or
+//! a rejected swap.
+//!
+//! The cost of this design is measurable: [`measure_edit_to_play`] times the
+//! edit-to-play hot-swap route against a full rebuild and a player restart,
+//! keeping the fastest of several rounds so the comparison is stable. The hot
+//! swap is expected to be the fastest route — it skips both the build step and
+//! the full cold start.
 //!
 //! # Quick start
 //!
@@ -101,5 +110,8 @@ pub mod loader;
 pub mod scoring;
 
 pub use abi::{ArcanaPluginEntry, ABI_VERSION};
-pub use loader::{NativePlugin, PluginError, DEFAULT_OUTPUT_CAP, ENTRY_SYMBOL};
+pub use loader::{
+    measure_edit_to_play, EditToPlayTiming, GoodRevision, GoodRevisionStore, NativePlugin,
+    PluginError, DEFAULT_OUTPUT_CAP, ENTRY_SYMBOL,
+};
 pub use scoring::{run_scoring, run_scoring_with, ScoringBaseline, SCORING_WORKLOAD};

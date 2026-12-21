@@ -88,8 +88,14 @@ pub trait InferenceProvider: Send + Sync {
 
 /// A job queue shared by engine tooling and editor features. Keeps
 /// bookkeeping (ids, states) independent of the provider implementation.
-#[derive(Debug, Default)]
+///
+/// The queue serializes to JSON so its bookkeeping can be stored and resumed
+/// after an interruption: a queue reloaded from storage continues the id
+/// sequence instead of restarting it, so resumed jobs never collide with ids
+/// handed out before the interruption.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct JobQueue {
+    #[serde(default)]
     next_id: u64,
 }
 
@@ -98,6 +104,28 @@ impl JobQueue {
     pub fn next_id(&mut self, prefix: &str) -> String {
         self.next_id += 1;
         format!("{prefix}-{}", self.next_id)
+    }
+
+    /// Serialize the queue's bookkeeping to JSON text for storage.
+    ///
+    /// Pair with [`JobQueue::from_json`] to resume a queue after an
+    /// interruption.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Resume a queue from JSON text previously produced by
+    /// [`JobQueue::to_json`].
+    ///
+    /// Text written before the `next_id` field existed (or any text missing
+    /// it) resumes from zero.
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// The highest id this queue has handed out (`0` for a fresh queue).
+    pub fn allocated(&self) -> u64 {
+        self.next_id
     }
 }
 
@@ -112,5 +140,35 @@ mod tests {
         let b = q.next_id("job");
         assert_ne!(a, b);
         assert!(a.starts_with("job-"));
+    }
+
+    #[test]
+    fn job_queue_resumes_from_storage_after_interruption() {
+        let mut queue = JobQueue::default();
+        let first = queue.next_id("job");
+        let second = queue.next_id("job");
+        assert_eq!(first, "job-1");
+        assert_eq!(second, "job-2");
+
+        // An interruption: persist the bookkeeping, then resume from storage.
+        let stored = queue.to_json().expect("queue serializes");
+
+        let mut resumed = JobQueue::from_json(&stored).expect("queue resumes");
+        assert_eq!(resumed.allocated(), 2, "resumed queue knows its history");
+
+        // Resumed ids continue the sequence and never reuse pre-interruption
+        // ids.
+        let third = resumed.next_id("job");
+        assert_eq!(third, "job-3");
+        assert_ne!(first, third);
+        assert_ne!(second, third);
+    }
+
+    #[test]
+    fn job_queue_resumes_from_empty_storage_as_fresh() {
+        // Storage written without the counter (or empty) resumes from zero.
+        let mut resumed = JobQueue::from_json("{}").expect("empty json resumes");
+        assert_eq!(resumed.allocated(), 0);
+        assert_eq!(resumed.next_id("job"), "job-1");
     }
 }

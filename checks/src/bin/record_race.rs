@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use arcana_checks::{Baseline, BaselineMeta, RACE_TICK_MS};
+use arcana_checks::{Baseline, BaselineMeta, FrameRecorder, RACE_TICK_MS};
 
 fn main() {
     let race = arcana_checks::record_race(RACE_TICK_MS, 7_000);
@@ -23,7 +23,18 @@ fn main() {
         // The headless drive renders nothing, so there are no rendering settings.
         rendering: None,
     };
-    let baseline = Baseline { meta, race };
+    // Record the run's frame-time and memory profile alongside the race. A
+    // headless run renders no frames, so no frame times are captured — but the
+    // peak memory is real and worth pinning. A desktop run records frame times
+    // here too, via the same [`FrameRecorder`].
+    let mut recorder = FrameRecorder::new();
+    recorder.note_memory(peak_memory_bytes());
+    let frame_profile = recorder.finish();
+    let baseline = Baseline {
+        meta,
+        race,
+        frame_profile: Some(frame_profile),
+    };
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     std::fs::create_dir_all(&dir).expect("the fixture directory exists");
@@ -99,4 +110,21 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// The process's peak resident set size in bytes, from `/proc/self/status` on
+/// Linux, else `0`. The value is advisory: a run without a readable proc
+/// filesystem simply records a zero peak.
+fn peak_memory_bytes() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Ok(kb) = rest.trim().trim_end_matches(" kB").trim().parse::<u64>() {
+                return kb * 1024;
+            }
+        }
+    }
+    0
 }

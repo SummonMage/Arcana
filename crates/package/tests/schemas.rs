@@ -77,6 +77,7 @@ fn emit_schema_samples() {
         digest: Digest::of(b"car"),
         byte_count: 3,
         rights: "CC0-1.0".into(),
+        source_scope: Default::default(),
         import: serde_json::Map::new(),
     };
     write_sample(

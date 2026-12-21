@@ -24,6 +24,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arcana_storage::{Digest, ObjectMeta, ObjectStore, StorageError};
 
+pub mod archive;
+pub mod backup;
+pub mod git;
+pub mod s3;
+
+pub use arcana_storage::sync::{RemoteStore, SyncError, SyncFailure, SyncReport, SyncStage};
+
 /// A content-addressed object store backed by a local directory.
 ///
 /// Objects are immutable: `put` never overwrites an existing object. `get`

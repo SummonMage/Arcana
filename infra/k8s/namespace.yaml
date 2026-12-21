@@ -1,0 +1,29 @@
+# infra/k8s — un-templated manifests
+#
+# This directory holds plain Kubernetes manifests that are NOT templated by
+# Helm. Per PLAN.md's repo-structure guidance:
+#
+#   - infra/helm/cosmos/  -> Chart.yaml, values, templates, tests, README,
+#                            examples  (everything Helm renders)
+#   - infra/k8s/          -> manifests that are NOT templated
+#
+# The Cosmos chart renders every manifest the *release* needs (Deployment,
+# Service, ConfigMap, Ingress, HPA, NetworkPolicy, ResourceQuota, LimitRange,
+# ServiceAccount, and the `helm test` pod). The one thing it deliberately does
+# NOT own is the **Namespace** the release is installed into: a chart installs
+# into a namespace but does not create it, so the namespace is bootstrapped
+# out-of-band. That bootstrap manifest lives here.
+#
+# Apply with:
+#   kubectl apply -f infra/k8s/
+#
+# Each hosted service added in phase 6 gets its own namespace (either a manifest
+# here, or `helm install --create-namespace`). See the chart README's
+# "Adding another hosted service (phase 6)" section.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cosmos-ci
+  labels:
+    app.kubernetes.io/part-of: arcana
+    app.kubernetes.io/managed-by: hand

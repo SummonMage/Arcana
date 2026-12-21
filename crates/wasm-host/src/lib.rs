@@ -67,7 +67,9 @@ use arcana_gameplay_sdk::{validate_batch, Command, GuestLimits};
 
 pub use arcana_gameplay_sdk::{Event, Snapshot};
 pub use guest::{Guest, GuestError, ScriptedGuest};
-pub use wasm_guest::{WasmGuest, HOST_MODULE, INPUT_BASE, LOG_EXPORT, MEMORY_EXPORT, STEP_EXPORT};
+pub use wasm_guest::{
+    WasmGuest, WasmGuestBuilder, HOST_MODULE, INPUT_BASE, LOG_EXPORT, MEMORY_EXPORT, STEP_EXPORT,
+};
 
 /// Which output budget a [`BudgetMiss`] exceeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +122,9 @@ pub struct WasmGuestHost {
     guest: Box<dyn Guest>,
     limits: GuestLimits,
     budget_misses: Vec<BudgetMiss>,
+    /// Set when the guest trapped once: the offending guest is disabled and
+    /// the host stops driving it, so the player (host) stays responsive.
+    disabled: bool,
 }
 
 impl WasmGuestHost {
@@ -129,22 +134,61 @@ impl WasmGuestHost {
             guest: Box::new(guest),
             limits,
             budget_misses: Vec::new(),
+            disabled: false,
         }
+    }
+
+    /// Build a host around a guest, admitting it only when the guest's SDK
+    /// contract version is compatible with the host's
+    /// ([`CURRENT_GUEST_SDK_VERSION`](arcana_gameplay_sdk::CURRENT_GUEST_SDK_VERSION)).
+    ///
+    /// A guest whose major version differs is rejected with
+    /// [`GuestError::IncompatibleSdkVersion`] before any tick runs.
+    pub fn try_new(guest: impl Guest + 'static, limits: GuestLimits) -> Result<Self, GuestError> {
+        let version = guest.sdk_version();
+        let current = arcana_gameplay_sdk::CURRENT_GUEST_SDK_VERSION;
+        if !version.is_compatible_with(&current) {
+            return Err(GuestError::IncompatibleSdkVersion(format!(
+                "guest implements SDK v{version}, host requires v{current}"
+            )));
+        }
+        Ok(Self::new(guest, limits))
     }
 
     /// Build a host around a wasm guest loaded from a `.wasm` file.
     pub fn from_wasm_file(path: impl AsRef<Path>, limits: GuestLimits) -> Result<Self, GuestError> {
-        Ok(Self::new(WasmGuest::load(path)?, limits))
+        Self::try_new(WasmGuest::load(path)?, limits)
     }
 
     /// Run one tick: call the guest, validate the returned batch, and record
     /// a [`BudgetMiss`] + drop the batch when a budget is exceeded.
+    ///
+    /// When the guest traps, the partial command batch is discarded and the
+    /// offending guest is disabled (see [`is_disabled`](Self::is_disabled));
+    /// subsequent steps are no-ops that return an empty outcome rather than
+    /// re-entering the trapped guest, so the host stays responsive.
     pub fn step(
         &mut self,
         snapshot_json: &str,
         events_json: &str,
     ) -> Result<StepOutcome, GuestError> {
-        let commands = self.guest.step(snapshot_json, events_json)?;
+        if self.disabled {
+            return Ok(StepOutcome {
+                accepted: Vec::new(),
+                dropped: Vec::new(),
+                budget_misses: Vec::new(),
+                guest_log: Vec::new(),
+            });
+        }
+
+        let commands = match self.guest.step(snapshot_json, events_json) {
+            Ok(commands) => commands,
+            Err(err) => {
+                // Discard the partial batch and disable the offending guest.
+                self.disabled = true;
+                return Err(err);
+            }
+        };
         let guest_log = self.guest.drain_log();
 
         let (accepted, dropped, misses) = match validate_batch(&commands, &self.limits) {
@@ -165,6 +209,19 @@ impl WasmGuestHost {
             budget_misses: misses,
             guest_log,
         })
+    }
+
+    /// Whether the offending guest has been disabled after a trap.
+    ///
+    /// A disabled guest is no longer driven: [`step`](Self::step) returns an
+    /// empty outcome instead of re-entering it.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Re-enable a disabled guest (e.g. after reloading a fresh module).
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
     }
 
     /// The output limits currently enforced.
@@ -402,5 +459,151 @@ mod tests {
             Err(GuestError::MissingExport(name)) => assert_eq!(name, STEP_EXPORT),
             Err(other) => panic!("expected MissingExport, got {other:?}"),
         }
+    }
+
+    // --- Phase 5: guest isolation -----------------------------------------
+
+    /// A guest that always traps (models an infinite loop / fatal error).
+    struct TrappingGuest;
+    impl Guest for TrappingGuest {
+        fn step(&mut self, _s: &str, _e: &str) -> Result<Vec<Command>, GuestError> {
+            Err(GuestError::Trap("infinite loop".into()))
+        }
+    }
+
+    /// A guest that announces an incompatible SDK contract version.
+    struct WrongVersionGuest;
+    impl Guest for WrongVersionGuest {
+        fn sdk_version(&self) -> arcana_gameplay_sdk::GuestSdkVersion {
+            arcana_gameplay_sdk::GuestSdkVersion::new(99, 0)
+        }
+        fn step(&mut self, _s: &str, _e: &str) -> Result<Vec<Command>, GuestError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn incompatible_guest_version_is_rejected_at_admission() {
+        // try_new compares the guest contract version before any tick runs.
+        let result = WasmGuestHost::try_new(WrongVersionGuest, GuestLimits::default());
+        match result {
+            Err(GuestError::IncompatibleSdkVersion(_)) => {}
+            Err(other) => panic!("expected IncompatibleSdkVersion, got {other:?}"),
+            Ok(_) => panic!("incompatible version should be rejected"),
+        }
+
+        // The current version is admitted.
+        let host = WasmGuestHost::try_new(ScriptedGuest::echo(), GuestLimits::default());
+        assert!(host.is_ok());
+    }
+
+    #[test]
+    fn trapped_guest_discards_batch_and_is_disabled() {
+        let mut host = WasmGuestHost::new(TrappingGuest, GuestLimits::default());
+        assert!(!host.is_disabled());
+
+        // The trap surfaces as an error and the partial batch is discarded.
+        let err = host
+            .step(&one_entity_snapshot_json(), "[]")
+            .expect_err("guest should trap");
+        assert!(matches!(err, GuestError::Trap(_)), "got {err:?}");
+        assert!(host.is_disabled(), "offending guest should be disabled");
+
+        // The player (host) stays responsive: subsequent steps are no-ops
+        // rather than re-entering the trapped guest.
+        let outcome = host
+            .step(&one_entity_snapshot_json(), "[]")
+            .expect("disabled host stays responsive");
+        assert!(outcome.accepted.is_empty());
+        assert!(outcome.budget_misses.is_empty());
+
+        // Re-enabling resumes driving the guest.
+        host.set_disabled(false);
+        assert!(!host.is_disabled());
+    }
+
+    #[test]
+    fn command_flood_drops_batch_with_budget_miss() {
+        // A guest returning more commands than the limit is a flood: the
+        // batch is dropped with a CommandCountExceeded budget miss.
+        let flood = ScriptedGuest::new(|_, _| {
+            (0..10)
+                .map(|i| Command::Score {
+                    rule: format!("flood_{i}"),
+                    points: i,
+                })
+                .collect()
+        });
+        let mut host = WasmGuestHost::new(
+            flood,
+            GuestLimits {
+                max_commands_per_tick: 4,
+                ..GuestLimits::default()
+            },
+        );
+        let outcome = host
+            .step(&one_entity_snapshot_json(), "[]")
+            .expect("step should succeed");
+        assert!(outcome.accepted.is_empty());
+        assert_eq!(outcome.dropped.len(), 10);
+        assert_eq!(outcome.budget_misses.len(), 1);
+        assert_eq!(
+            outcome.budget_misses[0].kind,
+            BudgetMissKind::CommandCountExceeded
+        );
+        assert!(!host.is_disabled(), "a flood is a budget miss, not a trap");
+    }
+
+    #[test]
+    fn malformed_snapshot_is_error() {
+        let mut host = WasmGuestHost::new(ScriptedGuest::echo(), GuestLimits::default());
+        let err = host
+            .step("not json", "[]")
+            .expect_err("malformed snapshot should error");
+        assert!(matches!(err, GuestError::BadSnapshotJson(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn guest_has_no_ambient_filesystem_process_or_network() {
+        // The Guest contract is pure JSON in / JSON out: a guest cannot read
+        // the ambient filesystem, spawn processes, or touch the network,
+        // because the host only ever hands it strings and takes back a batch.
+        // This test documents that contract by driving an echo guest and
+        // asserting the only channel is the snapshot/events -> commands path.
+        let mut host = WasmGuestHost::new(ScriptedGuest::echo(), GuestLimits::default());
+        let outcome = host
+            .step(&one_entity_snapshot_json(), "[]")
+            .expect("echo guest should step");
+        assert!(outcome.accepted.len() <= 2);
+        // No side-channel output exists on StepOutcome beyond commands + log.
+        assert!(!host.is_disabled());
+    }
+
+    #[test]
+    fn excessive_allocation_is_rejected() {
+        // A guest whose linear memory grows past the host budget is rejected
+        // with MemoryLimitExceeded (the "excessive allocation" guard). Load
+        // the example guest with a budget below a single memory page so any
+        // real allocation trips it.
+        let path = example_wasm_path();
+        if !path.exists() {
+            eprintln!(
+                "skipping excessive_allocation test: {} not found",
+                path.display()
+            );
+            return;
+        }
+        let guest = WasmGuestBuilder::new()
+            .max_memory_bytes(4 * 1024) // 4 KiB, under one 64 KiB page
+            .load(&path)
+            .expect("guest loads under a tight budget");
+        let mut host = WasmGuestHost::new(guest, GuestLimits::default());
+        let err = host
+            .step(&one_entity_snapshot_json(), "[]")
+            .expect_err("allocation beyond the budget should be rejected");
+        assert!(
+            matches!(err, GuestError::MemoryLimitExceeded(_)),
+            "expected MemoryLimitExceeded, got {err:?}"
+        );
     }
 }

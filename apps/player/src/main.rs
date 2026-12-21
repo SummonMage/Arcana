@@ -6,10 +6,12 @@
 //! arcana-player <PROJECT_DIR> [--ticks <N>] [--window]
 //! ```
 //!
-//! By default the project runs **headlessly**: its manifest and entry scene are
-//! loaded, the scene entities are spawned, `--ticks` fixed simulation steps are
-//! run (default 300) and a short report is printed. The process exits with a
-//! non-zero status if the project failed to load.
+//! By default the project runs **headlessly**: the project's package is
+//! revalidated first (PLAN.md box 746 — see [`revalidate_package`]), then the
+//! manifest and entry scene are loaded, the scene entities are spawned,
+//! `--ticks` fixed simulation steps are run (default 300) and a short report is
+//! printed. The process exits with a non-zero status if revalidation found
+//! issues or the project failed to load.
 //!
 //! Pass `--window` to open a Bevy window instead. (Phase 1 scenes carry no
 //! renderable components, so the window will be empty — it exists to prove the
@@ -19,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use arcana::{HeadlessRunner, ProjectPlugin};
+use arcana_input::camera::SceneCameraPlugin;
+use arcana_player::revalidate_package;
 use bevy::prelude::{App, DefaultPlugins};
 
 /// Default number of fixed simulation steps for a headless run.
@@ -82,16 +86,42 @@ fn main() -> ExitCode {
     }
 }
 
-/// Load and simulate the project headlessly, printing a [`SimulationReport`].
+/// Revalidate the project's package, then load and simulate it headlessly,
+/// printing the revalidation result and a [`SimulationReport`].
+///
+/// Revalidation issues (and hard revalidation errors) fail the run without
+/// simulating, so a corrupt package is never silently played.
 ///
 /// [`SimulationReport`]: arcana::SimulationReport
 fn run_headless(project_dir: &Path, ticks: usize) -> ExitCode {
-    let report = HeadlessRunner::run(project_dir, ticks);
-    println!("{}", report.render());
-    if report.load_errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match revalidate_package(project_dir) {
+        Err(err) => {
+            eprintln!("package revalidation failed: {err}");
+            ExitCode::FAILURE
+        }
+        Ok(report) if !report.is_valid() => {
+            eprintln!(
+                "package revalidation found {} issue(s):",
+                report.issues.len()
+            );
+            for issue in &report.issues {
+                match &issue.path {
+                    Some(path) => eprintln!("  {path}: {}", issue.message),
+                    None => eprintln!("  {}", issue.message),
+                }
+            }
+            ExitCode::FAILURE
+        }
+        Ok(_) => {
+            println!("package revalidation: ok");
+            let report = HeadlessRunner::run(project_dir, ticks);
+            println!("{}", report.render());
+            if report.load_errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }
 
@@ -102,6 +132,9 @@ fn run_windowed(project_dir: &Path) {
     app.add_plugins(ProjectPlugin {
         project_dir: project_dir.to_path_buf(),
     });
+    // Shared scene camera + keyboard/mouse/gamepad input, the same logic the
+    // Studio editor viewport uses (PLAN.md boxes 677/680).
+    app.add_plugins(SceneCameraPlugin);
     app.run();
 }
 

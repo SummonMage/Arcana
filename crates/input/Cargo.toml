@@ -1,0 +1,21 @@
+[package]
+name = "arcana-input"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana arcana-input"
+
+[dependencies]
+bevy = { workspace = true, optional = true }
+
+[features]
+default = []
+# Opt-in Bevy integration: `Resource` markers for the routers so the Studio
+# editor and the exported game can insert them into a Bevy `App`/`World`, plus
+# the input-driven `camera` module (scene camera + Bevy input bridge). The
+# routing logic itself stays Bevy-free by default, so headless logic tests and
+# CI never need a window. The app shells enable this feature.
+bevy = ["dep:bevy"]
+
+[lints]
+workspace = true

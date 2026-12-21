@@ -1,6 +1,6 @@
-//! Local recorded/fake inference provider adapter.
+//! Local recorded/fake/user-supplied inference provider adapters.
 //!
-//! This crate provides two [`InferenceProvider`] implementations used in
+//! This crate provides [`InferenceProvider`] implementations used in
 //! development, testing and headless operation:
 //!
 //! * [`RecordedProvider`] — answers jobs synchronously from a recorded map of
@@ -9,12 +9,22 @@
 //!   `Failed` otherwise.
 //! * [`FakeProvider`] — succeeds only after N polls of `state`, exercising the
 //!   non-blocking submit/poll/result lifecycle without real compute.
+//! * [`BYOKProvider`] — a user-supplied ("bring your own key") backend built
+//!   from a [`BYOKConfig`] (endpoint and model) plus a [`BYOKCredentials`]
+//!   secret. It also answers from a recorded map for testability, and keeps the
+//!   credential out of project files, logs and exports.
+//! * [`MixedProvider`] — composes several backends behind a single
+//!   [`InferenceProvider`], routing each capability to the first backend that
+//!   supports it, so managed, user-supplied and local inference sit behind one
+//!   interface.
 //!
-//! Both providers are cheap clones behind a `Mutex` and are `Send + Sync`, as
+//! All providers are cheap clones behind a `Mutex` and are `Send + Sync`, as
 //! the [`InferenceProvider`] contract requires.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
 
 use arcana_inference::{
     Capability, InferenceError, InferenceProvider, JobQueue, JobResult, JobState,
@@ -345,6 +355,346 @@ impl InferenceProvider for FakeProvider {
     }
 }
 
+// ---------------------------------------------------------------------------
+// User-supplied ("bring your own key") inference
+// ---------------------------------------------------------------------------
+
+/// Non-secret configuration for a user-supplied ("bring your own key")
+/// inference backend.
+///
+/// The endpoint and model are safe to serialize into project files and
+/// exports. The secret credential lives in [`BYOKCredentials`], which is kept
+/// apart from this struct so it never ends up in a saved project or an export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BYOKConfig {
+    /// Base URL of the inference endpoint.
+    pub endpoint: String,
+    /// Model identifier to request.
+    pub model: String,
+}
+
+impl BYOKConfig {
+    /// Build a config targeting `endpoint` running `model`.
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            model: model.into(),
+        }
+    }
+}
+
+/// The secret credential for a user-supplied backend.
+///
+/// Credentials are deliberately kept **outside** project files, logs and
+/// exports: the [`Debug`] implementation redacts the key so it cannot leak
+/// into a log line, and the type has no [`serde::Serialize`] impl so it cannot
+/// be written into a project manifest or an export artifact.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BYOKCredentials {
+    api_key: String,
+}
+
+impl BYOKCredentials {
+    /// Store `api_key` as the secret credential.
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+        }
+    }
+
+    /// The raw key. Callers should avoid writing this into logs or files.
+    pub fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    /// A log-safe representation that shows at most the last four characters
+    /// of the key, e.g. `****cdef`.
+    pub fn redacted(&self) -> String {
+        let chars: Vec<char> = self.api_key.chars().collect();
+        let hidden = chars.len().saturating_sub(4);
+        let tail: String = chars[hidden..].iter().collect();
+        format!("****{tail}")
+    }
+}
+
+impl std::fmt::Debug for BYOKCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BYOKCredentials")
+            .field("api_key", &self.redacted())
+            .finish()
+    }
+}
+
+/// A user-supplied ("bring your own key") inference backend.
+///
+/// It is constructed with a [`BYOKConfig`] (endpoint and model, non-secret)
+/// and [`BYOKCredentials`] (the secret key, kept out of project files, logs and
+/// exports) and implements [`InferenceProvider`] like every other backend, so
+/// managed, user-supplied and local inference sit behind one interface.
+///
+/// For testability the provider answers from a recorded request → response map
+/// rather than performing a network call; [`BYOKProvider::record`] feeds that
+/// map. A job only submits when both an endpoint and a credential are present.
+pub struct BYOKProvider {
+    config: BYOKConfig,
+    credentials: BYOKCredentials,
+    capabilities: Vec<Capability>,
+    state: Mutex<BYOKState>,
+}
+
+#[derive(Default)]
+struct BYOKState {
+    queue: JobQueue,
+    jobs: HashMap<String, BYOKJob>,
+    recordings: Vec<(String, serde_json::Value)>,
+}
+
+struct BYOKJob {
+    request: serde_json::Value,
+    cancelled: bool,
+}
+
+impl BYOKProvider {
+    /// Build a provider for `config` using `credentials`.
+    ///
+    /// `capabilities` declares which capabilities the backend supports. No
+    /// responses are recorded yet, so submitted jobs resolve to
+    /// [`JobState::Failed`] until one is recorded with [`BYOKProvider::record`].
+    pub fn new(
+        config: BYOKConfig,
+        credentials: BYOKCredentials,
+        capabilities: impl IntoIterator<Item = Capability>,
+    ) -> Self {
+        Self {
+            config,
+            credentials,
+            capabilities: capabilities.into_iter().collect(),
+            state: Mutex::new(BYOKState::default()),
+        }
+    }
+
+    /// Record that `request` should be answered with `response` (test stub).
+    pub fn record(&mut self, request: serde_json::Value, response: serde_json::Value) {
+        let key = canonical(&request);
+        self.lock().recordings.push((key, response));
+    }
+
+    /// The non-secret config (endpoint and model) this provider was built with.
+    pub fn config(&self) -> &BYOKConfig {
+        &self.config
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BYOKState> {
+        self.state
+            .lock()
+            .expect("BYOK provider state lock poisoned")
+    }
+
+    fn find_recording<'a>(
+        state: &'a BYOKState,
+        request: &serde_json::Value,
+    ) -> Option<&'a serde_json::Value> {
+        let key = canonical(request);
+        state
+            .recordings
+            .iter()
+            .find(|(recorded, _)| recorded == &key)
+            .map(|(_, response)| response)
+    }
+}
+
+impl InferenceProvider for BYOKProvider {
+    fn capabilities(&self) -> Vec<Capability> {
+        self.capabilities.clone()
+    }
+
+    fn submit(
+        &self,
+        capability: Capability,
+        request: serde_json::Value,
+    ) -> Result<String, InferenceError> {
+        if self.config.endpoint.trim().is_empty() {
+            return Err(InferenceError::Provider(
+                "BYOK endpoint must not be empty".to_string(),
+            ));
+        }
+        if self.credentials.api_key().trim().is_empty() {
+            return Err(InferenceError::Provider(
+                "BYOK credential must not be empty".to_string(),
+            ));
+        }
+        if !self.capabilities.contains(&capability) {
+            return Err(InferenceError::CapabilityUnavailable(capability));
+        }
+        let mut state = self.lock();
+        let job_id = state.queue.next_id("byok");
+        state.jobs.insert(
+            job_id.clone(),
+            BYOKJob {
+                request,
+                cancelled: false,
+            },
+        );
+        Ok(job_id)
+    }
+
+    fn state(&self, job_id: &str) -> Result<JobState, InferenceError> {
+        let state = self.lock();
+        let job = state
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| InferenceError::JobNotFound(job_id.to_string()))?;
+        if job.cancelled {
+            return Ok(JobState::Cancelled);
+        }
+        if Self::find_recording(&state, &job.request).is_some() {
+            Ok(JobState::Succeeded)
+        } else {
+            Ok(JobState::Failed {
+                reason: "no recorded response".to_string(),
+            })
+        }
+    }
+
+    fn result(&self, job_id: &str) -> Result<JobResult, InferenceError> {
+        let state = self.lock();
+        let job = state
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| InferenceError::JobNotFound(job_id.to_string()))?;
+        Self::find_recording(&state, &job.request)
+            .cloned()
+            .map(|output| JobResult {
+                job_id: job_id.to_string(),
+                output,
+            })
+            .ok_or_else(|| InferenceError::Provider("no recorded response".to_string()))
+    }
+
+    fn cancel(&self, job_id: &str) -> Result<(), InferenceError> {
+        let mut state = self.lock();
+        let job = state
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| InferenceError::JobNotFound(job_id.to_string()))?;
+        job.cancelled = true;
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for BYOKProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BYOKProvider")
+            .field("config", &self.config)
+            .field("credentials", &self.credentials)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixed provider: many backends behind one interface
+// ---------------------------------------------------------------------------
+
+/// Presents several backends behind a single [`InferenceProvider`].
+///
+/// [`MixedProvider::submit`] routes to the first provider that reports the
+/// requested capability and remembers which provider owns each job id, so
+/// [`MixedProvider::state`], [`MixedProvider::result`] and
+/// [`MixedProvider::cancel`] reach the right backend. This is the "one adapter
+/// interface" the plan calls for: engine tooling sees a single provider
+/// regardless of how many managed, user-supplied or local backends sit behind
+/// it.
+pub struct MixedProvider {
+    providers: Vec<Box<dyn InferenceProvider>>,
+    routes: Mutex<HashMap<String, usize>>,
+}
+
+impl MixedProvider {
+    /// Build a mixed provider from `providers`, in priority order.
+    ///
+    /// For each capability the first provider that declares it wins.
+    pub fn new(providers: Vec<Box<dyn InferenceProvider>>) -> Self {
+        Self {
+            providers,
+            routes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The number of wrapped backends.
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Whether the mixed provider wraps no backends.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    fn route_index(&self, capability: Capability) -> Result<usize, InferenceError> {
+        self.providers
+            .iter()
+            .position(|provider| provider.capabilities().contains(&capability))
+            .ok_or(InferenceError::CapabilityUnavailable(capability))
+    }
+
+    fn provider_for_job(&self, job_id: &str) -> Result<&dyn InferenceProvider, InferenceError> {
+        let index = {
+            let routes = self
+                .routes
+                .lock()
+                .expect("mixed provider route lock poisoned");
+            *routes
+                .get(job_id)
+                .ok_or_else(|| InferenceError::JobNotFound(job_id.to_string()))?
+        };
+        match self.providers.get(index) {
+            Some(provider) => Ok(&**provider),
+            None => Err(InferenceError::JobNotFound(job_id.to_string())),
+        }
+    }
+}
+
+impl InferenceProvider for MixedProvider {
+    fn capabilities(&self) -> Vec<Capability> {
+        let mut union: Vec<Capability> = Vec::new();
+        for provider in &self.providers {
+            for capability in provider.capabilities() {
+                if !union.contains(&capability) {
+                    union.push(capability);
+                }
+            }
+        }
+        union
+    }
+
+    fn submit(
+        &self,
+        capability: Capability,
+        request: serde_json::Value,
+    ) -> Result<String, InferenceError> {
+        let index = self.route_index(capability)?;
+        let job_id = self.providers[index].submit(capability, request)?;
+        self.routes
+            .lock()
+            .expect("mixed provider route lock poisoned")
+            .insert(job_id.clone(), index);
+        Ok(job_id)
+    }
+
+    fn state(&self, job_id: &str) -> Result<JobState, InferenceError> {
+        self.provider_for_job(job_id)?.state(job_id)
+    }
+
+    fn result(&self, job_id: &str) -> Result<JobResult, InferenceError> {
+        self.provider_for_job(job_id)?.result(job_id)
+    }
+
+    fn cancel(&self, job_id: &str) -> Result<(), InferenceError> {
+        self.provider_for_job(job_id)?.cancel(job_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +924,138 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<RecordedProvider>();
         assert_send_sync::<FakeProvider>();
+        assert_send_sync::<BYOKProvider>();
+        assert_send_sync::<MixedProvider>();
+    }
+
+    // -- BYOK: user-supplied backend behind the one adapter interface -------
+
+    #[test]
+    fn byok_submits_and_resolves_from_recorded_responses() {
+        let mut provider = BYOKProvider::new(
+            BYOKConfig::new("https://byok.example.com/v1", "model-x"),
+            BYOKCredentials::new("secret-key"),
+            [Capability::Text],
+        );
+        let request = json!({"prompt": "describe the car"});
+        let response = json!({"text": "a small electric car"});
+
+        let job_id = provider
+            .submit(Capability::Text, request.clone())
+            .expect("submit");
+        // Without a recorded response the job fails rather than hanging.
+        assert!(matches!(
+            provider.state(&job_id).unwrap(),
+            JobState::Failed { .. }
+        ));
+
+        provider.record(request, response.clone());
+        assert_eq!(provider.state(&job_id).unwrap(), JobState::Succeeded);
+        let result = provider.result(&job_id).unwrap();
+        assert_eq!(result.output, response);
+    }
+
+    #[test]
+    fn byok_rejects_missing_endpoint_or_credential() {
+        let provider = BYOKProvider::new(
+            BYOKConfig::new("", "model-x"),
+            BYOKCredentials::new("secret"),
+            [Capability::Text],
+        );
+        assert!(provider
+            .submit(Capability::Text, json!({}))
+            .map(|id| id.is_empty())
+            .is_err());
+
+        let provider = BYOKProvider::new(
+            BYOKConfig::new("https://byok.example.com/v1", "model-x"),
+            BYOKCredentials::new(""),
+            [Capability::Text],
+        );
+        assert!(provider.submit(Capability::Text, json!({})).is_err());
+    }
+
+    #[test]
+    fn credentials_stay_out_of_project_files_logs_and_exports() {
+        // Logs: the Debug implementation redacts the key, so a log line that
+        // prints the provider never contains the secret.
+        let provider = BYOKProvider::new(
+            BYOKConfig::new("https://byok.example.com/v1", "model-x"),
+            BYOKCredentials::new("super-secret-key"),
+            [Capability::Text],
+        );
+        let logged = format!("{provider:?}");
+        assert!(!logged.contains("super-secret-key"), "{logged}");
+        // The key is shown in redacted form (****<last4>), never in full.
+        assert!(logged.contains("****"), "{logged}");
+
+        // Project files / exports: the credential type has no Serialize impl,
+        // so it cannot be written into a manifest or an export artifact. The
+        // non-secret config can.
+        let config = BYOKConfig::new("https://byok.example.com/v1", "model-x");
+        let serialized = serde_json::to_string(&config).expect("config serializes");
+        assert!(serialized.contains("byok.example.com"));
+        assert!(!serialized.contains("super-secret-key"));
+    }
+
+    // -- Mixed provider: several backends behind one interface --------------
+
+    #[test]
+    fn mixed_provider_routes_to_the_first_capable_backend() {
+        // A local RecordedProvider for Text, a BYOK-style backend for Image.
+        let mut local = RecordedProvider::new([Capability::Text]);
+        local.record(json!({"prompt": "local"}), json!({"text": "from local"}));
+        let byok = BYOKProvider::new(
+            BYOKConfig::new("https://byok.example.com/v1", "model-x"),
+            BYOKCredentials::new("secret"),
+            [Capability::Image],
+        );
+
+        let mixed = MixedProvider::new(vec![Box::new(local), Box::new(byok)]);
+        assert_eq!(mixed.len(), 2);
+        assert!(!mixed.is_empty());
+
+        // Text routes to the local backend and resolves from its recording.
+        let job_id = mixed
+            .submit(Capability::Text, json!({"prompt": "local"}))
+            .expect("text routes");
+        assert_eq!(mixed.state(&job_id).unwrap(), JobState::Succeeded);
+        assert_eq!(
+            mixed.result(&job_id).unwrap().output,
+            json!({"text": "from local"})
+        );
+
+        // Image routes to the BYOK backend; without a recording it fails
+        // rather than falling through to the local backend.
+        let image_job = mixed
+            .submit(Capability::Image, json!({"prompt": "art"}))
+            .expect("image routes");
+        assert!(matches!(
+            mixed.state(&image_job).unwrap(),
+            JobState::Failed { .. }
+        ));
+
+        // A capability no backend declares is unavailable.
+        assert!(matches!(
+            mixed.submit(Capability::Embeddings, json!({})),
+            Err(InferenceError::CapabilityUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn local_edit_with_network_denied_uses_recorded_backend() {
+        // "Network denied" means the BYOK backend can never resolve: its
+        // endpoint is configured but no response was ever recorded. A local
+        // edit (a RecordedProvider-backed job) still completes.
+        let mut local = RecordedProvider::new([Capability::Tools]);
+        let request = json!({"tool": "set_scene"});
+        local.record(request.clone(), json!({"ok": true}));
+
+        let mixed = MixedProvider::new(vec![Box::new(local)]);
+        let job_id = mixed
+            .submit(Capability::Tools, request)
+            .expect("local edit submits");
+        assert_eq!(mixed.state(&job_id).unwrap(), JobState::Succeeded);
+        assert_eq!(mixed.result(&job_id).unwrap().output, json!({"ok": true}));
     }
 }

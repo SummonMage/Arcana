@@ -1,0 +1,64 @@
+{
+  "workload": {
+    "kind": "checkpoint",
+    "entity_count": 32,
+    "ticks": 80,
+    "repeats": 3,
+    "seed": 19465,
+    "ipc_round_trips": 32
+  },
+  "build_profile": "debug",
+  "gpu_advisory": "advisory: render nodes card1, renderD128 present; harness is headless so GPU time is not measured",
+  "native": {
+    "startup_basis": "in-process scenario construction (no process spawn; the harness process is already running)",
+    "startup_ms": 0.853936,
+    "tick_median_ms": 0.00648,
+    "tick_p95_ms": 0.01131,
+    "tick_p99_ms": 0.0156,
+    "tick_mean_ms": 0.006917,
+    "ticks_sampled": 240,
+    "peak_memory_bytes": 12742656,
+    "output_mismatches": 0,
+    "gpu_access": "advisory: render nodes card1, renderD128 present; harness is headless so GPU time is not measured",
+    "ipc_round_trip_ms": null,
+    "notes": [
+      "host calls: 0"
+    ]
+  },
+  "wasm": {
+    "startup_basis": "cold wasmtime module compile + instantiation of the isolation guest (timed separately from steady-state guest ticks)",
+    "startup_ms": 0.004,
+    "tick_median_ms": 0.223019,
+    "tick_p95_ms": 0.31257799999999997,
+    "tick_p99_ms": 0.378168,
+    "tick_mean_ms": 0.225825,
+    "ticks_sampled": 80,
+    "peak_memory_bytes": 71004160,
+    "output_mismatches": 0,
+    "gpu_access": "advisory: render nodes card1, renderD128 present; harness is headless so GPU time is not measured",
+    "ipc_round_trip_ms": null,
+    "notes": [
+      "guest artifact: /home/zac/workspace/arcana/bench/isolation/guest/arcana-isolation-guest.wasm",
+      "bytes copied across guest boundary: 369760",
+      "guest command batches cross-checked against native: 0 mismatches"
+    ]
+  },
+  "isolated": {
+    "startup_basis": "process spawn → child READY announcement (measured from Command::spawn to first stdout line)",
+    "startup_ms": 4.903875,
+    "tick_median_ms": 0.00728,
+    "tick_p95_ms": 0.01366,
+    "tick_p99_ms": 0.030279,
+    "tick_mean_ms": 0.008182,
+    "ticks_sampled": 80,
+    "peak_memory_bytes": 9846784,
+    "output_mismatches": 0,
+    "gpu_access": "advisory: render nodes card1, renderD128 present; harness is headless so GPU time is not measured",
+    "ipc_round_trip_ms": 0.008872000000000001,
+    "notes": [
+      "spawn→ready: 4.904 ms",
+      "IPC round-trip (32 pipe ping/pongs): avg 0.009 ms, min 0.007 ms, max 0.024 ms",
+      "child runs the same native workload in a separate process; isolation primitives (namespaces/Landlock/seccomp/Bubblewrap, AppContainer, App Sandbox, microVM) layer on top of this process boundary and are discussed in the research doc"
+    ]
+  }
+}

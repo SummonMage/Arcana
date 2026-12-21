@@ -9,6 +9,8 @@
 //! returns a buffer the host does not own.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use libloading::{Library, Symbol};
 use sha2::{Digest, Sha256};
@@ -60,6 +62,19 @@ pub enum PluginError {
     /// The plugin has no entry for the requested operation.
     #[error("the plugin has no {0} entry")]
     MissingEntryFor(&'static str),
+    /// The last-good revision sidecar could not be read, written, or parsed.
+    #[error("the last-good revision store {path} failed: {message}")]
+    Store { path: PathBuf, message: String },
+    /// No last-good revision has been recorded for this plugin yet.
+    #[error("no last good revision has been recorded at {path} yet")]
+    NoRecord { path: PathBuf },
+    /// The library on disk no longer matches the recorded last-good revision.
+    #[error("the last good revision of {path} recorded {recorded}, but the library now hashes to {found}")]
+    RevisionMismatch {
+        path: PathBuf,
+        recorded: String,
+        found: String,
+    },
     /// A plugin payload could not be serialized, parsed, or lacked an expected
     /// field.
     #[error("invalid plugin payload: {0}")]
@@ -337,6 +352,297 @@ fn hash_file(path: &Path) -> Result<String, PluginError> {
         .collect())
 }
 
+/// The suffix of the last-good revision sidecar written next to a plugin
+/// library.
+const REVISION_SIDECAR_SUFFIX: &str = ".last-good.json";
+
+/// A recorded last known-good plugin revision.
+///
+/// The revision identifies the exact plugin library build the host last
+/// accepted and ran: its path, its content hash, and the ABI version the host
+/// validated. A fresh loader instance can recover it after a crash or a
+/// rejected (incompatible) swap via [`GoodRevisionStore::recover`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GoodRevision {
+    /// The plugin library path the revision was recorded from.
+    pub plugin_path: PathBuf,
+    /// The library's SHA-256 content hash when it was recorded good.
+    pub file_hash: String,
+    /// The ABI version the host accepted.
+    pub abi_version: u32,
+}
+
+/// Persists the last known-good plugin revision as a JSON sidecar next to the
+/// plugin library, so a fresh launch can recover it after a crash or a
+/// rejected swap.
+///
+/// The sidecar lives at [`GoodRevisionStore::sidecar_path`] — the plugin
+/// library's path with a `.last-good.json` suffix appended. Recording happens
+/// after a successful run; recovery re-validates the library on disk against
+/// the recorded revision before loading it, so a build that changed (or broke)
+/// since the recording is reported instead of loaded.
+#[derive(Debug, Clone)]
+pub struct GoodRevisionStore {
+    sidecar: PathBuf,
+}
+
+impl GoodRevisionStore {
+    /// The sidecar path for the plugin library at `plugin_path`.
+    #[must_use]
+    pub fn sidecar_path(plugin_path: &Path) -> PathBuf {
+        let mut name = plugin_path.as_os_str().to_os_string();
+        name.push(REVISION_SIDECAR_SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// Open the revision store for the plugin library at `plugin_path`.
+    ///
+    /// The sidecar is neither created nor read yet; use [`record`](Self::record)
+    /// to write and [`read`](Self::read) or [`recover`](Self::recover) to read.
+    #[must_use]
+    pub fn open(plugin_path: &Path) -> Self {
+        Self {
+            sidecar: Self::sidecar_path(plugin_path),
+        }
+    }
+
+    /// Record `plugin` as the last known-good revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Store`] when the sidecar cannot be written.
+    pub fn record(&self, plugin: &NativePlugin) -> Result<(), PluginError> {
+        let revision = GoodRevision {
+            plugin_path: plugin.path().to_path_buf(),
+            file_hash: plugin.file_hash().to_string(),
+            abi_version: plugin.entry().abi_version,
+        };
+        let json = serde_json::to_string_pretty(&revision).map_err(|error| PluginError::Store {
+            path: self.sidecar.clone(),
+            message: error.to_string(),
+        })?;
+        std::fs::write(&self.sidecar, json).map_err(|error| PluginError::Store {
+            path: self.sidecar.clone(),
+            message: error.to_string(),
+        })
+    }
+
+    /// Read the recorded last-good revision, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Store`] when the sidecar exists but cannot be
+    /// read or parsed. A missing sidecar is not an error: it yields `None`.
+    pub fn read(&self) -> Result<Option<GoodRevision>, PluginError> {
+        match std::fs::read_to_string(&self.sidecar) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| PluginError::Store {
+                    path: self.sidecar.clone(),
+                    message: error.to_string(),
+                }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(PluginError::Store {
+                path: self.sidecar.clone(),
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Recover the last known-good plugin library on a fresh launch.
+    ///
+    /// Reads the recorded revision, re-validates the library on disk against
+    /// its recorded hash, and loads it only when they match. This is the
+    /// recovery path after a crash (the loader was dropped without a clean
+    /// shutdown) or after an incompatible swap left the previous good build
+    /// in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::NoRecord`] when nothing has been recorded yet,
+    /// [`PluginError::RevisionMismatch`] when the library on disk no longer
+    /// hashes to the recorded revision, [`PluginError::Store`] on sidecar I/O
+    /// failures, and the usual load errors when the library itself is broken.
+    pub fn recover(&self) -> Result<NativePlugin, PluginError> {
+        let revision = self.read()?.ok_or_else(|| PluginError::NoRecord {
+            path: self.sidecar.clone(),
+        })?;
+        let found = hash_file(&revision.plugin_path)?;
+        if found != revision.file_hash {
+            return Err(PluginError::RevisionMismatch {
+                path: revision.plugin_path.clone(),
+                recorded: revision.file_hash,
+                found,
+            });
+        }
+        NativePlugin::load(&revision.plugin_path)
+    }
+}
+
+/// The number of timed rounds each route of [`measure_edit_to_play`] runs.
+///
+/// Wall-clock timing of a single round is noisy — scheduler preemption, page
+/// cache, and dynamic-loader work all jitter — so every route is measured
+/// several times and the fastest round is kept.
+const TIMING_ROUNDS: usize = 5;
+
+/// A measurement of the time from an edit to a playable plugin.
+///
+/// The three routes are the alternatives the crate's hot-reload design is
+/// measured against:
+///
+/// - [`edit_to_play`](Self::edit_to_play): the hot-swap route — load the
+///   freshly built candidate library, initialize the instance, and restore
+///   the carried state. The plugin is playable as soon as the state is
+///   restored; the running score continues.
+/// - [`rebuild`](Self::rebuild): the full-rebuild route — build a fresh
+///   library, then run the same load/init/restore sequence. The build is
+///   simulated here with a copy of the library to a fresh path, because the
+///   host cannot run cargo; the copy stands in for producing new bytes.
+/// - [`restart`](Self::restart): the player-restart route — tear the running
+///   instance down, reinitialize it, re-validate the candidate library
+///   through the cold-start path (read and hash the library bytes), and load
+///   it afresh before restoring the state.
+///
+/// All three routes restore the same state snapshot, so they differ only in
+/// how they reach a playable plugin. The hot-swap route is expected to be the
+/// fastest: it skips both the build step and the full cold start.
+#[derive(Debug, Clone, Copy)]
+pub struct EditToPlayTiming {
+    /// The hot-swap route: load the candidate, initialize the instance, and
+    /// restore the carried state.
+    pub edit_to_play: Duration,
+    /// The full-rebuild route: build a fresh library (simulated with a copy),
+    /// then the same hot-swap sequence.
+    pub rebuild: Duration,
+    /// The player-restart route: tear the instance down, reinitialize it,
+    /// re-validate the library, and cold-start it before restoring the state.
+    pub restart: Duration,
+}
+
+impl EditToPlayTiming {
+    /// Whether the hot-swap route was at least as fast as both alternatives.
+    #[must_use]
+    pub fn hot_swap_is_fastest(&self) -> bool {
+        self.edit_to_play <= self.rebuild && self.edit_to_play <= self.restart
+    }
+}
+
+/// Keeps the simulated rebuild paths unique across calls, rounds, and threads.
+static REBUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Measure the time from an edit to a playable plugin, against a full rebuild
+/// and a player restart.
+///
+/// `plugin`'s instance `instance` holds the state the edit must carry into
+/// the playable plugin; `candidate` is the freshly built plugin library the
+/// edit produces. Each of the three routes in [`EditToPlayTiming`] is timed
+/// [`TIMING_ROUNDS`] times and the fastest round is kept, so the result is
+/// stable enough to compare routes even though a single round is noisy.
+///
+/// The snapshot is taken once, outside the timed rounds: every route restores
+/// the same state, so the routes differ only in how they reach it.
+///
+/// # Side effects
+///
+/// The restart route tears down and reinitializes `instance` on `plugin`;
+/// after the call, `plugin`'s instance is initialized with a fresh (zeroed)
+/// state. The other routes do not touch `plugin`'s instance. Simulated rebuild
+/// copies are removed as they are built.
+///
+/// # Errors
+///
+/// Propagates the usual snapshot, load, init, and restore errors from the
+/// routes, plus [`PluginError::Load`] when a rebuild copy cannot be made.
+pub fn measure_edit_to_play(
+    plugin: &NativePlugin,
+    instance: u32,
+    candidate: &Path,
+) -> Result<EditToPlayTiming, PluginError> {
+    // The state the edit must carry into the playable plugin. Snapshot once,
+    // outside the timed rounds: every route restores this same state, so the
+    // routes differ only in how they reach it.
+    let state = plugin.snapshot(instance)?;
+
+    let mut edit_to_play = Duration::MAX;
+    let mut rebuild = Duration::MAX;
+    let mut restart = Duration::MAX;
+
+    for _ in 0..TIMING_ROUNDS {
+        // Route 1 — hot swap (edit-to-play): load the candidate, initialize
+        // the instance, and restore the carried state.
+        let start = Instant::now();
+        let swapped = NativePlugin::load(candidate)?;
+        swapped.init(instance)?;
+        swapped.restore(instance, &state)?;
+        swapped.shutdown(instance);
+        edit_to_play = edit_to_play.min(start.elapsed());
+
+        // Route 2 — full rebuild: build a fresh library (a copy to a fresh
+        // path stands in for the build), then the same hot-swap sequence.
+        let start = Instant::now();
+        let built = rebuild_copy_path(candidate);
+        let round = rebuild_round(candidate, &built, instance, &state);
+        std::fs::remove_file(&built).ok();
+        round?;
+        rebuild = rebuild.min(start.elapsed());
+
+        // Route 3 — player restart: tear the instance down, reinitialize it,
+        // re-validate the candidate through the cold-start path (read and
+        // hash the library bytes), then load it afresh and restore the state.
+        let start = Instant::now();
+        plugin.shutdown(instance);
+        hash_file(candidate)?;
+        plugin.init(instance)?;
+        let restarted = NativePlugin::load(candidate)?;
+        restarted.init(instance)?;
+        restarted.restore(instance, &state)?;
+        restarted.shutdown(instance);
+        restart = restart.min(start.elapsed());
+    }
+
+    Ok(EditToPlayTiming {
+        edit_to_play,
+        rebuild,
+        restart,
+    })
+}
+
+/// A fresh path for a simulated rebuild: unique per round and per process, so
+/// concurrent measurements never collide.
+fn rebuild_copy_path(candidate: &Path) -> PathBuf {
+    let count = REBUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = candidate.file_name().map_or_else(
+        || "plugin".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    std::env::temp_dir().join(format!(
+        "arcana_rebuild_{}_{}_{name}",
+        std::process::id(),
+        count
+    ))
+}
+
+/// One timed round of the full-rebuild route: build a fresh library (a copy
+/// to a fresh path stands in for the build), then load it, initialize the
+/// instance, and restore the state. The caller removes `built` afterwards.
+fn rebuild_round(
+    candidate: &Path,
+    built: &Path,
+    instance: u32,
+    state: &[u8],
+) -> Result<(), PluginError> {
+    std::fs::copy(candidate, built).map_err(|error| PluginError::Load {
+        path: built.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let plugin = NativePlugin::load(built)?;
+    plugin.init(instance)?;
+    plugin.restore(instance, state)?;
+    plugin.shutdown(instance);
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -344,10 +650,13 @@ pub(crate) mod tests {
     /// Path to a plugin's dynamic library.
     ///
     /// Cargo builds each plugin cdylib — a dev-dependency of this crate — into
-    /// the `deps` directory of the target directory, the same directory the test
-    /// binary itself lives in. Stepping up one level from the running test
-    /// binary finds the freshly built library wherever the target directory
-    /// lives, rather than a stale copy elsewhere in the target tree.
+    /// the `deps` directory of the target directory. The test binary usually
+    /// lives there too, so the freshly built library is looked up beside the
+    /// running test binary; but some cargo builds place the test binary in a
+    /// build-script output directory instead, so when the library is not
+    /// beside it, the target tree is searched upward for a `deps` directory
+    /// holding it. Either way the result is the freshly built library rather
+    /// than a stale copy elsewhere in the tree.
     fn target_dir_plugin_path(stem: &str) -> PathBuf {
         let file_name = format!("{stem}.{}", std::env::consts::DLL_EXTENSION);
         let prefixed = if cfg!(windows) {
@@ -355,10 +664,34 @@ pub(crate) mod tests {
         } else {
             format!("lib{file_name}")
         };
-        let mut path = std::env::current_exe().expect("the test binary has a path");
-        path.pop(); // the deps directory the test binary and the plugin both live in
-        path.push(prefixed);
-        path
+        let exe = std::env::current_exe().expect("the test binary has a path");
+
+        // The conventional location: the plugin beside the test binary.
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join(&prefixed);
+            if beside.exists() {
+                return beside;
+            }
+        }
+
+        // The test binary lives elsewhere (e.g. a build-script output
+        // directory): walk up the target tree looking for a `deps` directory
+        // holding the freshly built library.
+        let mut dir = exe.parent().map(Path::to_path_buf);
+        while let Some(current) = dir {
+            let candidate = current.join("deps").join(&prefixed);
+            if candidate.exists() {
+                return candidate;
+            }
+            dir = current.parent().map(Path::to_path_buf);
+        }
+
+        // Nothing found: fall back to the conventional location so a load
+        // failure names a sensible path.
+        match exe.parent() {
+            Some(dir) => dir.join(prefixed),
+            None => PathBuf::from(prefixed),
+        }
     }
 
     /// Path to the sample scoring plugin's dynamic library.
@@ -620,5 +953,172 @@ pub(crate) mod tests {
         );
 
         plugin.shutdown(instance);
+    }
+
+    #[test]
+    fn edit_to_play_is_not_slower_than_rebuild_or_restart() {
+        let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
+        let instance = 410;
+        plugin.init(instance).expect("the instance initializes");
+        score_tick(&plugin, instance, 1.0);
+
+        // Simulate a rebuilt plugin: a copy of the library at a fresh path.
+        let candidate = copy_sample_to_temp("timing");
+        let timing =
+            measure_edit_to_play(&plugin, instance, &candidate).expect("the measurement runs");
+
+        // The hot-swap route must not be slower than either alternative. The
+        // measurement keeps the fastest of several rounds, so the ordering is
+        // stable even though individual rounds jitter.
+        assert!(
+            timing.edit_to_play <= timing.rebuild,
+            "edit-to-play ({:?}) is no slower than a full rebuild ({:?})",
+            timing.edit_to_play,
+            timing.rebuild
+        );
+        assert!(
+            timing.edit_to_play <= timing.restart,
+            "edit-to-play ({:?}) is no slower than a player restart ({:?})",
+            timing.edit_to_play,
+            timing.restart
+        );
+        assert!(
+            timing.hot_swap_is_fastest(),
+            "the hot swap is the fastest route: {timing:?}"
+        );
+
+        plugin.shutdown(instance);
+        std::fs::remove_file(&candidate).ok();
+    }
+
+    #[test]
+    fn a_fresh_launch_recovers_the_last_good_revision_after_a_crash() {
+        // A plugin copy in a private temp path, so the sidecar never collides
+        // with another test's.
+        let plugin_path = copy_sample_to_temp("crash_recovery");
+
+        // First launch: load, run, and record the last good revision.
+        let plugin = NativePlugin::load(&plugin_path).expect("the plugin loads");
+        let hash = plugin.file_hash().to_string();
+        let instance = 411;
+        plugin.init(instance).expect("the instance initializes");
+        score_tick(&plugin, instance, 1.5);
+        GoodRevisionStore::open(&plugin_path)
+            .record(&plugin)
+            .expect("the revision records");
+
+        // Crash: the loader is dropped without a clean shutdown.
+        drop(plugin);
+
+        // Next launch: a fresh loader instance recovers the last good
+        // revision and runs it from a clean state.
+        let recovered = GoodRevisionStore::open(&plugin_path)
+            .recover()
+            .expect("the recovery loads the last good revision");
+        assert_eq!(
+            recovered.file_hash(),
+            hash,
+            "the recovered plugin is the recorded revision"
+        );
+        let fresh = 412;
+        recovered.init(fresh).expect("the instance initializes");
+        let score = score_tick(&recovered, fresh, 2.5);
+        assert!(
+            (score - 2.5).abs() < 1e-9,
+            "the recovered plugin scores from zero: 2.5, got {score}"
+        );
+        recovered.shutdown(fresh);
+
+        std::fs::remove_file(GoodRevisionStore::sidecar_path(&plugin_path)).ok();
+        std::fs::remove_file(&plugin_path).ok();
+    }
+
+    #[test]
+    fn an_incompatible_swap_leaves_the_last_good_revision_intact() {
+        let plugin_path = copy_sample_to_temp("incompatible_swap");
+
+        // Run and record the good revision, then attempt an incompatible
+        // swap: the host rejects the foreign plugin and keeps running.
+        let plugin = NativePlugin::load(&plugin_path).expect("the plugin loads");
+        let hash = plugin.file_hash().to_string();
+        let instance = 413;
+        plugin.init(instance).expect("the instance initializes");
+        score_tick(&plugin, instance, 1.0);
+        GoodRevisionStore::open(&plugin_path)
+            .record(&plugin)
+            .expect("the revision records");
+        assert!(
+            matches!(
+                plugin.hot_reload(instance, foreign_plugin_path()),
+                Err(PluginError::AbiVersion { .. })
+            ),
+            "the foreign plugin is rejected"
+        );
+
+        // Crash: the loader is dropped without a clean shutdown, so the
+        // rejected swap left nothing running.
+        drop(plugin);
+
+        // Next launch: the recorded good revision is still the sample plugin.
+        let recovered = GoodRevisionStore::open(&plugin_path)
+            .recover()
+            .expect("the recovery loads the last good revision");
+        assert_eq!(
+            recovered.file_hash(),
+            hash,
+            "the rejected swap did not clobber the recorded revision"
+        );
+
+        std::fs::remove_file(GoodRevisionStore::sidecar_path(&plugin_path)).ok();
+        std::fs::remove_file(&plugin_path).ok();
+    }
+
+    #[test]
+    fn a_changed_library_is_reported_as_a_stale_revision() {
+        let plugin_path = copy_sample_to_temp("stale_revision");
+
+        let plugin = NativePlugin::load(&plugin_path).expect("the plugin loads");
+        let recorded = plugin.file_hash().to_string();
+        GoodRevisionStore::open(&plugin_path)
+            .record(&plugin)
+            .expect("the revision records");
+        drop(plugin);
+
+        // A different build lands at the same path: overwrite the library
+        // with the foreign plugin's bytes.
+        std::fs::copy(foreign_plugin_path(), &plugin_path).expect("the library is replaced");
+
+        let foreign_hash = hash_file(&foreign_plugin_path()).expect("the foreign library hashes");
+        match GoodRevisionStore::open(&plugin_path).recover() {
+            Err(PluginError::RevisionMismatch {
+                recorded: found_recorded,
+                found,
+                ..
+            }) => {
+                assert_eq!(found_recorded, recorded, "the recorded hash is reported");
+                assert_eq!(found, foreign_hash, "the on-disk hash is reported");
+            }
+            other => panic!("expected a revision mismatch, got {other:?}"),
+        }
+
+        std::fs::remove_file(GoodRevisionStore::sidecar_path(&plugin_path)).ok();
+        std::fs::remove_file(&plugin_path).ok();
+    }
+
+    #[test]
+    fn recovery_without_a_record_is_an_error() {
+        // A plugin path that has never been recorded: no sidecar exists.
+        let plugin_path = copy_sample_to_temp("never_recorded");
+        match GoodRevisionStore::open(&plugin_path).recover() {
+            Err(PluginError::NoRecord { path }) => {
+                assert_eq!(
+                    path,
+                    GoodRevisionStore::sidecar_path(&plugin_path),
+                    "the missing sidecar is reported"
+                );
+            }
+            other => panic!("expected a missing record, got {other:?}"),
+        }
+        std::fs::remove_file(&plugin_path).ok();
     }
 }

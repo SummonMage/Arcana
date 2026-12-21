@@ -2,14 +2,18 @@
 resolver = "2"
 members = [
     "apps/player",
+    "apps/studio",
     "examples/driving",
     "crates/arcana",
     "crates/runtime",
+    "crates/input",
     "crates/project",
     "crates/storage",
     "crates/inference",
     "crates/mage-bridge",
+    "crates/prompt-rules",
     "crates/gameplay-sdk",
+    "crates/gameplay-bench",
     "crates/native-loader",
     "crates/native-loader/sample",
     "crates/native-loader/foreign",
@@ -17,6 +21,10 @@ members = [
     "crates/wasm-host/guest",
     "crates/package",
     "crates/export",
+    "crates/publish",
+    "crates/cosmos",
+    "apps/server",
+    "bench/isolation",
     "adapters/storage",
     "adapters/inference",
     "adapters/mage",
@@ -47,6 +55,7 @@ arcana-native-loader = { path = "crates/native-loader" }
 arcana-sample-scoring = { path = "crates/native-loader/sample" }
 arcana-foreign-plugin = { path = "crates/native-loader/foreign" }
 arcana-runtime = { path = "crates/runtime" }
+arcana-input = { path = "crates/input" }
 arcana-project = { path = "crates/project" }
 arcana-storage = { path = "crates/storage" }
 arcana-inference = { path = "crates/inference" }
@@ -61,12 +70,25 @@ arcana-inference-mage = { path = "adapters/mage" }
 
 # MAGE engine, embedded as a library so the studio/CLI can drive a model turn.
 mage-core = { path = "../mage/crates/mage-core" }
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 
 # Foundry Mile, the reference workload. Kept in its own repository and pinned
 # to a recorded revision so baseline runs reproduce exactly.
 foundry_mile = { git = "ssh://git@git.cuemu.com/ibytt/foundry-mile.git", rev = "c04b24f4e4dd4ff58cd8d92c95ff331aa731839e", default-features = false }
 glam = "0.29"
 
+# Phase 2a: portable projects. Git records, the offline archive, folder
+# backups and S3-compatible sync all live in adapters/storage.
+git2 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+ureq = "3.5"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
 toml = "0.8"
 wasmtime = "34"
+axum = "0.8"
+
+# local crates (phase 5/6: publishing, hosted services, local server)
+arcana-publish = { path = "crates/publish" }
+arcana-cosmos = { path = "crates/cosmos" }

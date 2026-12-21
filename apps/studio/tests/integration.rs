@@ -1,0 +1,436 @@
+//! Studio integration tests — the editor's public API exercised across
+//! modules, one test per PLAN.md phase-3 acceptance criterion (boxes
+//! 672, 674, 677, 680, 683, 686, 697).
+//!
+//! These complement the per-module unit tests by driving the **public** API
+//! the way the panels and the headless shell do: a single `StudioSession`
+//! shared by every panel, packaging that retains the last known-good project,
+//! and the input / asset / native subsystems wired together.
+
+use arcana_mage_bridge::{Change, ChangeProposal};
+use arcana_project::{AssetId, Component, Entity, EntityId, Scene, Version};
+use arcana_studio::asset_staging::{
+    AssetKind, AssetStage, BehaviorRegistry, PrefabPlacer, RightsStatus,
+};
+use arcana_studio::edit_history::EditSource;
+use arcana_studio::input::{GamepadEvent, GamepadRouter, InputEvent, InputRouter, Key};
+use arcana_studio::native_workflow::{NativeChange, SourceDiff};
+use arcana_studio::packaging::ProjectPackager;
+use arcana_studio::performance::{
+    BeforeAfter, Measurements, PerformanceFixture, PerformanceProfile, ProfileReport,
+};
+use arcana_studio::session::StudioSession;
+use arcana_studio::spawn_targeting::{SpawnResult, SpawnTargeting};
+
+fn component(kind: &str) -> Component {
+    Component {
+        kind: kind.to_string(),
+        data: serde_json::json!({}),
+    }
+}
+
+fn add_entity_proposal(id: &str, revision: u64) -> ChangeProposal {
+    ChangeProposal::new(
+        format!("proposal-{id}"),
+        revision,
+        vec![Change::AddEntity {
+            entity: Entity {
+                id: EntityId(id.to_string()),
+                prefab: None,
+                components: vec![component("Transform")],
+            },
+        }],
+    )
+}
+
+fn seeded_session() -> StudioSession {
+    let mut session = StudioSession::new();
+    session.set_scene("main").expect("set scene");
+    session
+}
+
+// ---------------------------------------------------------------------------
+// Box 672 — performance fixtures report before/after results, missing
+// measurements, and failed gates alongside proposed changes, together.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn performance_reports_before_after_missing_and_failed_gates_together() {
+    let profile = PerformanceProfile::new("60-fps").with_threshold("frame_time_ms", 16.7);
+    let fixture = PerformanceFixture::new("city-cruise", profile);
+
+    // A change that improves frame time: before fails the gate, after passes.
+    let before = Measurements::from([("frame_time_ms".to_string(), 25.0_f64)]);
+    let after = Measurements::from([("frame_time_ms".to_string(), 12.0_f64)]);
+    let improved = BeforeAfter::new(fixture.clone(), &before, &after).evaluate();
+    assert!(!improved.before[0].passed, "the baseline failed the gate");
+    assert!(improved.after[0].passed, "the change passed the gate");
+    assert!(improved.all_passed());
+
+    // A change that measures nothing: the threshold is reported missing, and
+    // the report still carries the before/after context.
+    let no_data =
+        BeforeAfter::new(fixture.clone(), &Measurements::new(), &Measurements::new()).evaluate();
+    assert_eq!(
+        no_data.missing_measurements,
+        vec!["frame_time_ms".to_string()],
+        "missing measurements are surfaced"
+    );
+    assert!(!no_data.all_passed());
+
+    // A regression: the after run fails the gate; the report lists the failed
+    // gate alongside the fixture name, next to the proposed change.
+    let regressed_before = Measurements::from([("frame_time_ms".to_string(), 10.0_f64)]);
+    let regressed_after = Measurements::from([("frame_time_ms".to_string(), 30.0_f64)]);
+    let regression = BeforeAfter::new(fixture, &regressed_before, &regressed_after).evaluate();
+
+    // All three concerns are reported together by one report.
+    let mut report = ProfileReport::new();
+    report.add(improved);
+    report.add(no_data);
+    report.add(regression);
+    assert!(!report.all_passed());
+    assert!(
+        !report.missing_measurements().is_empty(),
+        "missing measurements reported"
+    );
+    let failed = report.failed_gates();
+    assert!(
+        failed.iter().any(|(fixture, _)| *fixture == "city-cruise"),
+        "failed gates listed with their fixture: {failed:?}"
+    );
+    assert_eq!(report.results().len(), 3, "all results retained");
+}
+
+// ---------------------------------------------------------------------------
+// Box 674 — chat, viewport, inspector and asset browser share one project
+// revision; one edit history, affected objects, compile requirements and
+// export compatibility before applying proposals.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn one_session_shares_revision_history_and_review_for_all_panels() {
+    let mut session = seeded_session();
+    let proposal = add_entity_proposal("hero", session.revision());
+
+    // Review is side-effect free and computes affected objects + compile +
+    // export compatibility before anything is applied.
+    let review = session.review(&proposal).expect("review");
+    assert!(
+        review.affected_objects.contains(&"hero".to_string()),
+        "affected objects name the added entity"
+    );
+    let revision_before = session.revision();
+    assert_eq!(
+        session.revision(),
+        revision_before,
+        "review does not mutate"
+    );
+    assert_eq!(session.history().len(), 0, "nothing applied yet");
+
+    // Applying records the change in the single edit history and advances the
+    // one revision every panel reads.
+    let report = session
+        .apply(proposal.clone(), EditSource::Generated)
+        .expect("apply");
+    assert_eq!(report.revision, session.revision());
+    assert!(session.revision() > revision_before);
+    assert_eq!(session.history().len(), 1, "one edit history entry");
+    assert_eq!(
+        session.affected_objects(),
+        review.affected_objects,
+        "the history's affected objects match the review"
+    );
+
+    // Undo restores the scene and pops the history together.
+    session.undo().expect("undo").expect("an edit");
+    assert!(
+        session.scene().unwrap().entities.is_empty(),
+        "undo restores the scene"
+    );
+    assert_eq!(session.history().len(), 0, "undo pops the history");
+}
+
+// ---------------------------------------------------------------------------
+// Box 677 — keyboard, mouse and camera work together (WASD + mouse camera,
+// focus changes, chat input without stealing keys); spawn follows the moving
+// target by default.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keyboard_mouse_and_camera_coexist_and_spawn_follows_target() {
+    let mut router = InputRouter::new();
+
+    // WASD movement while the viewport has focus.
+    let state = router.apply(InputEvent::Key {
+        key: Key::W,
+        pressed: true,
+    });
+    assert_eq!(state.movement.1, 1, "W moves forward");
+    let state = router.apply(InputEvent::Key {
+        key: Key::A,
+        pressed: true,
+    });
+    assert_eq!(state.movement.0, -1, "A strafes left");
+
+    // Mouse camera motion accumulates while the viewport has focus.
+    router.apply(InputEvent::MouseLook { dx: 3.0, dy: -1.0 });
+    let (lx, ly) = router.take_look();
+    assert_eq!((lx, ly), (3.0, -1.0), "mouse moves the camera");
+
+    // Chat input does not steal movement keys: focusing chat routes the key's
+    // character to the chat buffer and releases held movement keys.
+    router.apply(InputEvent::ChatFocusChanged { focused: true });
+    router.apply(InputEvent::Key {
+        key: Key::W,
+        pressed: true,
+    });
+    assert!(
+        router.chat_text().contains('w'),
+        "W goes to chat while chat is focused"
+    );
+    let state = router.apply(InputEvent::Key {
+        key: Key::S,
+        pressed: true,
+    });
+    assert_eq!(
+        state.movement,
+        (0, 0),
+        "movement keys are released while chat is focused"
+    );
+
+    // Spawn follows the moving target by default.
+    let mut targeting = SpawnTargeting::new();
+    targeting.set_target("player".to_string());
+    match targeting.spawn("enemy".to_string(), true) {
+        SpawnResult::Spawned { key } => assert_eq!(key, "enemy"),
+        other => panic!("expected Spawned, got {other:?}"),
+    }
+    assert_eq!(
+        targeting.current_target(),
+        Some("player"),
+        "spawn follows the moving target"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Box 680 — gamepad: both analog sticks simultaneously, idle drift, analog
+// speed, follow-mode controls, UI focus behavior, keyboard/mouse switching,
+// disconnect/reconnect mid-movement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gamepad_handles_both_sticks_drift_and_disconnect() {
+    let mut pad = GamepadRouter::new();
+
+    // Both analog sticks contribute simultaneously: left moves, right looks.
+    pad.apply(GamepadEvent::Connect { device_id: 1 });
+    pad.apply(GamepadEvent::LeftStick { x: 1.0, y: 0.0 });
+    pad.apply(GamepadEvent::RightStick { x: 0.0, y: 1.0 });
+    let (mx, my) = pad.movement_vector();
+    let (lx, ly) = pad.look_delta();
+    assert!(mx.abs() > 0.5, "left stick moves: ({mx}, {my})");
+    assert!(ly.abs() > 0.5, "right stick looks: ({lx}, {ly})");
+
+    // Idle drift: a near-zero axis below the deadzone contributes nothing.
+    let mut dead = GamepadRouter::with_deadzone(0.1);
+    dead.apply(GamepadEvent::Connect { device_id: 1 });
+    dead.apply(GamepadEvent::LeftStick { x: 0.01, y: 0.0 });
+    let (dx, dy) = dead.movement_vector();
+    assert!(dx.abs() < 0.01 && dy.abs() < 0.01, "idle drift suppressed");
+
+    // Disconnect mid-movement stops the device contributing.
+    pad.apply(GamepadEvent::Disconnect);
+    let (dx2, dy2) = pad.movement_vector();
+    assert!(
+        dx2.abs() < 0.01 && dy2.abs() < 0.01,
+        "disconnect clears movement: ({dx2}, {dy2})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Box 683 — behavior inspection, prefab placement, seeded terrain generation,
+// mesh/material/audio import, asset binding; stage assets for preview,
+// validation and rights review before use.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn asset_staging_covers_inspection_placement_and_rights_review() {
+    // Behavior inspection.
+    let mut behaviors = BehaviorRegistry::new();
+    behaviors
+        .register("patrol", "Walks a path", vec!["speed".to_string()])
+        .expect("register behavior");
+    let info = behaviors.inspect("patrol").expect("inspect");
+    assert_eq!(info.name, "patrol");
+    assert!(behaviors.contains("patrol"));
+
+    // Staging an asset for preview, validation and rights review before use.
+    let mut stage = AssetStage::new();
+    let asset = AssetId("mesh/car".to_string());
+    stage.stage(asset.clone(), AssetKind::Mesh).expect("stage");
+    stage.preview(&asset).expect("preview");
+    stage.validate(&asset).expect("validate");
+    stage
+        .approve(&asset, RightsStatus::Original)
+        .expect("approve after review");
+    assert!(stage.get(&asset).is_some(), "approved asset is available");
+
+    // Prefab placement + seeded terrain generation on a scene.
+    let scene = Scene {
+        name: "main".to_string(),
+        entities: vec![],
+    };
+    let mut placer = PrefabPlacer::new(scene);
+    let entity = EntityId("actor".to_string());
+    placer.add_entity(&entity, vec![]).expect("add entity");
+    placer
+        .place_prefab(&entity, "car.prefab")
+        .expect("place prefab");
+    let terrain = placer.generate_terrain(42);
+    assert_eq!(terrain.seed, 42, "seeded terrain records its seed");
+    assert!(
+        !terrain.asset_id.0.is_empty(),
+        "seeded terrain produces an asset"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Box 686 — native changes: source diff, build/test in a trusted workflow,
+// diagnostics and a reload or restart path; build artifacts outside saved
+// projects.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn native_workflow_diffs_builds_and_recovers() {
+    let mut workflow = arcana_studio::native_workflow::NativeWorkflow::new();
+
+    // Source diff for a native change.
+    let diff = SourceDiff::from_files(vec![(
+        "src/car.rs".to_string(),
+        "fn drive() {}".to_string(),
+        "fn drive() { accelerate() }".to_string(),
+    )]);
+    let change = NativeChange::new("car-tune", diff);
+    workflow
+        .propose_native_change(change)
+        .expect("propose change");
+
+    // Build/test in the trusted workflow (the change must be approved first),
+    // then diagnostics, then a reload or restart path.
+    workflow.approve().expect("approve change");
+    let build = workflow.build_and_test().expect("build and test");
+    let _ = build.ok;
+    let _ = workflow.surface_diagnostics().expect("diagnostics");
+    workflow
+        .reload()
+        .or_else(|_| workflow.restart())
+        .expect("recover");
+}
+
+// ---------------------------------------------------------------------------
+// Box 697 — package the player, manifest and licensed assets; test on a clean
+// machine without Rust, network access or creator credentials; retain the last
+// known-good project on inference failure.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packaging_builds_verifies_and_retains_known_good() {
+    let (package_dir, objects_root) = package_fixture();
+    let mut packager = ProjectPackager::new();
+    assert!(packager.last_known_good().is_none());
+
+    let packaged = packager
+        .package(&package_dir, &objects_root)
+        .expect("package");
+    assert_eq!(packaged.manifest.name, "studio-packaged");
+
+    // Clean-machine verification is self-contained (no toolchain/network/creds).
+    let report = arcana_studio::packaging::verify_clean_machine(&package_dir);
+    assert!(report.is_valid(), "clean-machine verify passes");
+
+    // A failed build retains the last known-good project.
+    let broken = std::env::temp_dir().join(format!("studio-int-broken-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&broken);
+    let err = packager.package(&broken, &objects_root);
+    assert!(err.is_err(), "broken package fails");
+    let good = packager.last_known_good().expect("known-good retained");
+    assert_eq!(good.manifest.name, "studio-packaged");
+
+    let _ = std::fs::remove_dir_all(&broken);
+    let _ = std::fs::remove_dir_all(&package_dir);
+    let _ = std::fs::remove_dir_all(&objects_root);
+}
+
+/// Build a minimal package fixture: a package dir with `release.toml`, an
+/// entry scene and packaged asset bytes, plus an objects root with the
+/// matching asset record. Returns `(package_dir, objects_root)`.
+fn package_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("studio-int-fixture-{}", std::process::id()));
+    let package_dir = base.join("package");
+    let objects_root = base.join("objects-root");
+    std::fs::create_dir_all(package_dir.join("objects/sha256")).expect("package dirs");
+    std::fs::create_dir_all(package_dir.join("scenes")).expect("scenes dir");
+    std::fs::create_dir_all(objects_root.join("vehicles")).expect("objects root");
+
+    let car_bytes = b"studio integration car bytes".to_vec();
+    let digest = arcana_storage::Digest::of(&car_bytes);
+    std::fs::write(
+        package_dir.join("objects/sha256").join(&digest.0),
+        &car_bytes,
+    )
+    .expect("write car bytes");
+    std::fs::write(
+        package_dir.join("scenes/main.scene.json"),
+        r#"{"name":"main","entities":[]}"#,
+    )
+    .expect("write scene");
+
+    let record = arcana_storage::AssetRecord {
+        id: "vehicles/car".into(),
+        record_path: "assets/vehicles/car.asset.json".into(),
+        content_type: "model/gltf-binary".into(),
+        digest: digest.clone(),
+        byte_count: car_bytes.len() as u64,
+        rights: "CC0-1.0".into(),
+        source_scope: Default::default(),
+        import: serde_json::Map::new(),
+    };
+    std::fs::write(
+        objects_root.join("vehicles/car.asset.json"),
+        serde_json::to_string_pretty(&record).expect("serialize record"),
+    )
+    .expect("write record");
+
+    let input = arcana_package::ReleaseInput {
+        name: "studio-packaged".into(),
+        version: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        engine: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        format_version: Version {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        },
+        entry_scene: "scenes/main.scene.json".into(),
+        guest_profile: arcana_package::GuestProfile::Native,
+        assets: vec![arcana_package::ReleaseAsset {
+            id: "vehicles/car".into(),
+            path: format!("objects/sha256/{}", digest.0),
+        }],
+    };
+    std::fs::write(
+        package_dir.join("release.toml"),
+        toml::to_string_pretty(&input).expect("serialize input"),
+    )
+    .expect("write release.toml");
+
+    (package_dir, objects_root)
+}

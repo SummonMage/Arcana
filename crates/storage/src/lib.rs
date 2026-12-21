@@ -8,6 +8,12 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+pub mod sync;
+
+pub use sync::{
+    pull_missing, push_missing, RemoteStore, SyncError, SyncFailure, SyncReport, SyncStage,
+};
+
 /// SHA-256 digest of an object's bytes, lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Digest(pub String);
@@ -83,6 +89,60 @@ pub trait ObjectStore: Send + Sync {
     fn meta(&self, digest: &Digest) -> Result<ObjectMeta, StorageError>;
 }
 
+/// Rights scope separating the **shipped bytes** of an asset from the
+/// redistribution of its **editable source** (PLAN "Release requirements"
+/// box 87: "Distinguish shipping an asset inside a game from redistributing
+/// its editable source").
+///
+/// This lives on [`AssetRecord`] rather than on `publish::PermissionRecord`
+/// because the distinction is a property of the asset's own bytes and their
+/// terms: the record already carries the `rights` grant text, the digest and
+/// the import settings, and the export/publish layers consult the record
+/// directly when deciding what may ship. `PermissionRecord` tracks per-kind
+/// grants (model weights, provider terms, fonts, ...), which is a different
+/// axis — one kind of grant can cover many assets whose byte/source scopes
+/// differ.
+///
+/// A `.blend` whose vendor terms forbid sharing the project file is
+/// [`RightsScope::ShipOnly`] (the exported bytes ship, the source stays in
+/// the repo); a font whose file may be shared but whose embedding needs a
+/// separate grant is [`RightsScope::SourceOnly`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RightsScope {
+    /// The record's bytes may ship inside a game, and any tracked editable
+    /// source may be redistributed alongside them.
+    #[default]
+    ShipAndSource,
+    /// The record's bytes may ship, but the editable source may not be
+    /// redistributed (it stays in the repo).
+    ShipOnly,
+    /// The editable source may be redistributed, but the record's shipped
+    /// bytes are restricted (they stay in the repo).
+    SourceOnly,
+}
+
+impl RightsScope {
+    /// Whether the bytes described by this scope may ship in a package.
+    pub fn ships_bytes(&self) -> bool {
+        !matches!(self, RightsScope::SourceOnly)
+    }
+
+    /// Whether an editable source tracked for this scope may be redistributed.
+    ///
+    /// True for [`RightsScope::ShipAndSource`] and [`RightsScope::SourceOnly`]
+    /// (the source is shareable); false only for [`RightsScope::ShipOnly`],
+    /// where the source stays in the repo.
+    pub fn redistributes_source(&self) -> bool {
+        !matches!(self, RightsScope::ShipOnly)
+    }
+
+    /// `true` for [`RightsScope::ShipAndSource`], used as the serde default
+    /// so records written before this field existed keep deserializing.
+    pub fn is_default(&self) -> bool {
+        matches!(self, RightsScope::ShipAndSource)
+    }
+}
+
 /// A tracked asset record: stable ID, logical path, digest and rights metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetRecord {
@@ -97,6 +157,11 @@ pub struct AssetRecord {
     pub byte_count: u64,
     /// Rights/licensing metadata, e.g. `CC0-1.0` or `original`.
     pub rights: String,
+    /// Rights scope separating shipped bytes from editable-source
+    /// redistribution (PLAN box 87). Defaults to [`RightsScope::ShipAndSource`]
+    /// so records written before this field existed keep deserializing.
+    #[serde(default, skip_serializing_if = "RightsScope::is_default")]
+    pub source_scope: RightsScope,
     /// Free-form import settings.
     #[serde(default)]
     pub import: serde_json::Map<String, serde_json::Value>,
@@ -128,5 +193,70 @@ mod tests {
         assert_eq!(a, b);
         assert!(Digest::is_valid_hex(&a.0));
         assert!(!Digest::is_valid_hex(&a.0.to_uppercase()));
+    }
+
+    #[test]
+    fn rights_scope_separates_shipped_bytes_from_editable_source() {
+        // ShipOnly: the bytes ship, the editable source does not redistribute.
+        let ship_only = RightsScope::ShipOnly;
+        assert!(ship_only.ships_bytes());
+        assert!(!ship_only.redistributes_source());
+
+        // SourceOnly: the editable source redistributes, the shipped bytes do not.
+        let source_only = RightsScope::SourceOnly;
+        assert!(!source_only.ships_bytes());
+        assert!(source_only.redistributes_source());
+
+        // ShipAndSource: both ship and source redistribute.
+        let both = RightsScope::ShipAndSource;
+        assert!(both.ships_bytes());
+        assert!(both.redistributes_source());
+
+        // The default scope ships both, and is reported as default.
+        assert_eq!(RightsScope::default(), RightsScope::ShipAndSource);
+        assert!(RightsScope::ShipAndSource.is_default());
+        assert!(!RightsScope::ShipOnly.is_default());
+        assert!(!RightsScope::SourceOnly.is_default());
+    }
+
+    #[test]
+    fn asset_record_source_scope_defaults_and_round_trips() {
+        // An asset can be shippable while its editable source is NOT
+        // redistributable (ShipOnly), and vice versa (SourceOnly).
+        let ship_only = RightsScope::ShipOnly;
+        assert!(ship_only.ships_bytes());
+        assert!(!ship_only.redistributes_source());
+
+        let source_only = RightsScope::SourceOnly;
+        assert!(!source_only.ships_bytes());
+        assert!(source_only.redistributes_source());
+
+        // A record omitting `source_scope` deserializes to the default scope.
+        let json = serde_json::json!({
+            "id": "vehicles/car",
+            "record_path": "assets/vehicles/car.asset.json",
+            "content_type": "model/gltf-binary",
+            "digest": Digest::of(b"car").to_string(),
+            "byte_count": 3u64,
+            "rights": "CC0-1.0",
+            "import": {},
+        });
+        let record: AssetRecord = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(record.source_scope, RightsScope::ShipAndSource);
+
+        // The default scope is skipped on serialization (no noise in records).
+        let serialized = serde_json::to_value(&record).expect("serialize");
+        assert!(serialized.get("source_scope").is_none());
+
+        // A non-default scope is persisted and round-trips.
+        let mut restricted = record.clone();
+        restricted.source_scope = RightsScope::ShipOnly;
+        let serialized = serde_json::to_value(&restricted).expect("serialize");
+        assert_eq!(
+            serialized.get("source_scope").and_then(|v| v.as_str()),
+            Some("ShipOnly")
+        );
+        let back: AssetRecord = serde_json::from_value(serialized).expect("round trip");
+        assert_eq!(back.source_scope, RightsScope::ShipOnly);
     }
 }

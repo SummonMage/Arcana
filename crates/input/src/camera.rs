@@ -1,0 +1,869 @@
+//! Input-driven scene camera and the Bevy input bridge.
+//!
+//! This module is shared by the Studio editor viewport and the exported game so
+//! both move, look and follow with one implementation. It has two layers:
+//!
+//! * A Bevy-free [`SceneCamera`] state machine that turns shaped movement and
+//!   look input into a camera pose (free-roam WASD + QE + mouse look, or gamepad
+//!   follow mode). It is pure logic and unit-tested without a window.
+//! * A Bevy input bridge ([`SceneCameraPlugin`]) that feeds Bevy keyboard, mouse,
+//!   window-focus and gamepad events into the crate's [`crate::InputRouter`] /
+//!   [`crate::GamepadRouter`] and drives a camera entity's `Transform` from the
+//!   [`SceneCamera`] state each frame.
+//!
+//! The bridge is opt-in via the `bevy` feature; the state machine itself uses no
+//! Bevy types.
+
+// ---------------------------------------------------------------------------
+// Pure scene camera state machine (Bevy-free)
+// ---------------------------------------------------------------------------
+
+/// How the scene camera is controlled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    /// Free roaming: the camera is moved and looked by input.
+    #[default]
+    FreeRoam,
+    /// Follow: the camera tracks a target entity, keeping its orientation,
+    /// distance and height offset.
+    Follow,
+}
+
+/// A camera pose: a world position plus yaw/pitch orientation in radians.
+///
+/// Yaw rotates around the world up axis (`+Y`); pitch tilts up/down and is
+/// clamped to [`CameraConfig::pitch_limit`]. With zero yaw and pitch the camera
+/// looks down the world `-Z` axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPose {
+    /// World-space position.
+    pub position: [f32; 3],
+    /// Horizontal rotation in radians.
+    pub yaw: f32,
+    /// Vertical rotation in radians (clamped).
+    pub pitch: f32,
+}
+
+impl Default for CameraPose {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 1.5, 5.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        }
+    }
+}
+
+/// Tunable scene camera behaviour.
+#[derive(Clone, Debug)]
+pub struct CameraConfig {
+    /// Free-roam movement speed in world units per second.
+    pub move_speed: f32,
+    /// Maximum absolute pitch in radians (avoids gimbal flip at ±90°).
+    pub pitch_limit: f32,
+    /// Horizontal distance the follow camera keeps from its target.
+    pub follow_distance: f32,
+    /// Height the follow camera keeps above its target.
+    pub follow_height: f32,
+}
+
+impl Default for CameraConfig {
+    fn default() -> Self {
+        Self {
+            move_speed: 6.0,
+            pitch_limit: 89.0_f32.to_radians(),
+            follow_distance: 6.0,
+            follow_height: 3.0,
+        }
+    }
+}
+
+/// One frame of shaped camera input, consumed by [`SceneCamera::update`].
+///
+/// Movement and look are expected to be already deadzoned, analog-scaled and
+/// diagonal-normalized by the [`InputRouter`] / [`GamepadRouter`].
+#[derive(Clone, Copy, Debug)]
+pub struct CameraInput {
+    /// Strafe axis: `right - left`, in `-1..=1`.
+    pub move_x: f32,
+    /// Forward axis: `forward - backward`, in `-1..=1`.
+    pub move_forward: f32,
+    /// Vertical axis: `up - down` (QE), in `-1..=1`.
+    pub move_vertical: f32,
+    /// Look rotation for this frame, in radians (yaw, pitch). The host scales
+    /// raw mouse/stick input into this; the camera applies it directly.
+    pub look_delta: (f32, f32),
+    /// Whether the viewport currently has focus; movement and look pause while
+    /// it does not.
+    pub viewport_focused: bool,
+}
+
+impl Default for CameraInput {
+    fn default() -> Self {
+        Self {
+            move_x: 0.0,
+            move_forward: 0.0,
+            move_vertical: 0.0,
+            look_delta: (0.0, 0.0),
+            viewport_focused: true,
+        }
+    }
+}
+
+/// The scene camera state machine.
+///
+/// [`SceneCamera::update`] advances the camera one frame and returns the
+/// resulting [`CameraPose`]. It is a pure state machine: callers feed it shaped
+/// [`CameraInput`] and (in follow mode) the target's world position.
+#[derive(Clone, Debug)]
+pub struct SceneCamera {
+    pose: CameraPose,
+    mode: CameraMode,
+    follow_target: Option<u64>,
+    last_valid_pose: Option<CameraPose>,
+    config: CameraConfig,
+}
+
+impl Default for SceneCamera {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneCamera {
+    /// Create a free-roam camera at the default pose with the default config.
+    pub fn new() -> Self {
+        Self {
+            pose: CameraPose::default(),
+            mode: CameraMode::FreeRoam,
+            follow_target: None,
+            last_valid_pose: None,
+            config: CameraConfig::default(),
+        }
+    }
+
+    /// Create a camera with a custom [`CameraConfig`].
+    pub fn with_config(config: CameraConfig) -> Self {
+        Self {
+            config,
+            ..Self::new()
+        }
+    }
+
+    /// The current pose.
+    pub fn pose(&self) -> CameraPose {
+        self.pose
+    }
+
+    /// The current control mode.
+    pub fn mode(&self) -> CameraMode {
+        self.mode
+    }
+
+    /// The entity bits of the followed target, if any.
+    pub fn follow_target(&self) -> Option<u64> {
+        self.follow_target
+    }
+
+    /// The active configuration.
+    pub fn config(&self) -> &CameraConfig {
+        &self.config
+    }
+
+    /// Mutable access to the configuration.
+    pub fn config_mut(&mut self) -> &mut CameraConfig {
+        &mut self.config
+    }
+
+    /// Switch to follow mode, tracking `target` (entity bits).
+    pub fn enter_follow(&mut self, target: u64) {
+        self.mode = CameraMode::Follow;
+        self.follow_target = Some(target);
+    }
+
+    /// Return to free-roam mode, preserving the current pose.
+    pub fn enter_free_roam(&mut self) {
+        self.mode = CameraMode::FreeRoam;
+        self.follow_target = None;
+    }
+
+    /// The followed target was lost: resume from the last valid pose instead of
+    /// jumping, and return to free roam.
+    pub fn lose_target(&mut self) {
+        if let Some(pose) = self.last_valid_pose {
+            self.pose = pose;
+        }
+        self.enter_free_roam();
+    }
+
+    /// The horizontal forward direction implied by the current yaw (unit
+    /// vector, pitch ignored).
+    pub fn forward(&self) -> [f32; 3] {
+        let (sin, cos) = self.pose.yaw.sin_cos();
+        [-sin, 0.0, -cos]
+    }
+
+    /// The right direction implied by the current yaw (unit vector).
+    pub fn right(&self) -> [f32; 3] {
+        let (sin, cos) = self.pose.yaw.sin_cos();
+        [cos, 0.0, -sin]
+    }
+
+    /// The full look direction including pitch (unit vector).
+    pub fn look_direction(&self) -> [f32; 3] {
+        let (sin_yaw, cos_yaw) = self.pose.yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = self.pose.pitch.sin_cos();
+        [-cos_pitch * sin_yaw, sin_pitch, -cos_pitch * cos_yaw]
+    }
+
+    /// Advance the camera one frame and return the resulting pose.
+    ///
+    /// * Look turns the camera (yaw unclamped and wrapped, pitch clamped to
+    ///   [`CameraConfig::pitch_limit`]).
+    /// * In [`CameraMode::FreeRoam`], movement translates the camera along its
+    ///   forward/right axes plus the vertical (QE) axis.
+    /// * In [`CameraMode::Follow`], the camera is placed behind `target_position`
+    ///   at the configured distance/height, keeping its orientation. When
+    ///   `target_position` is `None` the target is considered lost and the
+    ///   camera resumes from its last valid pose.
+    /// * Movement and look pause while `input.viewport_focused` is `false`.
+    pub fn update(
+        &mut self,
+        input: &CameraInput,
+        dt: f32,
+        target_position: Option<[f32; 3]>,
+    ) -> CameraPose {
+        let active = input.viewport_focused;
+
+        if active {
+            // `look_delta` is already in radians (the host scales raw mouse /
+            // stick input), so the camera applies it directly.
+            self.pose.yaw -= input.look_delta.0;
+            self.pose.pitch = (self.pose.pitch - input.look_delta.1)
+                .clamp(-self.config.pitch_limit, self.config.pitch_limit);
+            self.pose.yaw = wrap_pi(self.pose.yaw);
+        }
+
+        match self.mode {
+            CameraMode::FreeRoam => {
+                if active {
+                    let forward = self.forward();
+                    let right = self.right();
+                    let speed = self.config.move_speed * dt;
+                    let mx = input.move_x * speed;
+                    let mf = input.move_forward * speed;
+                    let mv = input.move_vertical * speed;
+                    self.pose.position[0] += forward[0] * mf + right[0] * mx;
+                    self.pose.position[1] += forward[1] * mf + right[1] * mx + mv;
+                    self.pose.position[2] += forward[2] * mf + right[2] * mx;
+                }
+                self.last_valid_pose = Some(self.pose);
+            }
+            CameraMode::Follow => match target_position {
+                Some(target) => {
+                    if active {
+                        let forward = self.forward();
+                        self.pose.position = [
+                            target[0] - forward[0] * self.config.follow_distance,
+                            target[1] + self.config.follow_height,
+                            target[2] - forward[2] * self.config.follow_distance,
+                        ];
+                    }
+                    self.last_valid_pose = Some(self.pose);
+                }
+                None => self.lose_target(),
+            },
+        }
+
+        self.pose
+    }
+}
+
+/// Wrap an angle into `(-π, π]`.
+fn wrap_pi(mut angle: f32) -> f32 {
+    let two_pi = std::f32::consts::TAU;
+    while angle > std::f32::consts::PI {
+        angle -= two_pi;
+    }
+    while angle <= -std::f32::consts::PI {
+        angle += two_pi;
+    }
+    angle
+}
+
+// ---------------------------------------------------------------------------
+// Bevy input bridge
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bevy")]
+mod bridge {
+    use super::{CameraInput, CameraMode, SceneCamera};
+    use crate::{GamepadEvent, GamepadRouter, InputEvent, InputRouter, Key};
+    use bevy::input::gamepad::{GamepadConnection, GamepadEvent as BevyGamepadEvent};
+    use bevy::input::keyboard::{Key as BevyLogicalKey, KeyboardInput};
+    use bevy::input::mouse::MouseMotion;
+    use bevy::prelude::*;
+    use bevy::window::WindowFocused;
+
+    /// Radians of camera yaw/pitch per pixel of mouse movement.
+    const MOUSE_LOOK_SENSITIVITY: f32 = 0.0025;
+    /// Radians per second of camera yaw/pitch at full right-stick deflection.
+    const STICK_LOOK_SPEED: f32 = 2.5;
+
+    impl Resource for SceneCamera {}
+
+    /// Marker for the entity driven by the [`SceneCamera`].
+    #[derive(Component, Debug)]
+    pub struct SceneCameraEntity;
+
+    /// Held Q/E keys, tracked separately because the [`Key`] enum has no
+    /// vertical movement variants. Gated like WASD (viewport focus).
+    #[derive(Resource, Default)]
+    struct VerticalKeys {
+        up: bool,
+        down: bool,
+    }
+
+    /// Cross-frame state for the gamepad bridge: the active device, the latest
+    /// stick axes and follow-button edge detection.
+    #[derive(Resource, Default)]
+    struct GamepadBridgeState {
+        connected: Option<u32>,
+        left: (f32, f32),
+        right: (f32, f32),
+        follow_was_pressed: bool,
+    }
+
+    /// Add the scene camera, the input routers and the bridge systems.
+    ///
+    /// The routers are initialized only if absent, so a host that already
+    /// inserts its own (Studio) keeps them. A camera entity is spawned on
+    /// startup when the world has none.
+    #[derive(Default)]
+    pub struct SceneCameraPlugin;
+
+    impl Plugin for SceneCameraPlugin {
+        fn build(&self, app: &mut App) {
+            app.init_resource::<SceneCamera>();
+            app.init_resource::<InputRouter>();
+            app.init_resource::<GamepadRouter>();
+            app.init_resource::<VerticalKeys>();
+            app.init_resource::<GamepadBridgeState>();
+            app.add_event::<KeyboardInput>();
+            app.add_event::<MouseMotion>();
+            app.add_event::<WindowFocused>();
+            app.add_event::<BevyGamepadEvent>();
+            app.add_systems(Startup, spawn_scene_camera);
+            app.add_systems(
+                Update,
+                (
+                    route_bevy_input.before(drive_scene_camera),
+                    route_bevy_gamepad.before(drive_scene_camera),
+                    drive_scene_camera,
+                ),
+            );
+        }
+    }
+
+    /// Spawn the scene camera entity if the world does not already have one.
+    pub fn spawn_scene_camera(mut commands: Commands, existing: Query<&SceneCameraEntity>) {
+        if existing.is_empty() {
+            commands.spawn((Camera3d::default(), Transform::default(), SceneCameraEntity));
+        }
+    }
+
+    /// Feed Bevy keyboard, mouse and window-focus events into the
+    /// [`InputRouter`], tracking Q/E for vertical camera movement.
+    fn route_bevy_input(
+        mut keyboard: EventReader<KeyboardInput>,
+        mut mouse: EventReader<MouseMotion>,
+        mut focus: EventReader<WindowFocused>,
+        mut router: ResMut<InputRouter>,
+        mut vertical: ResMut<VerticalKeys>,
+    ) {
+        for event in keyboard.read() {
+            let pressed = event.state.is_pressed();
+            match event.key_code {
+                KeyCode::KeyQ => vertical.up = pressed,
+                KeyCode::KeyE => vertical.down = pressed,
+                _ => {}
+            }
+            if let Some(key) = map_bevy_key(event) {
+                router.apply(InputEvent::Key { key, pressed });
+            }
+        }
+        for event in mouse.read() {
+            router.apply(InputEvent::MouseLook {
+                dx: event.delta.x,
+                dy: event.delta.y,
+            });
+        }
+        for event in focus.read() {
+            router.apply(InputEvent::FocusChanged {
+                focused: event.focused,
+            });
+            if !event.focused {
+                vertical.up = false;
+                vertical.down = false;
+            }
+        }
+    }
+
+    /// Feed Bevy gamepad connection, axis and button events into the
+    /// [`GamepadRouter`].
+    fn route_bevy_gamepad(
+        mut events: EventReader<BevyGamepadEvent>,
+        mut router: ResMut<GamepadRouter>,
+        mut bridge: ResMut<GamepadBridgeState>,
+    ) {
+        for event in events.read() {
+            match event {
+                BevyGamepadEvent::Connection(connection) => {
+                    let device = connection.gamepad.index();
+                    match &connection.connection {
+                        GamepadConnection::Connected { .. } => {
+                            bridge.connected = Some(device);
+                            router.apply(GamepadEvent::Connect { device_id: device });
+                        }
+                        GamepadConnection::Disconnected => {
+                            bridge.connected = None;
+                            bridge.left = (0.0, 0.0);
+                            bridge.right = (0.0, 0.0);
+                            router.apply(GamepadEvent::Disconnect);
+                        }
+                    }
+                }
+                BevyGamepadEvent::Axis(axis) => match axis.axis {
+                    GamepadAxis::LeftStickX => bridge.left.0 = axis.value,
+                    GamepadAxis::LeftStickY => bridge.left.1 = axis.value,
+                    GamepadAxis::RightStickX => bridge.right.0 = axis.value,
+                    GamepadAxis::RightStickY => bridge.right.1 = axis.value,
+                    _ => {}
+                },
+                BevyGamepadEvent::Button(button) => {
+                    if button.button == GamepadButton::South {
+                        let pressed = button.state.is_pressed();
+                        if pressed && !bridge.follow_was_pressed {
+                            router.apply(GamepadEvent::FollowToggled);
+                        }
+                        bridge.follow_was_pressed = pressed;
+                    }
+                }
+            }
+        }
+        if bridge.connected.is_some() {
+            router.apply(GamepadEvent::LeftStick {
+                x: bridge.left.0,
+                y: bridge.left.1,
+            });
+            router.apply(GamepadEvent::RightStick {
+                x: bridge.right.0,
+                y: bridge.right.1,
+            });
+        }
+    }
+
+    /// Drive the scene camera entity from the routers and [`SceneCamera`].
+    fn drive_scene_camera(
+        mut input_router: ResMut<InputRouter>,
+        gamepad_router: Res<GamepadRouter>,
+        vertical: Res<VerticalKeys>,
+        mut camera: ResMut<SceneCamera>,
+        time: Res<Time>,
+        mut cameras: Query<(&mut Transform, &SceneCameraEntity)>,
+        targets: Query<&Transform, Without<SceneCameraEntity>>,
+    ) {
+        // Keep the gamepad follow-mode toggle in sync with the scene camera.
+        if gamepad_router.follow_mode() != (camera.mode() == CameraMode::Follow) {
+            if gamepad_router.follow_mode() {
+                if let Some(target) = camera.follow_target() {
+                    camera.enter_follow(target);
+                }
+            } else {
+                camera.enter_free_roam();
+            }
+        }
+
+        let dt = time.delta_secs();
+        let input_state = input_router.state();
+        let (keyboard_x, keyboard_forward) = input_state.movement_vector();
+        let (gamepad_x, gamepad_forward) = gamepad_router.movement_vector();
+        let (mouse_dx, mouse_dy) = input_router.take_look();
+        let (stick_dx, stick_dy) = gamepad_router.look_delta();
+
+        let move_vertical = if input_state.chat_focus {
+            0.0
+        } else {
+            (i32::from(vertical.up) - i32::from(vertical.down)) as f32
+        };
+
+        let target_position = camera
+            .follow_target()
+            .and_then(|bits| targets.get(Entity::from_bits(bits)).ok())
+            .map(|transform| {
+                let position = transform.translation;
+                [position.x, position.y, position.z]
+            });
+
+        // Mouse look is a per-frame pixel delta; stick look is a velocity, so
+        // integrate it over the frame. Both become radians for the camera.
+        let look_delta = (
+            mouse_dx * MOUSE_LOOK_SENSITIVITY + stick_dx * dt * STICK_LOOK_SPEED,
+            mouse_dy * MOUSE_LOOK_SENSITIVITY + stick_dy * dt * STICK_LOOK_SPEED,
+        );
+
+        let input = CameraInput {
+            move_x: (keyboard_x + gamepad_x).clamp(-1.0, 1.0),
+            move_forward: (keyboard_forward + gamepad_forward).clamp(-1.0, 1.0),
+            move_vertical,
+            look_delta,
+            viewport_focused: input_router.viewport_focused(),
+        };
+
+        let pose = camera.update(&input, dt, target_position);
+
+        for (mut transform, _marker) in &mut cameras {
+            transform.translation = Vec3::from(pose.position);
+            transform.rotation =
+                Quat::from_rotation_y(pose.yaw) * Quat::from_rotation_x(pose.pitch);
+        }
+    }
+
+    /// Map a Bevy key event onto the crate's [`Key`].
+    fn map_bevy_key(event: &KeyboardInput) -> Option<Key> {
+        match event.key_code {
+            KeyCode::KeyW => Some(Key::W),
+            KeyCode::KeyA => Some(Key::A),
+            KeyCode::KeyS => Some(Key::S),
+            KeyCode::KeyD => Some(Key::D),
+            KeyCode::Escape => Some(Key::Escape),
+            KeyCode::Enter => Some(Key::Enter),
+            _ => match &event.logical_key {
+                BevyLogicalKey::Character(character) => character.chars().next().map(Key::Other),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "bevy")]
+pub use bridge::{spawn_scene_camera, SceneCameraEntity, SceneCameraPlugin};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(move_x: f32, move_forward: f32, move_vertical: f32) -> CameraInput {
+        CameraInput {
+            move_x,
+            move_forward,
+            move_vertical,
+            look_delta: (0.0, 0.0),
+            viewport_focused: true,
+        }
+    }
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn free_roam_forward_moves_along_look_direction() {
+        let mut camera = SceneCamera::new();
+        let before = camera.pose().position;
+        camera.update(&input(0.0, 1.0, 0.0), 1.0, None);
+        let after = camera.pose().position;
+        // Default yaw looks down -Z, so forward movement decreases Z.
+        assert!(approx(after[2], before[2] - 6.0));
+        assert!(approx(after[0], before[0]));
+    }
+
+    #[test]
+    fn free_roam_strafe_moves_along_right_axis() {
+        let mut camera = SceneCamera::new();
+        let before = camera.pose().position;
+        camera.update(&input(1.0, 0.0, 0.0), 1.0, None);
+        let after = camera.pose().position;
+        // Default yaw: right is +X.
+        assert!(approx(after[0], before[0] + 6.0));
+    }
+
+    #[test]
+    fn vertical_movement_changes_height() {
+        let mut camera = SceneCamera::new();
+        let before = camera.pose().position;
+        camera.update(&input(0.0, 0.0, 1.0), 1.0, None);
+        let after = camera.pose().position;
+        assert!(approx(after[1], before[1] + 6.0));
+    }
+
+    #[test]
+    fn diagonal_movement_is_not_faster_than_axis_aligned() {
+        // The routers normalize diagonals; the camera applies the shaped vector
+        // as-is, so a unit diagonal moves the same distance as a unit axis.
+        let mut camera = SceneCamera::new();
+        let start = camera.pose().position;
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        camera.update(&input(d, d, 0.0), 1.0, None);
+        let moved = camera.pose().position;
+        let distance = ((moved[0] - start[0]).powi(2) + (moved[2] - start[2]).powi(2)).sqrt();
+        assert!(approx(distance, 6.0));
+    }
+
+    #[test]
+    fn look_clamps_pitch() {
+        let mut camera = SceneCamera::new();
+        let very_large = CameraInput {
+            look_delta: (0.0, 100_000.0),
+            ..Default::default()
+        };
+        camera.update(&very_large, 0.0, None);
+        assert!(camera.pose().pitch <= camera.config().pitch_limit);
+        assert!(camera.pose().pitch >= -camera.config().pitch_limit);
+
+        let mut camera = SceneCamera::new();
+        let very_negative = CameraInput {
+            look_delta: (0.0, -100_000.0),
+            ..Default::default()
+        };
+        camera.update(&very_negative, 0.0, None);
+        assert!(camera.pose().pitch >= -camera.config().pitch_limit);
+    }
+
+    #[test]
+    fn look_wraps_yaw() {
+        let mut camera = SceneCamera::new();
+        let huge = CameraInput {
+            look_delta: (1_000_000.0, 0.0),
+            ..Default::default()
+        };
+        camera.update(&huge, 0.0, None);
+        let yaw = camera.pose().yaw;
+        assert!(yaw > -std::f32::consts::PI && yaw <= std::f32::consts::PI);
+    }
+
+    #[test]
+    fn focus_change_pauses_movement_and_look() {
+        let mut camera = SceneCamera::new();
+        let mut paused = input(1.0, 1.0, 1.0);
+        paused.viewport_focused = false;
+        paused.look_delta = (50.0, 50.0);
+        let before = camera.pose();
+        camera.update(&paused, 1.0, None);
+        assert_eq!(camera.pose(), before);
+    }
+
+    #[test]
+    fn follow_mode_tracks_target_and_keeps_orientation() {
+        let mut camera = SceneCamera::new();
+        camera.enter_follow(42);
+        assert_eq!(camera.mode(), CameraMode::Follow);
+        let target = [10.0, 2.0, -5.0];
+        camera.update(&input(0.0, 0.0, 0.0), 1.0, Some(target));
+        let pose = camera.pose();
+        // Camera sits behind the target along -forward at the configured
+        // distance/height, keeping yaw/pitch (default: looks down -Z, so behind
+        // is +Z).
+        let config = camera.config();
+        assert!(approx(pose.position[0], target[0]));
+        assert!(approx(pose.position[1], target[1] + config.follow_height));
+        assert!(approx(pose.position[2], target[2] + config.follow_distance));
+        assert!(approx(pose.yaw, 0.0));
+        assert!(approx(pose.pitch, 0.0));
+    }
+
+    #[test]
+    fn losing_target_resumes_last_valid_pose() {
+        let mut camera = SceneCamera::new();
+        camera.enter_follow(7);
+        camera.update(&input(0.0, 0.0, 0.0), 1.0, Some([3.0, 0.0, 3.0]));
+        let last = camera.pose();
+        // Target disappears.
+        camera.update(&input(0.0, 0.0, 0.0), 1.0, None);
+        assert_eq!(camera.mode(), CameraMode::FreeRoam);
+        assert_eq!(camera.pose(), last);
+        assert_eq!(camera.follow_target(), None);
+    }
+
+    #[test]
+    fn switching_to_free_roam_preserves_pose() {
+        let mut camera = SceneCamera::new();
+        camera.enter_follow(7);
+        camera.update(&input(0.0, 0.0, 0.0), 1.0, Some([0.0, 0.0, 0.0]));
+        let pose = camera.pose();
+        camera.enter_free_roam();
+        assert_eq!(camera.mode(), CameraMode::FreeRoam);
+        assert_eq!(camera.pose(), pose);
+    }
+
+    #[test]
+    fn keyboard_movement_is_independent_of_mode() {
+        // Movement input is gathered the same way regardless of mode; the
+        // camera applies it in free roam. Switching modes does not change the
+        // input routing.
+        let mut camera = SceneCamera::new();
+        camera.update(&input(0.0, 1.0, 0.0), 1.0, None);
+        let free_roam_pose = camera.pose();
+        assert!(free_roam_pose.position != CameraPose::default().position);
+
+        let mut camera = SceneCamera::new();
+        camera.enter_follow(1);
+        // In follow mode with a target, movement does not translate the camera
+        // (it tracks the target), but the mode switch preserves pose.
+        camera.update(&input(0.0, 1.0, 0.0), 1.0, Some([0.0, 0.0, 0.0]));
+        assert_eq!(camera.mode(), CameraMode::Follow);
+    }
+}
+
+#[cfg(all(test, feature = "bevy"))]
+mod bridge_tests {
+    use super::bridge::*;
+    use crate::{GamepadRouter, InputRouter};
+    use bevy::input::gamepad::{
+        GamepadAxisChangedEvent, GamepadConnectionEvent, GamepadEvent as BevyGamepadEvent,
+    };
+    use bevy::input::keyboard::{Key as BevyLogicalKey, KeyCode, KeyboardInput};
+    use bevy::input::mouse::MouseMotion;
+    use bevy::input::ButtonState;
+    use bevy::math::Vec2;
+    use bevy::prelude::*;
+    use bevy::window::WindowFocused;
+    use std::time::Duration;
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.add_plugins(SceneCameraPlugin);
+        // Spawn a camera entity directly (Startup is not run by `app.update`).
+        app.world_mut()
+            .spawn((Transform::default(), SceneCameraEntity));
+        app
+    }
+
+    fn send<T: Event>(app: &mut App, event: T) {
+        app.world_mut().resource_mut::<Events<T>>().send(event);
+    }
+
+    fn camera_transform(app: &mut App) -> Transform {
+        let mut query = app.world_mut().query::<&Transform>();
+        *query.single(app.world())
+    }
+
+    fn advance(app: &mut App, delta: Duration) {
+        app.world_mut().resource_mut::<Time>().advance_by(delta);
+    }
+
+    #[test]
+    fn keyboard_input_reaches_the_router() {
+        let mut app = test_app();
+        send(
+            &mut app,
+            KeyboardInput {
+                key_code: KeyCode::KeyW,
+                logical_key: BevyLogicalKey::Character("w".into()),
+                state: ButtonState::Pressed,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            },
+        );
+        app.update();
+        let router = app.world().resource::<InputRouter>();
+        assert_eq!(router.state().movement, (0, 1));
+    }
+
+    #[test]
+    fn mouse_look_rotates_the_camera() {
+        let mut app = test_app();
+        let before = camera_transform(&mut app).rotation;
+        send(
+            &mut app,
+            MouseMotion {
+                delta: Vec2::new(100.0, 0.0),
+            },
+        );
+        app.update();
+        let after = camera_transform(&mut app).rotation;
+        // Mouse-look yaw must have rotated the camera away from identity.
+        assert_ne!(after, before);
+    }
+
+    #[test]
+    fn held_key_moves_the_camera() {
+        let mut app = test_app();
+        send(
+            &mut app,
+            KeyboardInput {
+                key_code: KeyCode::KeyW,
+                logical_key: BevyLogicalKey::Character("w".into()),
+                state: ButtonState::Pressed,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            },
+        );
+        advance(&mut app, Duration::from_secs_f32(1.0 / 60.0));
+        app.update();
+        let moved = camera_transform(&mut app).translation;
+        // Default camera looks down -Z; forward movement decreases Z.
+        assert!(moved.z < 5.0);
+    }
+
+    #[test]
+    fn losing_focus_pauses_movement() {
+        let mut app = test_app();
+        send(
+            &mut app,
+            KeyboardInput {
+                key_code: KeyCode::KeyW,
+                logical_key: BevyLogicalKey::Character("w".into()),
+                state: ButtonState::Pressed,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            },
+        );
+        send(
+            &mut app,
+            WindowFocused {
+                window: Entity::PLACEHOLDER,
+                focused: false,
+            },
+        );
+        advance(&mut app, Duration::from_secs_f32(1.0 / 60.0));
+        app.update();
+        let router = app.world().resource::<InputRouter>();
+        assert!(!router.viewport_focused());
+        // Movement is gated by focus, so the camera should not have moved.
+        assert!(approx_f32(camera_transform(&mut app).translation.z, 5.0));
+    }
+
+    #[test]
+    fn gamepad_connection_and_sticks_reach_the_router() {
+        let mut app = test_app();
+        send(
+            &mut app,
+            BevyGamepadEvent::Connection(GamepadConnectionEvent {
+                gamepad: Entity::from_raw(3),
+                connection: bevy::input::gamepad::GamepadConnection::Connected {
+                    name: "test".into(),
+                    vendor_id: None,
+                    product_id: None,
+                },
+            }),
+        );
+        send(
+            &mut app,
+            BevyGamepadEvent::Axis(GamepadAxisChangedEvent {
+                entity: Entity::from_raw(3),
+                axis: GamepadAxis::LeftStickX,
+                value: 1.0,
+            }),
+        );
+        app.update();
+        let router = app.world().resource::<GamepadRouter>();
+        assert!(router.state().connected);
+        assert!(router.state().left_stick.0 > 0.0);
+    }
+
+    fn approx_f32(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+}

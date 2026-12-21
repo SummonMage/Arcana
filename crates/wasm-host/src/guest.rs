@@ -4,8 +4,24 @@
 //! is a compiled wasm module ([`WasmGuest`](crate::WasmGuest)) or a pure-Rust
 //! test double ([`ScriptedGuest`]). Everything above this trait — limits
 //! enforcement, budget misses, log collection — is identical for both.
+//!
+//! # Ambient access is denied by construction
+//!
+//! The [`Guest`] seam is *pure JSON in, pure JSON out*: a guest reads a
+//! serialized [`Snapshot`] and a `Vec<[Event]>` and returns a `Vec<[Command]>`.
+//! It is handed no filesystem handle, no process handle, and no network
+//! socket, and the wasm sandbox supplies none of them as imports (only the
+//! `arcana_log` hook), so **ambient filesystem, process, and network access
+//! are denied by construction** — a guest literally cannot reach them. The
+//! host meters what a guest *can* touch: memory
+//! ([`WasmGuest`](crate::WasmGuest) budget), execution (wasmtime), host work,
+//! and output volume ([`GuestLimits`](arcana_gameplay_sdk::GuestLimits)).
+//!
+//! Guests also announce the SDK contract version they implement
+//! ([`Guest::sdk_version`]); the host admits a guest only when that major
+//! version matches the host's.
 
-use arcana_gameplay_sdk::{Command, Event, Snapshot};
+use arcana_gameplay_sdk::{Command, Event, GuestSdkVersion, Snapshot, CURRENT_GUEST_SDK_VERSION};
 
 /// Errors a guest can return from [`Guest::step`] or while loading.
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +44,10 @@ pub enum GuestError {
     BadSnapshotJson(String),
     #[error("events handed to the guest were not valid JSON: {0}")]
     BadEventsJson(String),
+    #[error("guest announced an incompatible SDK version: {0}")]
+    IncompatibleSdkVersion(String),
+    #[error("guest exceeded its memory budget: {0}")]
+    MemoryLimitExceeded(String),
 }
 
 /// One tick of guest logic, expressed over JSON so the same host code path
@@ -50,6 +70,22 @@ pub trait Guest {
     fn drain_log(&mut self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The guest SDK contract version this guest implements.
+    ///
+    /// The host compares this against
+    /// [`CURRENT_GUEST_SDK_VERSION`](arcana_gameplay_sdk::CURRENT_GUEST_SDK_VERSION)
+    /// when admitting the guest
+    /// ([`WasmGuestHost::try_new`](crate::WasmGuestHost::try_new)) and rejects
+    /// a guest whose major version differs. The default is the current
+    /// version, so a guest that does not override it is admitted.
+    ///
+    /// A wasm guest speaks the `arcana_step` ABI, which carries no version
+    /// handshake, so [`WasmGuest`](crate::WasmGuest) reports the version the
+    /// host compiled against (the ABI and the SDK version move together).
+    fn sdk_version(&self) -> GuestSdkVersion {
+        CURRENT_GUEST_SDK_VERSION
+    }
 }
 
 /// The per-step tick closure a [`ScriptedGuest`] runs each step.
@@ -67,13 +103,31 @@ type StepFn = dyn FnMut(&Snapshot, &[Event]) -> Vec<Command>;
 /// - [`ScriptedGuest::canned`]: return pre-recorded batches, one per step.
 pub struct ScriptedGuest {
     step_fn: Box<StepFn>,
+    sdk_version: GuestSdkVersion,
 }
 
 impl ScriptedGuest {
-    /// Build a guest from an arbitrary tick function.
+    /// Build a guest from an arbitrary tick function. The guest announces
+    /// [`CURRENT_GUEST_SDK_VERSION`](arcana_gameplay_sdk::CURRENT_GUEST_SDK_VERSION);
+    /// use [`ScriptedGuest::with_sdk_version`] to announce a different one.
     pub fn new(f: impl Fn(&Snapshot, &[Event]) -> Vec<Command> + 'static) -> Self {
         Self {
             step_fn: Box::new(f),
+            sdk_version: CURRENT_GUEST_SDK_VERSION,
+        }
+    }
+
+    /// Build a guest from a tick function and an explicit SDK contract
+    /// version. The host's admission check
+    /// ([`WasmGuestHost::try_new`](crate::WasmGuestHost::try_new)) compares
+    /// this against the host's current version and rejects a mismatched major.
+    pub fn with_sdk_version(
+        f: impl Fn(&Snapshot, &[Event]) -> Vec<Command> + 'static,
+        version: GuestSdkVersion,
+    ) -> Self {
+        Self {
+            step_fn: Box::new(f),
+            sdk_version: version,
         }
     }
 
@@ -111,6 +165,10 @@ impl Guest for ScriptedGuest {
         let events: Vec<Event> = serde_json::from_str(events_json)
             .map_err(|e| GuestError::BadEventsJson(e.to_string()))?;
         Ok((self.step_fn)(&snapshot, &events))
+    }
+
+    fn sdk_version(&self) -> GuestSdkVersion {
+        self.sdk_version
     }
 }
 

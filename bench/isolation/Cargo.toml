@@ -1,0 +1,17 @@
+[package]
+name = "arcana-bench-isolation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase 7 measurement harness: per-game isolated processes vs native and WASM builds."
+
+[[bin]]
+name = "isolation-bench"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+arcana-gameplay-sdk = { workspace = true }
+arcana-gameplay-bench = { path = "../../crates/gameplay-bench" }
+arcana-wasm-host = { path = "../../crates/wasm-host" }

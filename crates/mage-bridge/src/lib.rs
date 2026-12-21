@@ -50,8 +50,13 @@ pub const TOOL_ADD_COMPONENT: &str = "add_component";
 pub const TOOL_IMPORT_ASSET: &str = "import_asset";
 /// Tool name: forward a request to the inference provider.
 pub const TOOL_ASK_INFERENCE: &str = "ask_inference";
+/// Tool name: inspect the project schema the bridge supports.
+pub const TOOL_SCHEMA: &str = "schema";
 
-/// The full list of tool names this bridge understands.
+/// The full list of project/scene/asset tool names this bridge understands.
+///
+/// This is the historical tool list; for the complete dispatch surface of
+/// [`BridgeSession::apply`] (including [`TOOL_SCHEMA`]) see [`ALL_TOOLS`].
 pub const KNOWN_TOOLS: &[&str] = &[
     TOOL_CREATE_PROJECT,
     TOOL_SET_SCENE,
@@ -59,6 +64,17 @@ pub const KNOWN_TOOLS: &[&str] = &[
     TOOL_ADD_COMPONENT,
     TOOL_IMPORT_ASSET,
     TOOL_ASK_INFERENCE,
+];
+
+/// Every tool name [`BridgeSession::apply`] dispatches, including [`TOOL_SCHEMA`].
+pub const ALL_TOOLS: &[&str] = &[
+    TOOL_CREATE_PROJECT,
+    TOOL_SET_SCENE,
+    TOOL_ADD_ENTITY,
+    TOOL_ADD_COMPONENT,
+    TOOL_IMPORT_ASSET,
+    TOOL_ASK_INFERENCE,
+    TOOL_SCHEMA,
 ];
 
 /// A single tool invocation: a tool name plus free-form JSON arguments.
@@ -136,6 +152,95 @@ impl ToolResponse {
     }
 }
 
+/// One typed change inside a [`ChangeProposal`].
+///
+/// Changes are serialized with an internally tagged `"type"` field using
+/// camelCase variant names (`"addEntity"`, `"setComponent"`, `"removeEntity"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Change {
+    /// Add a new entity to the current scene. The entity id must not already
+    /// exist in the scene the proposal is validated against.
+    AddEntity {
+        /// The full entity to add, including its components.
+        entity: Entity,
+    },
+    /// Set (add or replace) a component on an existing entity. If the entity
+    /// already has a component of the same `kind`, its data is replaced;
+    /// otherwise the component is appended.
+    SetComponent {
+        /// The target entity's stable id. Must exist in the scene.
+        entity: EntityId,
+        /// The component to set.
+        component: Component,
+    },
+    /// Remove an entity from the scene. The entity id must exist.
+    RemoveEntity {
+        /// The id of the entity to remove.
+        entity: EntityId,
+    },
+}
+
+/// A typed, reviewable change proposal made against a specific session revision.
+///
+/// MAGE obtains proposals by inspecting the schema (see
+/// [`BridgeSession::inspect_schema`]); each proposal records the
+/// [`BridgeSession::revision`] it was authored against so the session can
+/// reject it as stale if the scene changed underneath it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChangeProposal {
+    /// Caller-chosen identifier for the proposal (used in errors and previews).
+    pub id: String,
+    /// The session revision this proposal was authored against. Applying it
+    /// requires the session to still be at this revision; an older base
+    /// revision makes the proposal stale.
+    pub base_revision: u64,
+    /// The ordered changes to apply.
+    pub changes: Vec<Change>,
+}
+
+impl ChangeProposal {
+    /// Build a proposal for `changes` against revision `base_revision`.
+    pub fn new(id: impl Into<String>, base_revision: u64, changes: Vec<Change>) -> Self {
+        Self {
+            id: id.into(),
+            base_revision,
+            changes,
+        }
+    }
+}
+
+/// A preview of what applying a [`ChangeProposal`] would change.
+///
+/// Produced by [`BridgeSession::propose_change`] (without applying) and by
+/// [`BridgeSession::apply_proposal`] (after applying). The `added_*`,
+/// `removed_*` and `modified_*` lists are derived by diffing the scene before
+/// and after the proposal's changes; entity lists hold entity ids, component
+/// lists hold `"entityId.componentKind"` strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposalPreview {
+    /// The proposal's id.
+    pub proposal_id: String,
+    /// The revision the proposal was authored against.
+    pub base_revision: u64,
+    /// The session revision at the time the preview was produced.
+    pub current_revision: u64,
+    /// `true` when `base_revision` is older than `current_revision`, i.e.
+    /// applying this proposal now would be rejected as stale.
+    pub stale: bool,
+    /// Ids of entities the proposal would add.
+    pub added_entities: Vec<String>,
+    /// Ids of entities the proposal would remove.
+    pub removed_entities: Vec<String>,
+    /// `"entityId.componentKind"` for components added to surviving entities.
+    pub added_components: Vec<String>,
+    /// `"entityId.componentKind"` for components whose data would change on
+    /// surviving entities.
+    pub modified_components: Vec<String>,
+    /// A human-readable one-line summary of the changes (or "no changes").
+    pub summary: String,
+}
+
 /// Errors that can occur while applying a tool request.
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
@@ -145,6 +250,19 @@ pub enum BridgeError {
     /// The tool's arguments could not be parsed.
     #[error("invalid arguments for {tool}: {reason}")]
     InvalidArgs { tool: String, reason: String },
+    /// A [`ChangeProposal`] was made against an older session revision than the
+    /// one the session is currently at, so applying it could clobber newer edits.
+    #[error(
+        "stale proposal {id:?}: made against revision {base}, session is at revision {current}"
+    )]
+    StaleProposal { id: String, base: u64, current: u64 },
+    /// A [`ChangeProposal`] is well-formed but does not fit the current state
+    /// (e.g. setting a component on an entity that does not exist).
+    #[error("invalid proposal: {reason}")]
+    InvalidProposal { reason: String },
+    /// [`BridgeSession::undo_last`] was called with an empty undo stack.
+    #[error("nothing to undo")]
+    NothingToUndo,
     /// A general bridge failure.
     #[error("{0}")]
     Other(String),
@@ -225,18 +343,50 @@ struct ImportAssetArgs {
 /// to build up a [`Manifest`] and [`Scene`]; query the result with the
 /// accessors, validate with [`BridgeSession::validate`], and serialize the
 /// current scene with [`BridgeSession::current_scene_json`].
+///
+/// Sessions also support a proposal workflow: inspect the supported schema
+/// with [`BridgeSession::inspect_schema`], build a [`ChangeProposal`] against
+/// the session's current [`BridgeSession::revision`], preview it without
+/// applying with [`BridgeSession::propose_change`], then
+/// [`BridgeSession::apply_proposal`] (or revert it with
+/// [`BridgeSession::undo_last`]). Proposals whose base revision is older than
+/// the session's current revision are rejected as stale.
 #[derive(Debug, Default)]
 pub struct BridgeSession {
     manifest: Option<Manifest>,
     scene: Option<Scene>,
     assets: Vec<AssetId>,
     inference_requests: Vec<serde_json::Value>,
+    /// The session's change counter. Every successful tool request and every
+    /// successful [`BridgeSession::apply_proposal`] /
+    /// [`BridgeSession::undo_last`] bumps it by one; failed calls do not
+    /// mutate the session and do not bump it.
+    revision: u64,
+    /// Undo stack: one entry per applied proposal, pairing the proposal id
+    /// with a full snapshot of the scene as it was *before* that proposal
+    /// was applied. [`BridgeSession::undo_last`] restores the most recent
+    /// entry; snapshots are stored rather than inverse changes because
+    /// scenes are small and full snapshots keep undo exact.
+    undo_stack: Vec<(String, Scene)>,
 }
 
 impl BridgeSession {
     /// Create an empty session (no manifest, no scene, no assets).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The session's current change counter. Every successful mutation bumps
+    /// it by one; it starts at `0` for a fresh session and is monotonically
+    /// non-decreasing (undo bumps it too, so proposals can never become
+    /// "fresh" again after an undo).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The number of applied proposals currently on the undo stack.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
     }
 
     /// Apply a tool request, mutating the session and returning a
@@ -251,16 +401,23 @@ impl BridgeSession {
 
     /// Like [`BridgeSession::apply`], but surfaces failures as a
     /// [`BridgeError`] instead of folding them into the response.
+    ///
+    /// Successful requests bump the session revision by one, which is what
+    /// makes proposals authored against an older revision stale.
     pub fn try_apply(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
-        match request.tool.as_str() {
+        let response = match request.tool.as_str() {
             TOOL_CREATE_PROJECT => self.create_project(request),
             TOOL_SET_SCENE => self.set_scene(request),
             TOOL_ADD_ENTITY => self.add_entity(request),
             TOOL_ADD_COMPONENT => self.add_component(request),
             TOOL_IMPORT_ASSET => self.import_asset(request),
             TOOL_ASK_INFERENCE => self.ask_inference(request),
+            TOOL_SCHEMA => Ok(ToolResponse::ok_with(TOOL_SCHEMA, self.inspect_schema())),
             other => Err(BridgeError::UnknownTool(other.to_string())),
-        }
+        };
+        response.inspect(|_response| {
+            self.revision += 1;
+        })
     }
 
     fn create_project(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
@@ -369,6 +526,311 @@ impl BridgeSession {
             "recorded inference request",
             request.args.clone(),
         ))
+    }
+
+    // ------------------------------------------------------------------
+    // Proposal workflow: schema inspection, preview, apply, undo, staleness
+    // ------------------------------------------------------------------
+
+    /// Describe the project schema this bridge supports as structured JSON.
+    ///
+    /// The description includes the session's current revision, every
+    /// dispatchable tool with its argument shapes, the scene/entity/component
+    /// data model, and the [`Change`] variants a [`ChangeProposal`] may
+    /// carry, so MAGE can inspect before proposing changes.
+    pub fn inspect_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "revision": self.revision,
+            "tools": [
+                {
+                    "name": TOOL_CREATE_PROJECT,
+                    "args": {
+                        "project": "string (required, valid project id)",
+                        "entry_scene": "string (optional)",
+                    },
+                },
+                {
+                    "name": TOOL_SET_SCENE,
+                    "args": { "name": "string (required)" },
+                },
+                {
+                    "name": TOOL_ADD_ENTITY,
+                    "args": {
+                        "id": "string (required)",
+                        "prefab": "string (optional)",
+                        "components": "array of {kind: string, data: any} (optional)",
+                    },
+                },
+                {
+                    "name": TOOL_ADD_COMPONENT,
+                    "args": {
+                        "entity": "string (required)",
+                        "kind": "string (required)",
+                        "data": "any (optional)",
+                    },
+                },
+                {
+                    "name": TOOL_IMPORT_ASSET,
+                    "args": { "id": "string (required)" },
+                },
+                {
+                    "name": TOOL_ASK_INFERENCE,
+                    "args": { "prompt": "any (free-form, recorded and echoed)" },
+                },
+                {
+                    "name": TOOL_SCHEMA,
+                    "args": {},
+                },
+            ],
+            "data_model": {
+                "scene": {
+                    "name": "string",
+                    "entities": "array of entity",
+                },
+                "entity": {
+                    "id": "stable string id, unique within the scene",
+                    "prefab": "string or null",
+                    "components": "array of component",
+                },
+                "component": {
+                    "kind": "string (any kind; kinds must be unique per entity)",
+                    "data": "any JSON value",
+                },
+            },
+            "change_proposal": {
+                "format": {
+                    "id": "string (caller-chosen)",
+                    "base_revision": "integer (session revision the proposal was authored against)",
+                    "changes": "array of change, applied in order",
+                },
+                "changes": [
+                    { "type": "addEntity", "entity": "entity" },
+                    { "type": "setComponent", "entity": "entity id", "component": "component" },
+                    { "type": "removeEntity", "entity": "entity id" },
+                ],
+                "rules": [
+                    "addEntity: the entity id must not already exist in the scene",
+                    "setComponent: the entity id must exist; an existing component of the same kind is replaced",
+                    "removeEntity: the entity id must exist",
+                    "applying requires base_revision to equal the session revision, else the proposal is stale",
+                ],
+            },
+        })
+    }
+
+    /// Validate a [`ChangeProposal`] against the current state without
+    /// applying it, and describe what applying it would change.
+    ///
+    /// The proposal is rejected with [`BridgeError::InvalidProposal`] when a
+    /// change does not fit the current scene (e.g. setting a component on a
+    /// missing entity or adding an entity whose id already exists) or when no
+    /// scene has been set. The returned [`ProposalPreview`] does not mutate
+    /// the session; if the proposal's `base_revision` is older than
+    /// [`BridgeSession::revision`], the preview is flagged `stale` and
+    /// [`BridgeSession::apply_proposal`] would reject it.
+    pub fn propose_change(&self, proposal: ChangeProposal) -> Result<ProposalPreview, BridgeError> {
+        let before = self.scene_for_proposals()?;
+        let after = Self::simulate_changes(before, &proposal.changes)?;
+        Ok(Self::build_preview(
+            &proposal,
+            before,
+            &after,
+            self.revision,
+        ))
+    }
+
+    /// Apply a [`ChangeProposal`] to the session, mutating it and bumping the
+    /// revision; returns a [`ProposalPreview`] of what changed.
+    ///
+    /// A proposal whose `base_revision` is older than the session's current
+    /// revision is rejected with [`BridgeError::StaleProposal`] and leaves the
+    /// state unchanged; a base revision *ahead* of the session is rejected as
+    /// an [`BridgeError::InvalidProposal`]. On success the prior scene is
+    /// pushed onto the undo stack, so [`BridgeSession::undo_last`] can restore
+    /// it exactly. The revision is still bumped by an undo, keeping staleness
+    /// detection sound.
+    pub fn apply_proposal(
+        &mut self,
+        proposal: ChangeProposal,
+    ) -> Result<ProposalPreview, BridgeError> {
+        if proposal.base_revision < self.revision {
+            return Err(BridgeError::StaleProposal {
+                id: proposal.id,
+                base: proposal.base_revision,
+                current: self.revision,
+            });
+        }
+        if proposal.base_revision > self.revision {
+            return Err(BridgeError::InvalidProposal {
+                reason: format!(
+                    "base revision {} is ahead of the session revision {}",
+                    proposal.base_revision, self.revision
+                ),
+            });
+        }
+        // Validate against the current state first: the changes are simulated
+        // on a clone, so an invalid proposal leaves the session untouched.
+        let before = self.scene_for_proposals()?.clone();
+        let after = Self::simulate_changes(&before, &proposal.changes)?;
+        let preview = Self::build_preview(&proposal, &before, &after, self.revision);
+
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| BridgeError::InvalidProposal {
+                reason: "no scene set".to_string(),
+            })?;
+        self.undo_stack.push((proposal.id.clone(), before));
+        *scene = after;
+        self.revision += 1;
+        Ok(preview)
+    }
+
+    /// Revert the most recent applied proposal, restoring the scene snapshot
+    /// taken before it was applied.
+    ///
+    /// Returns [`BridgeError::NothingToUndo`] when the undo stack is empty.
+    /// The revision is bumped so that proposals authored before the undo stay
+    /// stale.
+    pub fn undo_last(&mut self) -> Result<ToolResponse, BridgeError> {
+        let (proposal_id, scene) = self.undo_stack.pop().ok_or(BridgeError::NothingToUndo)?;
+        self.scene = Some(scene);
+        self.revision += 1;
+        Ok(ToolResponse::ok_msg(format!(
+            "undid proposal {proposal_id:?}"
+        )))
+    }
+
+    /// Borrow the current scene, or reject with an invalid-proposal error when
+    /// no scene has been set.
+    fn scene_for_proposals(&self) -> Result<&Scene, BridgeError> {
+        self.scene
+            .as_ref()
+            .ok_or_else(|| BridgeError::InvalidProposal {
+                reason: "no scene set; apply set_scene first".to_string(),
+            })
+    }
+
+    /// Apply `changes` to a clone of `scene`, returning the result without
+    /// touching the caller's scene. Errors describe the first change that does
+    /// not fit.
+    fn simulate_changes(scene: &Scene, changes: &[Change]) -> Result<Scene, BridgeError> {
+        let mut working = scene.clone();
+        for change in changes {
+            match change {
+                Change::AddEntity { entity } => {
+                    if working.entities.iter().any(|e| e.id == entity.id) {
+                        return Err(BridgeError::InvalidProposal {
+                            reason: format!("entity '{}' already exists", entity.id.0),
+                        });
+                    }
+                    working.entities.push(entity.clone());
+                }
+                Change::SetComponent { entity, component } => {
+                    let target = working
+                        .entities
+                        .iter_mut()
+                        .find(|e| &e.id == entity)
+                        .ok_or_else(|| BridgeError::InvalidProposal {
+                            reason: format!("entity '{}' not found", entity.0),
+                        })?;
+                    match target
+                        .components
+                        .iter_mut()
+                        .find(|c| c.kind == component.kind)
+                    {
+                        Some(existing) => existing.data = component.data.clone(),
+                        None => target.components.push(component.clone()),
+                    }
+                }
+                Change::RemoveEntity { entity } => {
+                    let index = working
+                        .entities
+                        .iter()
+                        .position(|e| &e.id == entity)
+                        .ok_or_else(|| BridgeError::InvalidProposal {
+                            reason: format!("entity '{}' not found", entity.0),
+                        })?;
+                    working.entities.remove(index);
+                }
+            }
+        }
+        Ok(working)
+    }
+
+    /// Build a [`ProposalPreview`] by diffing `before` and `after`.
+    fn build_preview(
+        proposal: &ChangeProposal,
+        before: &Scene,
+        after: &Scene,
+        current_revision: u64,
+    ) -> ProposalPreview {
+        let added_entities: Vec<String> = after
+            .entities
+            .iter()
+            .filter(|e| !before.entities.iter().any(|b| b.id == e.id))
+            .map(|e| e.id.0.clone())
+            .collect();
+        let removed_entities: Vec<String> = before
+            .entities
+            .iter()
+            .filter(|e| !after.entities.iter().any(|a| a.id == e.id))
+            .map(|e| e.id.0.clone())
+            .collect();
+        let mut added_components: Vec<String> = Vec::new();
+        let mut modified_components: Vec<String> = Vec::new();
+        for entity in &after.entities {
+            let Some(before_entity) = before.entities.iter().find(|b| b.id == entity.id) else {
+                continue;
+            };
+            for component in &entity.components {
+                match before_entity
+                    .components
+                    .iter()
+                    .find(|c| c.kind == component.kind)
+                {
+                    None => added_components.push(format!("{}.{}", entity.id.0, component.kind)),
+                    Some(existing) if existing.data != component.data => {
+                        modified_components.push(format!("{}.{}", entity.id.0, component.kind))
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut parts: Vec<String> = Vec::new();
+        if !added_entities.is_empty() {
+            parts.push(format!("add entity {}", added_entities.join(", ")));
+        }
+        if !removed_entities.is_empty() {
+            parts.push(format!("remove entity {}", removed_entities.join(", ")));
+        }
+        if !added_components.is_empty() {
+            parts.push(format!("add component {}", added_components.join(", ")));
+        }
+        if !modified_components.is_empty() {
+            parts.push(format!(
+                "modify component {}",
+                modified_components.join(", ")
+            ));
+        }
+        let summary = if parts.is_empty() {
+            "no changes".to_string()
+        } else {
+            format!("proposal {}: {}", proposal.id, parts.join("; "))
+        };
+
+        ProposalPreview {
+            proposal_id: proposal.id.clone(),
+            base_revision: proposal.base_revision,
+            current_revision,
+            stale: proposal.base_revision < current_revision,
+            added_entities,
+            removed_entities,
+            added_components,
+            modified_components,
+            summary,
+        }
     }
 
     /// Validate the current scene via [`arcana_project::validate_scene`].
@@ -662,5 +1124,267 @@ mod tests {
         assert_eq!(KNOWN_TOOLS.len(), 6);
         assert!(KNOWN_TOOLS.contains(&TOOL_CREATE_PROJECT));
         assert!(KNOWN_TOOLS.contains(&TOOL_ASK_INFERENCE));
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: schema inspection, proposals, preview, apply/undo, staleness
+    // ------------------------------------------------------------------
+
+    /// Helper: a session with scene "main" containing a single entity
+    /// "car-1" (prefab "car") carrying a Transform component.
+    fn session_with_car() -> BridgeSession {
+        let mut session = BridgeSession::new();
+        session.apply(&ToolRequest::new(TOOL_SET_SCENE, json!({ "name": "main" })));
+        session.apply(&ToolRequest::new(
+            TOOL_ADD_ENTITY,
+            json!({
+                "id": "car-1",
+                "prefab": "car",
+                "components": [{ "kind": "Transform", "data": { "position": [0.0, 0.0, 0.0] } }]
+            }),
+        ));
+        session
+    }
+
+    #[test]
+    fn schema_inspection_lists_supported_tools() {
+        let mut session = session_with_car();
+
+        let schema = session.inspect_schema();
+        // The schema reports the current session revision.
+        assert_eq!(schema["revision"], session.revision());
+
+        // Every dispatchable tool (including `schema` itself) is listed with
+        // its argument shape.
+        let listed_tools: Vec<&str> = schema["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        for tool in ALL_TOOLS {
+            assert!(listed_tools.contains(tool), "missing tool {tool}");
+        }
+
+        // The change-proposal format and its rules are described too.
+        assert!(schema["change_proposal"]["changes"].is_array());
+        assert!(schema["change_proposal"]["rules"].is_array());
+
+        // The schema is also reachable through the tool dispatch surface.
+        let response = session.apply(&ToolRequest::new(TOOL_SCHEMA, json!({})));
+        assert!(response.ok);
+        let dispatched = response.data.expect("schema data");
+        assert_eq!(dispatched["tools"], schema["tools"]);
+        assert_eq!(dispatched["data_model"], schema["data_model"]);
+    }
+
+    #[test]
+    fn change_proposal_preview_before_apply() {
+        let session = session_with_car();
+        let revision = session.revision();
+        let scene_before = session.current_scene_json();
+
+        let proposal = ChangeProposal::new(
+            "p1",
+            revision,
+            vec![
+                Change::AddEntity {
+                    entity: Entity {
+                        id: EntityId("truck-1".to_string()),
+                        prefab: None,
+                        components: vec![Component {
+                            kind: "Transform".to_string(),
+                            data: json!({}),
+                        }],
+                    },
+                },
+                Change::SetComponent {
+                    entity: EntityId("car-1".to_string()),
+                    component: Component {
+                        kind: "Mesh".to_string(),
+                        data: json!({ "asset": "truck.glb" }),
+                    },
+                },
+                Change::SetComponent {
+                    entity: EntityId("car-1".to_string()),
+                    component: Component {
+                        kind: "Transform".to_string(),
+                        data: json!({ "position": [1.0, 2.0, 3.0] }),
+                    },
+                },
+            ],
+        );
+
+        let preview = session
+            .propose_change(proposal.clone())
+            .expect("valid preview");
+        assert_eq!(preview.proposal_id, "p1");
+        assert!(!preview.stale);
+        assert_eq!(preview.added_entities, vec!["truck-1".to_string()]);
+        assert!(preview.removed_entities.is_empty());
+        assert!(preview.added_components.contains(&"car-1.Mesh".to_string()));
+        assert!(preview
+            .modified_components
+            .contains(&"car-1.Transform".to_string()));
+        assert!(preview.summary.contains("truck-1"));
+        assert!(preview.summary.contains("car-1.Mesh"));
+
+        // Previewing must not mutate the session at all.
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(session.undo_depth(), 0);
+
+        // A proposal JSON round-trip keeps the typed changes intact.
+        let text = serde_json::to_string(&proposal).unwrap();
+        let back: ChangeProposal = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, proposal);
+    }
+
+    #[test]
+    fn apply_then_undo_restores_state() {
+        let mut session = session_with_car();
+        let scene_before = session.current_scene_json();
+        let revision = session.revision();
+
+        let proposal = ChangeProposal::new(
+            "p1",
+            session.revision(),
+            vec![Change::AddEntity {
+                entity: Entity {
+                    id: EntityId("truck-1".to_string()),
+                    prefab: None,
+                    components: vec![],
+                },
+            }],
+        );
+
+        let preview = session.apply_proposal(proposal).expect("apply succeeds");
+        assert_eq!(preview.added_entities, vec!["truck-1".to_string()]);
+        assert!(session
+            .scene()
+            .unwrap()
+            .entities
+            .iter()
+            .any(|e| e.id == EntityId("truck-1".to_string())));
+        assert!(session.revision() > revision);
+        assert_eq!(session.undo_depth(), 1);
+
+        // Undo restores the exact prior scene.
+        let undone = session.undo_last().expect("undo succeeds");
+        assert!(undone.ok);
+        assert!(undone.message.unwrap().contains("p1"));
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(session.undo_depth(), 0);
+
+        // The undo stack is empty again: a second undo is rejected.
+        let err = session.undo_last().expect_err("nothing left to undo");
+        assert!(matches!(err, BridgeError::NothingToUndo));
+    }
+
+    #[test]
+    fn stale_proposal_is_rejected() {
+        let mut session = session_with_car();
+
+        // Proposal A is authored against the current revision and applies.
+        let base_revision = session.revision();
+        let proposal_a = ChangeProposal::new(
+            "A",
+            base_revision,
+            vec![Change::AddEntity {
+                entity: Entity {
+                    id: EntityId("truck-1".to_string()),
+                    prefab: None,
+                    components: vec![],
+                },
+            }],
+        );
+        session
+            .apply_proposal(proposal_a)
+            .expect("proposal A applies");
+        let scene_after_a = session.current_scene_json();
+
+        // Proposal B was authored against the now-stale base revision.
+        let proposal_b = ChangeProposal::new(
+            "B",
+            base_revision,
+            vec![Change::AddEntity {
+                entity: Entity {
+                    id: EntityId("van-1".to_string()),
+                    prefab: None,
+                    components: vec![],
+                },
+            }],
+        );
+        let revision = session.revision();
+        let err = session
+            .apply_proposal(proposal_b.clone())
+            .expect_err("stale proposal is rejected");
+        assert!(matches!(
+            err,
+            BridgeError::StaleProposal { .. } if err.to_string().contains("stale")
+        ));
+
+        // The rejection left the state untouched.
+        assert_eq!(session.current_scene_json(), scene_after_a);
+        assert_eq!(session.revision(), revision);
+
+        // A preview of the stale proposal reports staleness without error.
+        let preview = session.propose_change(proposal_b).expect("preview ok");
+        assert!(preview.stale);
+        assert_eq!(preview.current_revision, revision);
+    }
+
+    #[test]
+    fn invalid_proposal_is_rejected() {
+        let mut session = session_with_car();
+
+        // Setting a component on a missing entity is invalid.
+        let proposal = ChangeProposal::new(
+            "ghost",
+            session.revision(),
+            vec![Change::SetComponent {
+                entity: EntityId("ghost".to_string()),
+                component: Component {
+                    kind: "Mesh".to_string(),
+                    data: json!({}),
+                },
+            }],
+        );
+        let err = session
+            .propose_change(proposal.clone())
+            .expect_err("missing entity");
+        assert!(matches!(err, BridgeError::InvalidProposal { .. }));
+        let err = session
+            .apply_proposal(proposal)
+            .expect_err("apply also rejects");
+        assert!(matches!(err, BridgeError::InvalidProposal { .. }));
+
+        // Adding an entity whose id already exists is invalid too.
+        let duplicate = ChangeProposal::new(
+            "dup",
+            session.revision(),
+            vec![Change::AddEntity {
+                entity: Entity {
+                    id: EntityId("car-1".to_string()),
+                    prefab: None,
+                    components: vec![],
+                },
+            }],
+        );
+        assert!(session.propose_change(duplicate.clone()).is_err());
+        assert!(session.apply_proposal(duplicate).is_err());
+
+        // None of the failures changed the session.
+        assert_eq!(session.undo_depth(), 0);
+        assert_eq!(
+            session.scene().unwrap().entities.len(),
+            1,
+            "state unchanged after invalid proposals"
+        );
+
+        // Without a scene, proposals are rejected as well.
+        let empty = BridgeSession::new();
+        let proposal = ChangeProposal::new("no-scene", 0, vec![]);
+        assert!(empty.propose_change(proposal).is_err());
     }
 }

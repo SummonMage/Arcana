@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arcana_export::{
-    default_release_version, export_cosmos_stub, export_independent, CosmosManifest,
-    COSMOS_MANIFEST_FILE, COSMOS_MANIFEST_KIND, PROJECT_MANIFEST_FILE,
+    default_release_version, export_commercial_sample, export_cosmos_stub, export_independent,
+    CosmosManifest, COSMOS_MANIFEST_FILE, COSMOS_MANIFEST_KIND, PROJECT_MANIFEST_FILE,
 };
 use arcana_package::{GuestProfile, ReleaseManifest};
 use arcana_project::{Manifest, ProjectId, Version};
-use arcana_storage::{AssetRecord, Digest};
+use arcana_storage::{AssetRecord, Digest, RightsScope};
 
 const CAR_BYTES: &[u8] = b"driving car glb";
 
@@ -83,6 +83,7 @@ fn project_fixture() -> PathBuf {
         digest,
         byte_count: CAR_BYTES.len() as u64,
         rights: "CC0-1.0".into(),
+        source_scope: Default::default(),
         import: serde_json::Map::new(),
     };
     fs::write(
@@ -214,4 +215,452 @@ fn independent_export_rejects_missing_project() {
         "unexpected error: {err:?}"
     );
     cleanup(&base);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4a: native-only content, notices/save schema, save upgrades and
+// replay equivalence.
+// ---------------------------------------------------------------------------
+
+use arcana_export::{
+    native_only_items, upgrade_save, ExportError, Progress, SaveFile, NATIVE_PLUGIN_SOURCE_DIR,
+    SAVE_FILE, SAVE_SCHEMA_VERSION,
+};
+
+const PLUGIN_BYTES: &[u8] = b"\x7fELF fake native plugin bytes";
+
+/// Fixture helper: add a native plugin asset (content type
+/// `application/x-native-plugin`) to a project fixture.
+fn add_native_plugin_asset(project_dir: &Path, id: &str) {
+    let digest = Digest::of(PLUGIN_BYTES);
+    fs::write(
+        project_dir.join("objects/sha256").join(&digest.0),
+        PLUGIN_BYTES,
+    )
+    .expect("write plugin bytes");
+    let record = AssetRecord {
+        id: id.into(),
+        record_path: format!("assets/{id}.asset.json"),
+        content_type: "application/x-native-plugin".into(),
+        digest,
+        byte_count: PLUGIN_BYTES.len() as u64,
+        rights: "original".into(),
+        source_scope: Default::default(),
+        import: serde_json::Map::new(),
+    };
+    let record_file = project_dir.join(format!("assets/{id}.asset.json"));
+    fs::create_dir_all(record_file.parent().expect("record parent")).expect("record dir");
+    fs::write(
+        record_file,
+        serde_json::to_string_pretty(&record).expect("record json"),
+    )
+    .expect("write plugin record");
+}
+
+/// Add an asset whose editable source is redistribution-only: the shipped
+/// bytes stay in the repo (`RightsScope::SourceOnly`), so a commercial sample
+/// export excludes it as a restricted asset.
+fn add_restricted_asset(project_dir: &Path, id: &str) {
+    let digest = Digest::of(CAR_BYTES);
+    fs::write(
+        project_dir.join("objects/sha256").join(&digest.0),
+        CAR_BYTES,
+    )
+    .expect("write restricted bytes");
+    let record = AssetRecord {
+        id: id.into(),
+        record_path: format!("assets/{id}.asset.json"),
+        content_type: "model/gltf-binary".into(),
+        digest,
+        byte_count: CAR_BYTES.len() as u64,
+        rights: "original".into(),
+        source_scope: RightsScope::SourceOnly,
+        import: serde_json::Map::new(),
+    };
+    let record_file = project_dir.join(format!("assets/{id}.asset.json"));
+    fs::create_dir_all(record_file.parent().expect("record parent")).expect("record dir");
+    fs::write(
+        record_file,
+        serde_json::to_string_pretty(&record).expect("record json"),
+    )
+    .expect("write restricted record");
+}
+
+#[test]
+fn cosmos_export_rejects_native_plugin_asset_with_actionable_diagnostic() {
+    let project_dir = project_fixture();
+    add_native_plugin_asset(&project_dir, "plugins/score-board");
+    let out_dir = temp_dir("native-plugin-out");
+
+    let err = export_cosmos_stub(&project_dir, &out_dir).expect_err("native plugin must block");
+    let ExportError::NativeOnlyContent { items } = &err else {
+        panic!("expected NativeOnlyContent, got {err:?}");
+    };
+    assert!(
+        items.iter().any(|item| item == "plugins/score-board"),
+        "diagnostic must name the offending asset: {items:?}"
+    );
+    // The message is actionable: it names the item and the way out.
+    let message = err.to_string();
+    assert!(
+        message.contains("plugins/score-board"),
+        "message: {message}"
+    );
+    assert!(
+        message.contains("export independently"),
+        "message: {message}"
+    );
+    // A failed export leaves no partial Cosmos layout behind (the dir is
+    // pre-created by the test helper, so check it is empty).
+    assert!(
+        fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .next()
+            .is_none(),
+        "no partial layout on rejection"
+    );
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn native_only_import_flag_blocks_cosmos_export() {
+    // A build-script-backed feature: an asset flagged "native_only": true
+    // in its import metadata is native-only content.
+    let project_dir = project_fixture();
+    let bytes = b"build-script backed texture pack";
+    let digest = Digest::of(bytes);
+    fs::write(project_dir.join("objects/sha256").join(&digest.0), bytes)
+        .expect("write flagged bytes");
+    let mut import = serde_json::Map::new();
+    import.insert("native_only".into(), serde_json::Value::Bool(true));
+    let record = AssetRecord {
+        id: "tools/baked-navmesh".into(),
+        record_path: "assets/tools/baked-navmesh.asset.json".into(),
+        content_type: "application/octet-stream".into(),
+        digest,
+        byte_count: bytes.len() as u64,
+        rights: "original".into(),
+        source_scope: Default::default(),
+        import,
+    };
+    let record_file = project_dir.join("assets/tools/baked-navmesh.asset.json");
+    fs::create_dir_all(record_file.parent().expect("record parent")).expect("record dir");
+    fs::write(
+        record_file,
+        serde_json::to_string_pretty(&record).expect("record json"),
+    )
+    .expect("write flagged record");
+    let out_dir = temp_dir("flagged-out");
+
+    let err = export_cosmos_stub(&project_dir, &out_dir).expect_err("flag must block");
+    let ExportError::NativeOnlyContent { items } = &err else {
+        panic!("expected NativeOnlyContent, got {err:?}");
+    };
+    assert!(items.iter().any(|item| item == "tools/baked-navmesh"));
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn native_plugin_source_dir_blocks_cosmos_export() {
+    // A non-empty plugins/native/ source directory marks the project
+    // native-only even without a flagged asset record.
+    let project_dir = project_fixture();
+    fs::create_dir_all(project_dir.join(NATIVE_PLUGIN_SOURCE_DIR)).expect("plugin src dir");
+    fs::write(
+        project_dir
+            .join(NATIVE_PLUGIN_SOURCE_DIR)
+            .join("score_board.c"),
+        "int score(void) { return 0; }",
+    )
+    .expect("write plugin source");
+    let out_dir = temp_dir("plugin-src-out");
+
+    let err = export_cosmos_stub(&project_dir, &out_dir).expect_err("plugin src must block");
+    let ExportError::NativeOnlyContent { items } = &err else {
+        panic!("expected NativeOnlyContent, got {err:?}");
+    };
+    assert!(
+        items.iter().any(|item| item.starts_with("plugins/native")),
+        "diagnostic must name the source dir: {items:?}"
+    );
+    // An empty plugins/native/ directory does not block.
+    fs::remove_dir_all(project_dir.join(NATIVE_PLUGIN_SOURCE_DIR)).expect("remove src");
+    fs::create_dir_all(project_dir.join(NATIVE_PLUGIN_SOURCE_DIR)).expect("recreate src");
+    let ok = export_cosmos_stub(&project_dir, &out_dir).expect("empty dir must not block");
+    assert_eq!(ok.manifest.guest_profile, GuestProfile::MeteredWasm);
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn native_only_content_blocks_cosmos_but_not_independent() {
+    // Exit criterion: native-only content blocks Cosmos export without
+    // blocking independent export of the SAME project.
+    let project_dir = project_fixture();
+    add_native_plugin_asset(&project_dir, "plugins/score-board");
+    let cosmos_out = temp_dir("native-cosmos-out");
+    let independent_out = temp_dir("native-independent-out");
+
+    let err = export_cosmos_stub(&project_dir, &cosmos_out).expect_err("cosmos must block");
+    assert!(
+        matches!(err, ExportError::NativeOnlyContent { .. }),
+        "unexpected error: {err:?}"
+    );
+
+    let release =
+        export_independent(&project_dir, &independent_out).expect("independent must work");
+    assert_eq!(release.guest_profile, GuestProfile::Native);
+    assert_eq!(release.assets.len(), 2, "both assets ship independently");
+    assert!(release.assets.iter().any(|a| a.id == "plugins/score-board"));
+    assert!(independent_out.join("release.json").is_file());
+
+    // native_only_items reports every offending item deterministically.
+    let records = vec![
+        AssetRecord {
+            id: "vehicles/car".into(),
+            record_path: "assets/vehicles/car.asset.json".into(),
+            content_type: "model/gltf-binary".into(),
+            digest: Digest::of(CAR_BYTES),
+            byte_count: CAR_BYTES.len() as u64,
+            rights: "CC0-1.0".into(),
+            source_scope: Default::default(),
+            import: serde_json::Map::new(),
+        },
+        AssetRecord {
+            id: "plugins/score-board".into(),
+            record_path: "assets/plugins/score-board.asset.json".into(),
+            content_type: "application/x-native-plugin".into(),
+            digest: Digest::of(PLUGIN_BYTES),
+            byte_count: PLUGIN_BYTES.len() as u64,
+            rights: "original".into(),
+            source_scope: Default::default(),
+            import: serde_json::Map::new(),
+        },
+    ];
+    let items = native_only_items(&project_dir, &records);
+    assert_eq!(items, vec!["plugins/score-board".to_string()]);
+
+    cleanup(&project_dir);
+    cleanup(&cosmos_out);
+    cleanup(&independent_out);
+}
+
+#[test]
+fn cosmos_manifest_carries_notices_and_save_schema_version() {
+    let project_dir = project_fixture();
+    let out_dir = temp_dir("notices-out");
+
+    let result = export_cosmos_stub(&project_dir, &out_dir).expect("cosmos stub");
+
+    // Engine + format versions and asset hashes stay on the manifest.
+    assert_eq!(result.manifest.engine, default_release_version());
+    assert_eq!(
+        result.manifest.objects,
+        vec![Digest::of(CAR_BYTES)],
+        "asset hashes"
+    );
+
+    // Notices: project license plus one rights notice per asset.
+    assert_eq!(
+        result.manifest.notices,
+        vec![
+            "project license: MIT".to_string(),
+            "asset vehicles/car: CC0-1.0".to_string(),
+        ]
+    );
+
+    // Save schema version is stamped and round-trips through cosmos.json.
+    assert_eq!(result.manifest.save_schema_version, SAVE_SCHEMA_VERSION);
+    let on_disk: CosmosManifest =
+        serde_json::from_str(&fs::read_to_string(&result.manifest_path).expect("read cosmos.json"))
+            .expect("parse cosmos.json");
+    assert_eq!(on_disk.notices, result.manifest.notices);
+    assert_eq!(on_disk.save_schema_version, SAVE_SCHEMA_VERSION);
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn upgrade_save_writes_new_copy_and_leaves_original_untouched() {
+    let base = temp_dir("save-upgrade");
+    let saves_dir = base.join("saves");
+    fs::create_dir_all(&saves_dir).expect("saves dir");
+
+    // An old-schema save: version 0, no progress fields at all.
+    let original_path = saves_dir.join(SAVE_FILE);
+    let original_json = r#"{"save_schema_version": 0, "project": "driving-demo"}"#;
+    fs::write(&original_path, original_json).expect("write old save");
+
+    let upgraded_path = saves_dir.join("save-v1.json");
+    let upgraded = upgrade_save(&original_path, &upgraded_path).expect("upgrade save");
+
+    // The upgraded save is stamped with the current schema version and
+    // keeps the project; missing progress fields take defaults.
+    assert_eq!(upgraded.save_schema_version, SAVE_SCHEMA_VERSION);
+    assert_eq!(upgraded.project, "driving-demo");
+    assert_eq!(upgraded.progress, Progress::default());
+
+    // The copy on disk parses back to the same value.
+    let on_disk: SaveFile =
+        serde_json::from_str(&fs::read_to_string(&upgraded_path).expect("read upgraded save"))
+            .expect("parse upgraded save");
+    assert_eq!(on_disk, upgraded);
+
+    // The original file is untouched — upgrades happen on copies.
+    assert_eq!(
+        fs::read_to_string(&original_path).expect("read original"),
+        original_json
+    );
+
+    // Upgrading an already-current save is a version no-op.
+    let again = upgrade_save(&upgraded_path, &saves_dir.join("save-v2.json")).expect("re-upgrade");
+    assert_eq!(again, upgraded);
+
+    cleanup(&base);
+}
+
+#[test]
+fn both_builds_package_identical_content_for_trace_replay() {
+    // Full input-trace replay (same events, scores and finish ticks in both
+    // builds) is exercised by arcana-runtime; export's contract is that
+    // both builds of the same project carry byte-identical content, so a
+    // replayed trace sees the same inputs in either build.
+    let project_dir = project_fixture();
+    let independent_out = temp_dir("replay-independent-out");
+    let cosmos_out = temp_dir("replay-cosmos-out");
+
+    let release = export_independent(&project_dir, &independent_out).expect("independent export");
+    let cosmos = export_cosmos_stub(&project_dir, &cosmos_out).expect("cosmos export");
+
+    // Same asset set and same digests in both manifests.
+    let independent_assets: std::collections::BTreeMap<String, String> = release
+        .assets
+        .iter()
+        .map(|a| (a.id.clone(), a.digest.0.clone()))
+        .collect();
+    let cosmos_objects: std::collections::BTreeMap<String, String> = cosmos
+        .manifest
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (cosmos.manifest.assets[i].clone(), d.0.clone()))
+        .collect();
+    assert!(!independent_assets.is_empty());
+    assert_eq!(independent_assets, cosmos_objects);
+
+    // Object bytes are byte-identical in both packages.
+    for (id, hex) in &independent_assets {
+        let a = fs::read(independent_out.join("objects/sha256").join(hex))
+            .unwrap_or_else(|e| panic!("independent object {id}: {e}"));
+        let b = fs::read(cosmos_out.join("objects/sha256").join(hex))
+            .unwrap_or_else(|e| panic!("cosmos object {id}: {e}"));
+        assert_eq!(a, b, "object {id} differs between builds");
+    }
+
+    // Both builds pin the same engine and format versions.
+    assert_eq!(cosmos.manifest.engine, release.engine);
+    assert_eq!(cosmos.manifest.format, release.format_version);
+
+    cleanup(&project_dir);
+    cleanup(&independent_out);
+    cleanup(&cosmos_out);
+}
+
+#[test]
+fn independent_export_writes_third_party_notices() {
+    // PLAN.md box 84: every export bundle carries third-party notices.
+    let project_dir = project_fixture();
+    let out_dir = temp_dir("notices-independent");
+
+    export_independent(&project_dir, &out_dir).expect("export");
+
+    let notices = out_dir.join("THIRD-PARTY-NOTICES");
+    assert!(
+        notices.is_file(),
+        "independent export must write THIRD-PARTY-NOTICES"
+    );
+    let text = fs::read_to_string(&notices).expect("read notices");
+    assert!(
+        text.contains("MIT OR Apache-2.0"),
+        "Bevy dual term recorded"
+    );
+    assert!(
+        text.contains("Apache-2.0 selected"),
+        "Bevy election recorded"
+    );
+    assert!(text.contains("MAGE"), "MAGE MIT notice preserved");
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn cosmos_stub_export_writes_third_party_notices() {
+    // PLAN.md box 84: the Cosmos export path carries notices too.
+    let project_dir = project_fixture();
+    let out_dir = temp_dir("notices-cosmos");
+
+    let export = export_cosmos_stub(&project_dir, &out_dir).expect("export");
+
+    assert!(
+        export.notices_path.is_file(),
+        "cosmos export must write THIRD-PARTY-NOTICES"
+    );
+    let text = fs::read_to_string(&export.notices_path).expect("read notices");
+    assert!(text.contains("MIT OR Apache-2.0"));
+    assert!(text.contains("Apache-2.0 selected"));
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn commercial_sample_includes_notices_and_excludes_private_and_restricted() {
+    // PLAN.md box 90: the commercial-sample export includes required notices
+    // and excludes private code and restricted assets.
+    let project_dir = project_fixture();
+    // A native-only asset is private code; a SourceOnly asset is restricted.
+    add_native_plugin_asset(&project_dir, "plugins/score-board");
+    add_restricted_asset(&project_dir, "sources/car-editable");
+    let out_dir = temp_dir("commercial-sample");
+
+    let export = export_commercial_sample(&project_dir, &out_dir).expect("commercial sample");
+
+    // Required notices present.
+    assert!(export.notices_path.is_file());
+    let text = fs::read_to_string(&export.notices_path).expect("read notices");
+    assert!(text.contains("MIT OR Apache-2.0"));
+    assert!(text.contains("Apache-2.0 selected"));
+
+    // The public asset ships; private code and the restricted source are excluded.
+    assert!(
+        export.shipped_assets.iter().any(|id| id == "vehicles/car"),
+        "public asset must ship: {:?}",
+        export.shipped_assets
+    );
+    assert!(
+        export
+            .excluded_private
+            .iter()
+            .any(|id| id == "plugins/score-board"),
+        "native plugin must be excluded as private code: {:?}",
+        export.excluded_private
+    );
+    assert!(
+        export
+            .excluded_restricted
+            .iter()
+            .any(|id| id == "sources/car-editable"),
+        "SourceOnly asset must be excluded as restricted: {:?}",
+        export.excluded_restricted
+    );
+
+    cleanup(&project_dir);
+    cleanup(&out_dir);
 }

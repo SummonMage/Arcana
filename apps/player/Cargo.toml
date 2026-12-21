@@ -7,5 +7,10 @@ description = "Arcana arcana-player"
 
 [dependencies]
 bevy.workspace = true
+serde_json.workspace = true
 arcana.workspace = true
 arcana-runtime.workspace = true
+arcana-package.workspace = true
+arcana-project.workspace = true
+arcana-storage.workspace = true
+arcana-input = { workspace = true, features = ["bevy"] }

@@ -1,0 +1,22 @@
+[package]
+name = "arcana-studio"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana Studio: desktop editor, viewport, inspector and MAGE chat (Phase 3)"
+
+[[bin]]
+name = "arcana-studio"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+arcana-project.workspace = true
+arcana-input = { workspace = true, features = ["bevy"] }
+arcana-mage-bridge.workspace = true
+arcana-package.workspace = true
+arcana-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true

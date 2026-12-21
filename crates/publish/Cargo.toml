@@ -1,0 +1,16 @@
+[package]
+name = "arcana-publish"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in publishing service: immutable versions, compatibility checks, rollback, reporting, revocation."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+arcana-package = { workspace = true }
+arcana-project = { workspace = true }
+
+[dev-dependencies]
+arcana-storage = { workspace = true }

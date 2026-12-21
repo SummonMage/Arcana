@@ -1,0 +1,29 @@
+[package]
+name = "arcana-isolation-guest"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Checkpoint-rule wasm guest for the isolation bench (mirrors arcana-gameplay-bench's checkpoint workload)"
+
+# Standalone workspace: this guest is built separately for
+# wasm32-unknown-unknown and its artifact is committed next to this file,
+# so `cargo run -p arcana-bench-isolation` never needs the wasm toolchain.
+# Rebuild with:
+#   nix-shell --run 'cd bench/isolation/guest && cargo build --release --target wasm32-unknown-unknown'
+# then copy target/wasm32-unknown-unknown/release/arcana-isolation-guest.wasm
+# to bench/isolation/guest/arcana-isolation-guest.wasm.
+[workspace]
+
+[[bin]]
+name = "arcana-isolation-guest"
+path = "src/main.rs"
+
+[dependencies]
+arcana-gameplay-sdk = { path = "../../../crates/gameplay-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = false

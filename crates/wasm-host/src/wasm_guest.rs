@@ -40,30 +40,90 @@ struct GuestState {
 ///
 /// It may import `arcana_log(ptr: i64, len: i64)` from the `"arcana"` module
 /// to emit log lines, which [`Guest::drain_log`] surfaces.
+///
+/// # Memory budget
+///
+/// A guest may be capped at a maximum linear-memory size with
+/// [`WasmGuestBuilder::max_memory_bytes`]. When the guest (or the host's input
+/// buffer) would need more memory than the cap, [`Guest::step`] returns
+/// [`GuestError::MemoryLimitExceeded`] instead of growing further — the
+/// "excessive allocation" half of the deny-ambient-resources box. The default
+/// is unbounded.
 pub struct WasmGuest {
     store: Store<GuestState>,
     memory: Memory,
     step: Func,
+    max_memory_bytes: u64,
 }
 
-impl WasmGuest {
+/// A builder for [`WasmGuest`] that sets the per-guest memory budget.
+///
+/// ```ignore
+/// let guest = WasmGuestBuilder::new()
+///     .max_memory_bytes(8 * 1024 * 1024)
+///     .load("guest.wasm")?;
+/// ```
+#[derive(Debug, Clone)]
+pub struct WasmGuestBuilder {
+    max_memory_bytes: u64,
+}
+
+impl Default for WasmGuestBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmGuestBuilder {
+    /// A builder with an unbounded memory budget.
+    pub fn new() -> Self {
+        Self {
+            max_memory_bytes: u64::MAX,
+        }
+    }
+
+    /// Cap the guest's linear memory at `bytes`. Any step that would need more
+    /// memory than this returns [`GuestError::MemoryLimitExceeded`].
+    pub fn max_memory_bytes(mut self, bytes: u64) -> Self {
+        self.max_memory_bytes = bytes;
+        self
+    }
+
     /// Load and instantiate a guest from a `.wasm` file on disk.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, GuestError> {
+    pub fn load(self, path: impl AsRef<Path>) -> Result<WasmGuest, GuestError> {
         let engine = Engine::default();
         let module = Module::from_file(&engine, path.as_ref())
             .map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
-        Self::from_module(&engine, &module)
+        WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
     }
 
     /// Load and instantiate a guest from in-memory wasm bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GuestError> {
+    pub fn from_bytes(self, bytes: &[u8]) -> Result<WasmGuest, GuestError> {
         let engine = Engine::default();
         let module =
             Module::new(&engine, bytes).map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
-        Self::from_module(&engine, &module)
+        WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
+    }
+}
+
+impl WasmGuest {
+    /// Load and instantiate a guest from a `.wasm` file on disk, with an
+    /// unbounded memory budget. Use [`WasmGuestBuilder`] to cap memory.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, GuestError> {
+        WasmGuestBuilder::new().load(path)
     }
 
-    fn from_module(engine: &Engine, module: &Module) -> Result<Self, GuestError> {
+    /// Load and instantiate a guest from in-memory wasm bytes, with an
+    /// unbounded memory budget. Use [`WasmGuestBuilder`] to cap memory.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, GuestError> {
+        WasmGuestBuilder::new().from_bytes(bytes)
+    }
+
+    fn from_module(
+        engine: &Engine,
+        module: &Module,
+        max_memory_bytes: u64,
+    ) -> Result<Self, GuestError> {
         let mut linker: Linker<GuestState> = Linker::new(engine);
         linker
             .func_wrap(
@@ -100,18 +160,46 @@ impl WasmGuest {
             store,
             memory,
             step,
+            max_memory_bytes,
         })
     }
 
+    /// The configured linear-memory budget in bytes (`u64::MAX` = unbounded).
+    pub fn max_memory_bytes(&self) -> u64 {
+        self.max_memory_bytes
+    }
+
     /// Ensure guest linear memory is at least `needed` bytes, growing it if
-    /// necessary.
+    /// necessary. Returns [`GuestError::MemoryLimitExceeded`] when `needed`
+    /// exceeds the configured budget rather than growing past it.
     fn ensure_memory(&mut self, needed: usize) -> Result<(), GuestError> {
+        let needed_u64 = needed as u64;
+        if needed_u64 > self.max_memory_bytes {
+            return Err(GuestError::MemoryLimitExceeded(format!(
+                "host needs at least {needed_u64} bytes of guest memory to stage \
+                 input, but the budget is {} bytes",
+                self.max_memory_bytes
+            )));
+        }
         let current_pages = self.memory.size(&self.store);
         let needed_pages = (needed as u64).div_ceil(PAGE_SIZE);
         if current_pages < needed_pages {
             self.memory
                 .grow(&mut self.store, needed_pages - current_pages)
                 .map_err(|e| GuestError::MemoryAccess(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Reject if the guest grew its linear memory past the configured budget
+    /// during the most recent step — the "excessive allocation" guard.
+    fn check_guest_allocation(&self) -> Result<(), GuestError> {
+        let used_bytes = self.memory.size(&self.store).saturating_mul(PAGE_SIZE);
+        if used_bytes > self.max_memory_bytes {
+            return Err(GuestError::MemoryLimitExceeded(format!(
+                "guest grew linear memory to {used_bytes} bytes, beyond the {} byte budget",
+                self.max_memory_bytes
+            )));
         }
         Ok(())
     }
@@ -150,6 +238,10 @@ impl Guest for WasmGuest {
                 &mut results,
             )
             .map_err(|e| GuestError::Trap(e.to_string()))?;
+
+        // The guest may have grown its own linear memory during the step; if
+        // it grew past the budget, that is excessive allocation.
+        self.check_guest_allocation()?;
 
         let packed = match results[0] {
             Val::I64(v) => v,

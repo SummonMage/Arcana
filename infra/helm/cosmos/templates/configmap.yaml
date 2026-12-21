@@ -1,0 +1,32 @@
+{{- if include "cosmos.configMapEnabled" . -}}
+{{- $cfg := .Values.config | default dict -}}
+{{- $es := .Values.externalServices | default dict -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cosmos.fullname" . }}
+  labels:
+    {{- include "cosmos.labels" . | nindent 4 }}
+data:
+  {{- with $cfg }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- with ($es.database | default dict) }}
+  {{- if and .url (not (hasKey $cfg "DATABASE_URL")) }}
+  DATABASE_URL: {{ .url | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with ($es.queue | default dict) }}
+  {{- if and .url (not (hasKey $cfg "QUEUE_URL")) }}
+  QUEUE_URL: {{ .url | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with ($es.objectStorage | default dict) }}
+  {{- if and .endpoint (not (hasKey $cfg "OBJECT_STORAGE_ENDPOINT")) }}
+  OBJECT_STORAGE_ENDPOINT: {{ .endpoint | quote }}
+  {{- end }}
+  {{- if and .bucket (not (hasKey $cfg "OBJECT_STORAGE_BUCKET")) }}
+  OBJECT_STORAGE_BUCKET: {{ .bucket | quote }}
+  {{- end }}
+  {{- end }}
+{{- end }}

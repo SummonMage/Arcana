@@ -1,0 +1,14 @@
+[package]
+name = "arcana-prompt-rules"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana arcana-prompt-rules"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
