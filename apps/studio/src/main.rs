@@ -17,7 +17,7 @@
 //! panels are placeholders here — they prove the windowed path boots and that
 //! the session is available as a resource; the full editor UI is a later step.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use arcana_mage_bridge::{Change, ChangeProposal};
@@ -67,18 +67,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if window {
-        run_windowed(&project_dir);
-        ExitCode::SUCCESS
-    } else {
-        run_headless(&project_dir)
-    }
-}
-
-/// Load the project into a [`StudioSession`], report its state, and exercise
-/// the review-before-apply / undo flow so the integration layer is proven.
-fn run_headless(project_dir: &Path) -> ExitCode {
-    let mut session = match StudioSession::from_project(project_dir) {
+    let session = match StudioSession::from_project(&project_dir) {
         Ok(session) => session,
         Err(err) => {
             eprintln!("studio: project load failed: {err}");
@@ -86,6 +75,16 @@ fn run_headless(project_dir: &Path) -> ExitCode {
         }
     };
 
+    if window {
+        run_windowed(session);
+        ExitCode::SUCCESS
+    } else {
+        run_headless(session)
+    }
+}
+
+/// Report the project state and exercise the review-before-apply / undo flow.
+fn run_headless(mut session: StudioSession) -> ExitCode {
     let scene_name = session
         .scene()
         .map(|scene| scene.name.clone())
@@ -158,37 +157,21 @@ fn run_headless(project_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Resource carrying the project directory the windowed editor loads.
-#[derive(Resource)]
-struct StudioProjectDir(PathBuf);
-
 /// Open a Bevy window with the editor panels wired through [`StudioPlugin`].
-fn run_windowed(project_dir: &Path) {
+fn run_windowed(session: StudioSession) {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins);
     app.add_plugins(StudioPlugin);
-    app.insert_resource(StudioProjectDir(project_dir.to_path_buf()));
+    app.insert_resource(session);
     // Shared scene camera + keyboard/mouse/gamepad input, the same logic the
     // exported game uses (PLAN.md boxes 677/680).
     app.add_plugins(SceneCameraPlugin);
-    app.add_systems(Startup, load_project_and_build_ui);
+    app.add_systems(Startup, build_ui);
     app.run();
 }
 
-/// Load the project into the session resource and spawn placeholder editor
-/// panels. The panels are labeled placeholders (chat, viewport, inspector,
-/// asset browser); they prove the windowed path boots and the session is
-/// available as a resource.
-fn load_project_and_build_ui(
-    dir: Res<StudioProjectDir>,
-    mut session: ResMut<StudioSession>,
-    mut commands: Commands,
-) {
-    match StudioSession::from_project(&dir.0) {
-        Ok(loaded) => *session = loaded,
-        Err(err) => eprintln!("studio: project load failed: {err}"),
-    }
-
+/// Spawn the placeholder editor panels.
+fn build_ui(mut commands: Commands) {
     let panels = [
         ("Chat", Color::srgb(0.20, 0.25, 0.35)),
         ("Viewport", Color::srgb(0.15, 0.20, 0.15)),

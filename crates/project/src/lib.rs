@@ -219,6 +219,20 @@ pub fn validate_scene(scene: &Scene) -> Report {
     }
     let mut seen = std::collections::HashSet::new();
     for (i, e) in scene.entities.iter().enumerate() {
+        if e.id.0.trim().is_empty() {
+            report.push(Some(&format!("entities[{i}].id")), "entity id is empty");
+        }
+        if e.prefab.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            report.push(Some(&format!("entities[{i}].prefab")), "prefab id is empty");
+        }
+        for (j, component) in e.components.iter().enumerate() {
+            if component.kind.trim().is_empty() {
+                report.push(
+                    Some(&format!("entities[{i}].components[{j}].kind")),
+                    "component kind is empty",
+                );
+            }
+        }
         if !seen.insert(e.id.0.clone()) {
             report.push(
                 Some(&format!("entities[{}].id", i)),
@@ -470,6 +484,28 @@ pub struct LoadedProject {
 #[cfg(feature = "bevy")]
 impl bevy_ecs::system::Resource for LoadedProject {}
 
+/// Resolve a project-relative path without following symlinks. Missing files
+/// are left to the caller since some project inputs are optional.
+pub fn project_file(root: &Path, relative: &str) -> Result<PathBuf, ProjectError> {
+    let invalid = || ProjectError::Manifest(format!("unsafe project path: {relative:?}"));
+    if relative.contains(['\\', ':', '\0']) {
+        return Err(invalid());
+    }
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        if matches!(part, "" | "." | "..") {
+            return Err(invalid());
+        }
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return Err(invalid()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(path)
+}
+
 /// Load and validate the project rooted at `project_dir`.
 ///
 /// Returns `Err` when the manifest ([`PROJECT_MANIFEST`]) or entry scene is
@@ -478,7 +514,7 @@ impl bevy_ecs::system::Resource for LoadedProject {}
 /// without failing the load. The entry scene is `manifest.entry_scene` when set,
 /// otherwise [`default_scene_path`].
 pub fn load_project(project_dir: &Path) -> Result<LoadedProject, ProjectError> {
-    let manifest_path = project_dir.join(PROJECT_MANIFEST);
+    let manifest_path = project_file(project_dir, PROJECT_MANIFEST)?;
     let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|_| {
         ProjectError::Manifest(format!(
             "missing project manifest: {}",
@@ -492,7 +528,7 @@ pub fn load_project(project_dir: &Path) -> Result<LoadedProject, ProjectError> {
     } else {
         manifest.entry_scene.as_str()
     };
-    let scene_path = project_dir.join(scene_rel);
+    let scene_path = project_file(project_dir, scene_rel)?;
     let scene_text = std::fs::read_to_string(&scene_path).map_err(|_| {
         ProjectError::Scene(format!("missing scene file: {}", scene_path.display()))
     })?;
@@ -507,7 +543,7 @@ pub fn load_project(project_dir: &Path) -> Result<LoadedProject, ProjectError> {
     // The race is optional: a project without a `race.json` simply has no race.
     // When present it is parsed (a hard error if unparsable) and validated
     // against the scene, with issues recorded alongside the scene's.
-    let race_path = project_dir.join(RACE_FILE);
+    let race_path = project_file(project_dir, RACE_FILE)?;
     let race = match std::fs::read_to_string(&race_path) {
         Ok(race_text) => {
             let race = Race::from_json(&race_text)
@@ -520,7 +556,8 @@ pub fn load_project(project_dir: &Path) -> Result<LoadedProject, ProjectError> {
             );
             Some(race)
         }
-        Err(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
     };
 
     Ok(LoadedProject {
@@ -565,6 +602,28 @@ mod tests {
         assert!(ProjectId("ok-name_1".into()).validate().is_ok());
         assert!(ProjectId("Has Caps".into()).validate().is_err());
         assert!(ProjectId("".into()).validate().is_err());
+    }
+
+    #[test]
+    fn scene_validation_rejects_empty_identifiers() {
+        let scene = Scene {
+            name: "main".into(),
+            entities: vec![Entity {
+                id: EntityId(String::new()),
+                prefab: Some(String::new()),
+                components: vec![Component {
+                    kind: String::new(),
+                    data: serde_json::json!({}),
+                }],
+            }],
+        };
+        let report = validate_scene(&scene);
+        assert_eq!(report.issues[0].path.as_deref(), Some("entities[0].id"));
+        assert_eq!(report.issues[1].path.as_deref(), Some("entities[0].prefab"));
+        assert_eq!(
+            report.issues[2].path.as_deref(),
+            Some("entities[0].components[0].kind")
+        );
     }
 
     #[test]

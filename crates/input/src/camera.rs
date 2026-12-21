@@ -328,7 +328,7 @@ mod bridge {
     /// stick axes and follow-button edge detection.
     #[derive(Resource, Default)]
     struct GamepadBridgeState {
-        connected: Option<u32>,
+        connected: Option<Entity>,
         left: (f32, f32),
         right: (f32, f32),
         follow_was_pressed: bool,
@@ -384,8 +384,8 @@ mod bridge {
         for event in keyboard.read() {
             let pressed = event.state.is_pressed();
             match event.key_code {
-                KeyCode::KeyQ => vertical.up = pressed,
-                KeyCode::KeyE => vertical.down = pressed,
+                KeyCode::KeyQ => vertical.up = pressed && router.viewport_focused(),
+                KeyCode::KeyE => vertical.down = pressed && router.viewport_focused(),
                 _ => {}
             }
             if let Some(key) = map_bevy_key(event) {
@@ -422,17 +422,22 @@ mod bridge {
                     let device = connection.gamepad.index();
                     match &connection.connection {
                         GamepadConnection::Connected { .. } => {
-                            bridge.connected = Some(device);
+                            *bridge = GamepadBridgeState {
+                                connected: Some(connection.gamepad),
+                                ..default()
+                            };
                             router.apply(GamepadEvent::Connect { device_id: device });
                         }
                         GamepadConnection::Disconnected => {
-                            bridge.connected = None;
-                            bridge.left = (0.0, 0.0);
-                            bridge.right = (0.0, 0.0);
+                            if bridge.connected != Some(connection.gamepad) {
+                                continue;
+                            }
+                            *bridge = GamepadBridgeState::default();
                             router.apply(GamepadEvent::Disconnect);
                         }
                     }
                 }
+                BevyGamepadEvent::Axis(axis) if bridge.connected != Some(axis.entity) => continue,
                 BevyGamepadEvent::Axis(axis) => match axis.axis {
                     GamepadAxis::LeftStickX => bridge.left.0 = axis.value,
                     GamepadAxis::LeftStickY => bridge.left.1 = axis.value,
@@ -441,7 +446,9 @@ mod bridge {
                     _ => {}
                 },
                 BevyGamepadEvent::Button(button) => {
-                    if button.button == GamepadButton::South {
+                    if bridge.connected == Some(button.entity)
+                        && button.button == GamepadButton::South
+                    {
                         let pressed = button.state.is_pressed();
                         if pressed && !bridge.follow_was_pressed {
                             router.apply(GamepadEvent::FollowToggled);
@@ -465,22 +472,26 @@ mod bridge {
 
     /// Drive the scene camera entity from the routers and [`SceneCamera`].
     fn drive_scene_camera(
-        mut input_router: ResMut<InputRouter>,
-        gamepad_router: Res<GamepadRouter>,
-        vertical: Res<VerticalKeys>,
+        (mut input_router, gamepad_router): (ResMut<InputRouter>, Res<GamepadRouter>),
+        mut follow: Local<(bool, Option<u64>)>,
+        mut vertical: ResMut<VerticalKeys>,
         mut camera: ResMut<SceneCamera>,
         time: Res<Time>,
         mut cameras: Query<(&mut Transform, &SceneCameraEntity)>,
         targets: Query<&Transform, Without<SceneCameraEntity>>,
     ) {
-        // Keep the gamepad follow-mode toggle in sync with the scene camera.
-        if gamepad_router.follow_mode() != (camera.mode() == CameraMode::Follow) {
-            if gamepad_router.follow_mode() {
-                if let Some(target) = camera.follow_target() {
+        // Only a new toggle should override a host-selected camera mode.
+        if gamepad_router.follow_mode() != follow.0 {
+            follow.0 = gamepad_router.follow_mode();
+            if camera.mode() == CameraMode::Follow {
+                // Free roam clears the active target. Keep the previous one
+                // for the next toggle, but never follow a despawned entity.
+                follow.1 = camera.follow_target();
+                camera.enter_free_roam();
+            } else if let Some(target) = follow.1.take() {
+                if targets.contains(Entity::from_bits(target)) {
                     camera.enter_follow(target);
                 }
-            } else {
-                camera.enter_free_roam();
             }
         }
 
@@ -491,7 +502,8 @@ mod bridge {
         let (mouse_dx, mouse_dy) = input_router.take_look();
         let (stick_dx, stick_dy) = gamepad_router.look_delta();
 
-        let move_vertical = if input_state.chat_focus {
+        let move_vertical = if input_state.chat_focus || !input_router.viewport_focused() {
+            *vertical = VerticalKeys::default();
             0.0
         } else {
             (i32::from(vertical.up) - i32::from(vertical.down)) as f32
@@ -718,6 +730,7 @@ mod tests {
 #[cfg(all(test, feature = "bevy"))]
 mod bridge_tests {
     use super::bridge::*;
+    use super::{CameraMode, SceneCamera};
     use crate::{GamepadRouter, InputRouter};
     use bevy::input::gamepad::{
         GamepadAxisChangedEvent, GamepadConnectionEvent, GamepadEvent as BevyGamepadEvent,
@@ -745,7 +758,9 @@ mod bridge_tests {
     }
 
     fn camera_transform(app: &mut App) -> Transform {
-        let mut query = app.world_mut().query::<&Transform>();
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&Transform, bevy::prelude::With<SceneCameraEntity>>();
         *query.single(app.world())
     }
 
@@ -783,8 +798,40 @@ mod bridge_tests {
         );
         app.update();
         let after = camera_transform(&mut app).rotation;
-        // Mouse-look yaw must have rotated the camera away from identity.
+        // Moving the mouse right must turn the camera right.
         assert_ne!(after, before);
+        assert!((after * Vec3::NEG_Z).x > 0.0);
+    }
+
+    #[test]
+    fn host_follow_survives_until_target_loss() {
+        let mut app = test_app();
+        let target = app
+            .world_mut()
+            .spawn(Transform::from_xyz(4.0, 0.0, 0.0))
+            .id();
+        app.world_mut()
+            .resource_mut::<SceneCamera>()
+            .enter_follow(target.to_bits());
+        app.update();
+        assert_eq!(
+            app.world().resource::<SceneCamera>().mode(),
+            CameraMode::Follow
+        );
+        assert!(approx_f32(camera_transform(&mut app).translation.x, 4.0));
+        for mode in [CameraMode::FreeRoam, CameraMode::Follow] {
+            app.world_mut()
+                .resource_mut::<GamepadRouter>()
+                .apply(crate::GamepadEvent::FollowToggled);
+            app.update();
+            assert_eq!(app.world().resource::<SceneCamera>().mode(), mode);
+        }
+        app.world_mut().despawn(target);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SceneCamera>().mode(),
+            CameraMode::FreeRoam
+        );
     }
 
     #[test]
@@ -855,6 +902,22 @@ mod bridge_tests {
                 entity: Entity::from_raw(3),
                 axis: GamepadAxis::LeftStickX,
                 value: 1.0,
+            }),
+        );
+        app.update();
+        send(
+            &mut app,
+            BevyGamepadEvent::Axis(GamepadAxisChangedEvent {
+                entity: Entity::from_raw(4),
+                axis: GamepadAxis::LeftStickX,
+                value: -1.0,
+            }),
+        );
+        send(
+            &mut app,
+            BevyGamepadEvent::Connection(GamepadConnectionEvent {
+                gamepad: Entity::from_raw(4),
+                connection: bevy::input::gamepad::GamepadConnection::Disconnected,
             }),
         );
         app.update();

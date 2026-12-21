@@ -40,7 +40,8 @@ pub use arcana_project::{
 // Bevy runtime (canonical source: `arcana_runtime`).
 pub use arcana_runtime::{
     detect_checkpoints, load_project_tolerant, parse_transform, parse_velocity, replay_race,
-    resolve_checkpoint_positions, spawn_loaded_project, spawn_scene, ArcanaPlugins, CheckpointHit,
-    HeadlessPlugin, HeadlessRunner, HeadlessTicker, ProjectPlugin, RaceTiming, SceneSpawnStats,
-    SimulationReport, Velocity, DEFAULT_PASSAGE_RADIUS, DEFAULT_TIMESTEP,
+    replay_race_with_timestep, resolve_checkpoint_positions, spawn_loaded_project, spawn_scene,
+    ArcanaPlugins, CheckpointHit, HeadlessPlugin, HeadlessRunner, HeadlessTicker, ProjectPlugin,
+    RaceTiming, SceneSpawnStats, SimulationReport, Velocity, DEFAULT_PASSAGE_RADIUS,
+    DEFAULT_TIMESTEP,
 };

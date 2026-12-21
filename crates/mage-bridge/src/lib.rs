@@ -357,7 +357,7 @@ pub struct BridgeSession {
     scene: Option<Scene>,
     assets: Vec<AssetId>,
     inference_requests: Vec<serde_json::Value>,
-    /// The session's change counter. Every successful tool request and every
+    /// The session's change counter. Every successful mutating tool request and every
     /// successful [`BridgeSession::apply_proposal`] /
     /// [`BridgeSession::undo_last`] bumps it by one; failed calls do not
     /// mutate the session and do not bump it.
@@ -402,8 +402,8 @@ impl BridgeSession {
     /// Like [`BridgeSession::apply`], but surfaces failures as a
     /// [`BridgeError`] instead of folding them into the response.
     ///
-    /// Successful requests bump the session revision by one, which is what
-    /// makes proposals authored against an older revision stale.
+    /// Successful mutations bump the session revision by one. Direct scene edits
+    /// invalidate proposal snapshots so undo cannot overwrite later edits.
     pub fn try_apply(&mut self, request: &ToolRequest) -> Result<ToolResponse, BridgeError> {
         let response = match request.tool.as_str() {
             TOOL_CREATE_PROJECT => self.create_project(request),
@@ -412,10 +412,16 @@ impl BridgeSession {
             TOOL_ADD_COMPONENT => self.add_component(request),
             TOOL_IMPORT_ASSET => self.import_asset(request),
             TOOL_ASK_INFERENCE => self.ask_inference(request),
-            TOOL_SCHEMA => Ok(ToolResponse::ok_with(TOOL_SCHEMA, self.inspect_schema())),
+            TOOL_SCHEMA => return Ok(ToolResponse::ok_with(TOOL_SCHEMA, self.inspect_schema())),
             other => Err(BridgeError::UnknownTool(other.to_string())),
         };
         response.inspect(|_response| {
+            if matches!(
+                request.tool.as_str(),
+                TOOL_SET_SCENE | TOOL_ADD_ENTITY | TOOL_ADD_COMPONENT
+            ) {
+                self.undo_stack.clear();
+            }
             self.revision += 1;
         })
     }
@@ -1174,6 +1180,7 @@ mod tests {
         let response = session.apply(&ToolRequest::new(TOOL_SCHEMA, json!({})));
         assert!(response.ok);
         let dispatched = response.data.expect("schema data");
+        assert_eq!(dispatched["revision"], session.revision());
         assert_eq!(dispatched["tools"], schema["tools"]);
         assert_eq!(dispatched["data_model"], schema["data_model"]);
     }
@@ -1279,6 +1286,27 @@ mod tests {
         // The undo stack is empty again: a second undo is rejected.
         let err = session.undo_last().expect_err("nothing left to undo");
         assert!(matches!(err, BridgeError::NothingToUndo));
+    }
+
+    #[test]
+    fn undo_cannot_overwrite_a_replacement_scene() {
+        let mut session = session_with_car();
+        let proposal = ChangeProposal::new(
+            "remove",
+            session.revision(),
+            vec![Change::RemoveEntity {
+                entity: EntityId("car-1".to_string()),
+            }],
+        );
+        session.apply_proposal(proposal).unwrap();
+        session
+            .try_apply(&ToolRequest::new(TOOL_SET_SCENE, json!({"name": "new"})))
+            .unwrap();
+        assert!(matches!(
+            session.undo_last(),
+            Err(BridgeError::NothingToUndo)
+        ));
+        assert_eq!(session.scene().unwrap().name, "new");
     }
 
     #[test]

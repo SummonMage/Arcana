@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use arcana::{
-    load_project, parse_transform, replay_race, HeadlessRunner, Velocity, DEFAULT_TIMESTEP,
+    load_project, parse_transform, replay_race_with_timestep, HeadlessRunner, Velocity,
+    DEFAULT_TIMESTEP,
 };
 use bevy::prelude::*;
 
@@ -87,8 +88,8 @@ fn main() {
 
     // Replay the race against the recorded trajectory. No compiler or inference
     // call is needed: the race and the car's movement are data.
-    let timestep_ms = u64::try_from(DEFAULT_TIMESTEP.as_millis()).unwrap_or(1);
-    let timing = replay_race(&race, &loaded.scene, &trajectory, 1.0, timestep_ms);
+    let timing =
+        replay_race_with_timestep(&race, &loaded.scene, &trajectory, 1.0, DEFAULT_TIMESTEP);
 
     println!("replay:");
     for hit in &timing.hits {

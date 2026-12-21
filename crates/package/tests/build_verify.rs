@@ -135,6 +135,56 @@ fn build_then_verify_round_trip() {
 }
 
 #[test]
+fn verification_rechecks_untrusted_manifest_fields() {
+    let (dir, objects) = fixture();
+    let mut manifest = build(&dir, &objects).expect("build");
+    fs::write(dir.join("../outside"), "outside").expect("outside file");
+    for path in [
+        "../outside",
+        "scenes/./main.scene.json",
+        "scenes//main.scene.json",
+        "release.json",
+    ] {
+        manifest.entry_scene = path.into();
+        manifest.write_to(&dir).unwrap();
+        assert!(!verify(&dir).is_valid(), "accepted {path}");
+    }
+    manifest.entry_scene = "scenes/main.scene.json".into();
+    manifest.assets.push(manifest.assets[0].clone());
+    manifest.write_to(&dir).unwrap();
+    assert_eq!(verify(&dir).issues.len(), 2);
+    manifest.assets.pop();
+    manifest.name.clear();
+    manifest.assets[0].rights = "  ".into();
+    manifest.write_to(&dir).unwrap();
+    assert_eq!(verify(&dir).issues.len(), 2);
+    cleanup(dir.parent().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_directories_and_manifest_output() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, objects) = fixture();
+    build(&dir, &objects).unwrap();
+    let outside = objects.join("external");
+    fs::rename(dir.join("scenes"), &outside).unwrap();
+    symlink(&outside, dir.join("scenes")).unwrap();
+    assert!(!verify(&dir).is_valid());
+    assert!(build(&dir, &objects).is_err());
+
+    fs::remove_file(dir.join("scenes")).unwrap();
+    fs::rename(&outside, dir.join("scenes")).unwrap();
+    let release = dir.join("release.json");
+    fs::rename(&release, &outside).unwrap();
+    symlink(&outside, &release).unwrap();
+    assert!(!verify(&dir).is_valid());
+    assert!(build(&dir, &objects).is_err());
+    cleanup(dir.parent().unwrap());
+}
+
+#[test]
 fn corrupted_file_detected() {
     let (package_dir, objects_root) = fixture();
     let manifest = build(&package_dir, &objects_root).expect("build");

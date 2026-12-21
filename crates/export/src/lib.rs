@@ -21,6 +21,7 @@
 //!
 //! ```text
 //! <out_dir>/                        # independent release package
+//!   arcana.toml, race.json          # player input (race optional)
 //!   release.toml                    # build input for arcana_package::build
 //!   release.json                    # [`arcana_package::ReleaseManifest`]
 //!   scenes/main.scene.json          # copied entry scene
@@ -29,6 +30,8 @@
 //!
 //! ```text
 //! <out_dir>/                        # Cosmos-side layout
+//!   arcana.toml, race.json          # player input (race optional)
+//!   <entry_scene>                   # copied entry scene
 //!   cosmos.json                     # [`CosmosManifest`] placeholder
 //!   assets/<id>.asset.json          # one [`AssetRecord`] JSON per asset
 //!   objects/sha256/<digest>         # distributable object bytes
@@ -76,7 +79,7 @@ pub mod notices;
 use std::path::{Path, PathBuf};
 
 use arcana_package::{build, GuestProfile, ReleaseAsset, ReleaseInput, ReleaseManifest};
-use arcana_project::{Manifest, Version};
+use arcana_project::{Manifest, Version, MAIN_SCENE, RACE_FILE};
 use arcana_storage::{AssetRecord, Digest};
 use serde::{Deserialize, Serialize};
 
@@ -175,23 +178,13 @@ pub fn export_independent(
 ) -> Result<ReleaseManifest, ExportError> {
     let project = read_project_manifest(project_dir)?;
     let records = scan_asset_records(project_dir)?;
-    make_dir_all(out_dir)?;
-
-    // Entry scene.
-    let scene_src = project_dir.join(&project.entry_scene);
-    if !scene_src.is_file() {
-        return Err(ExportError::MissingEntryScene(project.entry_scene.clone()));
-    }
-    copy_file(&scene_src, &out_dir.join(&project.entry_scene))?;
+    copy_player_files(project_dir, out_dir, &project)?;
 
     // Assets: copy original bytes into the package, content-addressed.
     let mut assets = Vec::with_capacity(records.len());
     for record in &records {
         let rel = object_rel_path(&record.digest);
-        copy_file(
-            &original_object_path(project_dir, record)?,
-            &out_dir.join(&rel),
-        )?;
+        copy_object(project_dir, record, &out_dir.join(&rel))?;
         assets.push(ReleaseAsset {
             id: record.id.clone(),
             path: rel,
@@ -346,7 +339,7 @@ pub fn export_cosmos_stub(
         });
     }
 
-    make_dir_all(out_dir)?;
+    copy_player_files(project_dir, out_dir, &project)?;
 
     let mut asset_ids = Vec::with_capacity(records.len());
     let mut object_digests = Vec::with_capacity(records.len());
@@ -366,10 +359,7 @@ pub fn export_cosmos_stub(
         }
 
         let rel = object_rel_path(&record.digest);
-        copy_file(
-            &original_object_path(project_dir, record)?,
-            &out_dir.join(&rel),
-        )?;
+        copy_object(project_dir, record, &out_dir.join(&rel))?;
         object_digests.push(record.digest.clone());
         asset_ids.push(record.id.clone());
 
@@ -442,6 +432,7 @@ pub fn export_commercial_sample(
 ) -> Result<CommercialSampleExport, ExportError> {
     let project = read_project_manifest(project_dir)?;
     let records = scan_asset_records(project_dir)?;
+    check_destination(out_dir)?;
     make_dir_all(out_dir)?;
 
     let mut shipped_assets = Vec::new();
@@ -458,10 +449,7 @@ pub fn export_commercial_sample(
         }
         // Public, unrestricted content ships, content-addressed.
         let rel = object_rel_path(&record.digest);
-        copy_file(
-            &original_object_path(project_dir, record)?,
-            &out_dir.join(&rel),
-        )?;
+        copy_object(project_dir, record, &out_dir.join(&rel))?;
         shipped_assets.push(record.id.clone());
     }
 
@@ -520,7 +508,11 @@ pub trait CosmosBridge {
 /// a build-script-backed feature). Cosmos cannot run such content; use
 /// [`native_only_items`] for the project-level check.
 pub fn is_native_only_record(record: &AssetRecord) -> bool {
-    if NATIVE_ONLY_CONTENT_TYPES.contains(&record.content_type.as_str()) {
+    let mime = record.content_type.split(';').next().unwrap_or("").trim();
+    if NATIVE_ONLY_CONTENT_TYPES
+        .iter()
+        .any(|kind| kind.eq_ignore_ascii_case(mime))
+    {
         return true;
     }
     record.import.get(NATIVE_ONLY_IMPORT_FLAG).and_then(|v| {
@@ -641,7 +633,8 @@ pub struct SaveFile {
 /// take serde defaults; the version is stamped with
 /// [`SAVE_SCHEMA_VERSION`]) and writes the result to `out_path`. The
 /// original file at `in_path` is never modified — upgrades are tested on
-/// copies, so callers keep the old save around for comparison.
+/// copies, so callers keep the old save around for comparison. The destination
+/// must not exist. Saves from newer schemas are rejected, not downgraded.
 pub fn upgrade_save(in_path: &Path, out_path: &Path) -> Result<SaveFile, ExportError> {
     let text = std::fs::read_to_string(in_path).map_err(|e| ExportError::Io {
         path: in_path.display().to_string(),
@@ -651,18 +644,42 @@ pub fn upgrade_save(in_path: &Path, out_path: &Path) -> Result<SaveFile, ExportE
         path: in_path.display().to_string(),
         message: e.to_string(),
     })?;
+    if save.save_schema_version > SAVE_SCHEMA_VERSION {
+        return Err(ExportError::InvalidSave {
+            path: in_path.display().to_string(),
+            message: format!("unsupported save schema {}", save.save_schema_version),
+        });
+    }
     migrate_save(&mut save);
     let json = serde_json::to_string_pretty(&save).map_err(|e| ExportError::InvalidSave {
         path: in_path.display().to_string(),
         message: e.to_string(),
     })?;
-    write_file(out_path, format!("{json}\n"))?;
+    if let Some(parent) = out_path.parent() {
+        make_dir_all(parent)?;
+    }
+    // Exclusive creation protects the original even through filesystem aliases.
+    use std::io::Write;
+    std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(out_path)
+        .and_then(|mut file| writeln!(file, "{json}"))
+        .map_err(|source| ExportError::Io {
+            path: out_path.display().to_string(),
+            source,
+        })?;
     Ok(save)
 }
 
 /// Read `<project_dir>/arcana.toml` as a [`Manifest`].
+fn project_input(root: &Path, relative: &str) -> Result<PathBuf, ExportError> {
+    arcana_project::project_file(root, relative)
+        .map_err(|e| ExportError::InvalidManifest(e.to_string()))
+}
+
 fn read_project_manifest(project_dir: &Path) -> Result<Manifest, ExportError> {
-    let path = project_dir.join(PROJECT_MANIFEST_FILE);
+    let path = project_input(project_dir, PROJECT_MANIFEST_FILE)?;
     if !path.is_file() {
         return Err(ExportError::MissingManifest(path.display().to_string()));
     }
@@ -670,8 +687,12 @@ fn read_project_manifest(project_dir: &Path) -> Result<Manifest, ExportError> {
         path: path.display().to_string(),
         source: e,
     })?;
-    let manifest =
+    let mut manifest =
         Manifest::from_toml(&text).map_err(|e| ExportError::InvalidManifest(e.to_string()))?;
+    if manifest.entry_scene.trim().is_empty() {
+        manifest.entry_scene = MAIN_SCENE.into();
+    }
+    project_input(project_dir, &manifest.entry_scene)?;
     manifest
         .project
         .validate()
@@ -679,19 +700,75 @@ fn read_project_manifest(project_dir: &Path) -> Result<Manifest, ExportError> {
     Ok(manifest)
 }
 
-/// Path of an asset's original bytes inside the project.
-fn original_object_path(project_dir: &Path, record: &AssetRecord) -> Result<PathBuf, ExportError> {
-    let path = project_dir
-        .join("objects")
-        .join("sha256")
-        .join(&record.digest.0);
+fn check_destination(out_dir: &Path) -> Result<(), ExportError> {
+    // Never overlay another release: it may contain stale private assets,
+    // native binaries or links to files outside the output directory.
+    if out_dir.is_symlink()
+        || (out_dir.is_dir()
+            && std::fs::read_dir(out_dir)
+                .map_err(|source| ExportError::Io {
+                    path: out_dir.display().to_string(),
+                    source,
+                })?
+                .next()
+                .is_some())
+    {
+        return Err(ExportError::InvalidManifest(
+            "export destination must be empty and not a symlink".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Both targets must be loadable without access to the author's project.
+fn copy_player_files(
+    project_dir: &Path,
+    out_dir: &Path,
+    project: &Manifest,
+) -> Result<(), ExportError> {
+    check_destination(out_dir)?;
+    let scene = project_dir.join(&project.entry_scene);
+    if !scene.is_file() {
+        return Err(ExportError::MissingEntryScene(project.entry_scene.clone()));
+    }
+    copy_file(&scene, &out_dir.join(&project.entry_scene))?;
+    copy_file(
+        &project_dir.join(PROJECT_MANIFEST_FILE),
+        &out_dir.join(PROJECT_MANIFEST_FILE),
+    )?;
+    let race = project_input(project_dir, RACE_FILE)?;
+    if race.is_file() {
+        copy_file(&race, &out_dir.join(RACE_FILE))?;
+    }
+    Ok(())
+}
+
+/// Copy only bytes that match the original asset record.
+fn copy_object(project_dir: &Path, record: &AssetRecord, dst: &Path) -> Result<(), ExportError> {
+    if !Digest::is_valid_hex(&record.digest.0) {
+        return Err(ExportError::InvalidRecord(
+            record.id.clone(),
+            "invalid SHA-256 digest".into(),
+        ));
+    }
+    let path = project_input(project_dir, &object_rel_path(&record.digest))?;
     if !path.is_file() {
         return Err(ExportError::MissingObject {
             id: record.id.clone(),
             digest: record.digest.0.clone(),
         });
     }
-    Ok(path)
+    let bytes = std::fs::read(&path).map_err(|source| ExportError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if Digest::of(&bytes) != record.digest || bytes.len() as u64 != record.byte_count {
+        return Err(ExportError::InvalidRecord(
+            record.id.clone(),
+            "object digest or byte count mismatch".into(),
+        ));
+    }
+    write_file(dst, bytes)
 }
 
 /// Package-relative path of a content-addressed object.
@@ -702,7 +779,7 @@ fn object_rel_path(digest: &Digest) -> String {
 /// Recursively scan `<project_dir>/assets` for `*.asset.json` records,
 /// returned sorted by asset ID for deterministic output.
 fn scan_asset_records(project_dir: &Path) -> Result<Vec<AssetRecord>, ExportError> {
-    let root = project_dir.join("assets");
+    let root = project_input(project_dir, "assets")?;
     let mut records = Vec::new();
     if root.is_dir() {
         let mut files = Vec::new();
@@ -745,7 +822,12 @@ fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), Expor
     }
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        if path.is_symlink() {
+            return Err(ExportError::InvalidRecord(
+                path.display().to_string(),
+                "symlink in assets".into(),
+            ));
+        } else if path.is_dir() {
             collect_record_files(&path, out)?;
         } else if path
             .file_name()
@@ -768,7 +850,7 @@ fn make_dir_all(path: &Path) -> Result<(), ExportError> {
     })
 }
 
-fn write_file(path: &Path, text: String) -> Result<(), ExportError> {
+fn write_file(path: &Path, text: impl AsRef<[u8]>) -> Result<(), ExportError> {
     if let Some(parent) = path.parent() {
         make_dir_all(parent)?;
     }

@@ -22,6 +22,16 @@ use arcana_studio::performance::{
 use arcana_studio::session::StudioSession;
 use arcana_studio::spawn_targeting::{SpawnResult, SpawnTargeting};
 
+#[test]
+fn windowed_load_rejects_missing_project_before_opening_a_window() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_arcana-studio"))
+        .args(["--window", "missing-studio-test-project"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("studio: project load failed"));
+}
+
 fn component(kind: &str) -> Component {
     Component {
         kind: kind.to_string(),

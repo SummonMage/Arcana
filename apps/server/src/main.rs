@@ -1,6 +1,7 @@
 //! Arcana local server binary.
 //!
-//! Binds a port (from `--port` or `ARCANA_PORT`, default 8080), serves the
+//! Binds to `ARCANA_BIND` (default localhost) on the port selected by
+//! `--port` or `ARCANA_PORT` (default 8080), serves the
 //! publishing registry and the authoritative scoring API, and shuts down
 //! gracefully on Ctrl-C. (PLAN.md box 90: the server actually runs and
 //! serves.)
@@ -37,9 +38,11 @@ fn resolve_port() -> u16 {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let port = resolve_port();
-    // Bind all interfaces so the container port mapping (Dockerfile EXPOSE)
-    // works as well as local use.
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    // These local APIs include unauthenticated mutations and host file access.
+    let bind: std::net::IpAddr = std::env::var("ARCANA_BIND")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse()?;
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let addr = listener.local_addr()?;
     println!("arcana-server listening on http://{addr}");
 

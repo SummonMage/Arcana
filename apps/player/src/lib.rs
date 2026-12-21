@@ -39,8 +39,28 @@ use arcana_storage::{AssetRecord, Digest};
 /// docs](crate).
 pub fn revalidate_package(project_dir: &Path) -> Result<Report, PackageError> {
     if project_dir.join(RELEASE_FILE).is_file() {
-        // Built package present: revalidate it exactly as a published package.
-        return Ok(arcana_package::verify(project_dir));
+        let release = match arcana_package::ReleaseManifest::load(project_dir) {
+            Ok(release) => release,
+            Err(err) => {
+                let mut report = Report::default();
+                report.push(Some(RELEASE_FILE), err.to_string());
+                return Ok(report);
+            }
+        };
+        let mut report = arcana_package::verify_manifest(project_dir, &release);
+        if report.is_valid() {
+            // Runtime loads arcana.toml, not release.json. Don't validate one
+            // scene and then launch another.
+            let loaded =
+                load_project(project_dir).map_err(|e| map_project_error(project_dir, e))?;
+            if loaded.scene_path != project_dir.join(&release.entry_scene) {
+                report.push(Some(PROJECT_MANIFEST), "entry scene differs from release");
+            }
+            for message in loaded.errors {
+                report.push(None, message);
+            }
+        }
+        return Ok(report);
     }
     revalidate_project(project_dir)
 }
@@ -72,7 +92,10 @@ fn revalidate_asset_records(project_dir: &Path, report: &mut Report) {
         return;
     }
     let mut files = Vec::new();
-    collect_record_files(&assets_dir, &mut files);
+    if let Err(err) = collect_record_files(&assets_dir, &mut files) {
+        report.push(Some("assets"), err.to_string());
+        return;
+    }
     files.sort();
     let mut records = Vec::new();
     for path in files {
@@ -112,10 +135,20 @@ fn revalidate_record_bytes(
     report: &mut Report,
 ) {
     let object_rel = format!("objects/sha256/{}", record.digest.0);
-    let object_path = project_dir
-        .join("objects")
-        .join("sha256")
-        .join(record.digest.0.as_str());
+    if !Digest::is_valid_hex(&record.digest.0) {
+        report.push(
+            Some(rel),
+            format!("invalid SHA-256 object path: {object_rel}"),
+        );
+        return;
+    }
+    let object_path = match arcana_project::project_file(project_dir, &object_rel) {
+        Ok(path) => path,
+        Err(err) => {
+            report.push(Some(rel), err.to_string());
+            return;
+        }
+    };
     match std::fs::read(&object_path) {
         Err(_) => report.push(Some(rel), format!("original bytes missing at {object_rel}")),
         Ok(bytes) => {
@@ -144,15 +177,18 @@ fn revalidate_record_bytes(
 }
 
 /// Recursively collect `*.asset.json` files under `root`.
-fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if root.is_symlink() {
+        return Err(std::io::Error::other("symlink in assets"));
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_record_files(&path, out);
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(std::io::Error::other("symlink in assets"));
+        } else if kind.is_dir() {
+            collect_record_files(&path, out)?;
         } else if path
             .file_name()
             .and_then(|n| n.to_str())
@@ -161,6 +197,7 @@ fn collect_record_files(root: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// Map a project load error onto the package revalidation error type, so the

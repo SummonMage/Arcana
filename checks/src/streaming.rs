@@ -251,13 +251,14 @@ impl CandidatePool {
     /// `focus`, ordered by (squared distance, id). No cache is consulted —
     /// this is the reference a stationary dispatch is reconciled against.
     pub fn full_search(&self, validity: &SelectionValidity) -> Vec<u32> {
-        let range_sq = (validity.range as i64) * (validity.range as i64);
-        let mut hits: Vec<(u32, i64)> = self
+        // Two squared differences between i32 endpoints need up to 65 bits.
+        let range_sq = i128::from(validity.range).pow(2);
+        let mut hits: Vec<(u32, i128)> = self
             .actors
             .iter()
             .map(|(id, position)| {
-                let dx = (position[0] - validity.focus[0]) as i64;
-                let dy = (position[1] - validity.focus[1]) as i64;
+                let dx = i128::from(position[0]) - i128::from(validity.focus[0]);
+                let dy = i128::from(position[1]) - i128::from(validity.focus[1]);
                 (*id, dx * dx + dy * dy)
             })
             .filter(|(_, distance_sq)| *distance_sq <= range_sq)
@@ -1011,6 +1012,23 @@ mod tests {
     }
 
     // -- Contract 2: stationary dispatch. ----------------------------------
+
+    #[test]
+    fn selection_handles_extreme_grid_distances() {
+        let pool = CandidatePool::new(vec![
+            (1, [i32::MAX, i32::MAX]),
+            (2, [i32::MAX, i32::MIN]),
+            (3, [i32::MIN, i32::MIN]),
+        ]);
+        let validity = SelectionValidity {
+            focus: [i32::MIN; 2],
+            room: 3,
+            range: u32::MAX,
+            loading_phase: LoadingPhase::Loading,
+            world_revision: 0,
+        };
+        assert_eq!(pool.full_search(&validity), [3, 2]);
+    }
 
     #[test]
     fn stationary_dispatch_reuses_selection_not_stale_results() {

@@ -16,6 +16,7 @@
 
 use arcana_project::{EntityId, Race, Scene};
 use bevy::math::Vec3;
+use std::time::Duration;
 
 /// A checkpoint the racer passed, with the tick and time at which it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,20 @@ pub fn detect_checkpoints(
     radius: f32,
     timestep_ms: u64,
 ) -> RaceTiming {
+    detect_with_timestep(
+        checkpoints,
+        trajectory,
+        radius,
+        Duration::from_millis(timestep_ms),
+    )
+}
+
+fn detect_with_timestep(
+    checkpoints: &[(EntityId, Vec3)],
+    trajectory: &[Vec3],
+    radius: f32,
+    timestep: Duration,
+) -> RaceTiming {
     let mut hits = Vec::new();
     let mut next = 0;
     for (tick, position) in trajectory.iter().enumerate() {
@@ -77,9 +92,10 @@ pub fn detect_checkpoints(
             hits.push(CheckpointHit {
                 checkpoint: checkpoints[next].0.clone(),
                 tick,
-                time_ms: u64::try_from(tick)
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(timestep_ms),
+                time_ms: u64::try_from(
+                    timestep.as_nanos().saturating_mul(tick as u128) / 1_000_000,
+                )
+                .unwrap_or(u64::MAX),
             });
             next += 1;
         }
@@ -137,8 +153,27 @@ pub fn replay_race(
     radius: f32,
     timestep_ms: u64,
 ) -> RaceTiming {
+    replay_race_with_timestep(
+        race,
+        scene,
+        trajectory,
+        radius,
+        Duration::from_millis(timestep_ms),
+    )
+}
+
+/// Replay with the runner's full timestep, rounding down to milliseconds only
+/// after accumulating the elapsed simulation time.
+#[must_use]
+pub fn replay_race_with_timestep(
+    race: &Race,
+    scene: &Scene,
+    trajectory: &[Vec3],
+    radius: f32,
+    timestep: Duration,
+) -> RaceTiming {
     let checkpoints = resolve_checkpoint_positions(race, scene);
-    detect_checkpoints(&checkpoints, trajectory, radius, timestep_ms)
+    detect_with_timestep(&checkpoints, trajectory, radius, timestep)
 }
 
 /// The world position of the scene entity with stable id `id`, if it carries a
@@ -210,6 +245,15 @@ mod tests {
         assert_eq!(timing.hits[2].tick, 6);
         assert_eq!(timing.finish_tick, Some(6));
         assert_eq!(timing.finish_time_ms, Some(600));
+
+        let fixed = detect_with_timestep(
+            &checkpoints,
+            &straight_trajectory(7),
+            DEFAULT_PASSAGE_RADIUS,
+            crate::DEFAULT_TIMESTEP,
+        );
+        assert_eq!(fixed.hits[0].time_ms, 33);
+        assert_eq!(fixed.finish_time_ms, Some(100));
     }
 
     #[test]

@@ -44,8 +44,8 @@ pub use plugin::{
     DEFAULT_TIMESTEP,
 };
 pub use race::{
-    detect_checkpoints, replay_race, resolve_checkpoint_positions, CheckpointHit, RaceTiming,
-    DEFAULT_PASSAGE_RADIUS,
+    detect_checkpoints, replay_race, replay_race_with_timestep, resolve_checkpoint_positions,
+    CheckpointHit, RaceTiming, DEFAULT_PASSAGE_RADIUS,
 };
 pub use runner::{HeadlessRunner, SimulationReport};
 pub use scene::{

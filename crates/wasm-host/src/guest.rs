@@ -42,6 +42,8 @@ pub enum GuestError {
     BadJson(String),
     #[error("snapshot handed to the guest was not valid JSON: {0}")]
     BadSnapshotJson(String),
+    #[error("snapshot exceeds the guest's entity limit ({0})")]
+    SnapshotLimitExceeded(u32),
     #[error("events handed to the guest were not valid JSON: {0}")]
     BadEventsJson(String),
     #[error("guest announced an incompatible SDK version: {0}")]

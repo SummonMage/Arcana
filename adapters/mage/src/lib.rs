@@ -195,13 +195,16 @@ impl InferenceProvider for MageInferenceProvider {
         std::thread::Builder::new()
             .name("arcana-mage-inference".to_string())
             .spawn(move || {
-                let outcome = drive(&request);
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&request)))
+                        .unwrap_or_else(|_| Err("inference worker panicked".to_string()));
                 let mut guard = state.lock().expect("inference state poisoned");
                 if let Some(job) = guard.jobs.get_mut(&worker_job_id) {
                     job.outcome = Some(outcome);
                 }
             })
             .map_err(|e| {
+                self.lock().jobs.remove(&job_id);
                 InferenceError::Provider(format!("failed to start inference thread: {e}"))
             })?;
 
@@ -345,6 +348,20 @@ mod tests {
             matches!(&err, InferenceError::Provider(reason) if reason == "model offline"),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn worker_panic_does_not_leave_a_running_job() {
+        let provider = MageInferenceProvider::with_drive(
+            [Capability::Text],
+            Arc::new(|_| panic!("worker error")),
+        );
+        let job = provider.submit(Capability::Text, json!({})).unwrap();
+        assert!(matches!(
+            await_terminal(&provider, &job),
+            JobState::Failed { .. }
+        ));
+        assert!(provider.result(&job).is_err());
     }
 
     #[test]

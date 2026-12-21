@@ -207,6 +207,7 @@ impl InputRouter {
                 self.viewport_focused = focused;
                 if !focused {
                     self.pressed.clear();
+                    self.look = (0.0, 0.0);
                 }
                 self.snapshot()
             }
@@ -549,6 +550,7 @@ mod tests {
         assert_eq!(s.movement, (0, 1));
 
         // Focus leaves the viewport: movement and look stop.
+        router.apply(InputEvent::MouseLook { dx: 3.0, dy: -1.0 });
         let s = router.apply(InputEvent::FocusChanged { focused: false });
         assert_eq!(s.movement, (0, 0), "held key is released with focus");
         let s = router.apply(InputEvent::MouseLook { dx: 5.0, dy: 0.0 });

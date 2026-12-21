@@ -129,7 +129,13 @@ pub fn push_missing(
             }
         };
         if remote.contains(digest) {
-            report.verified.push(digest.clone());
+            match remote.get(digest) {
+                Ok(existing) if &Digest::of(&existing) == digest => {
+                    report.verified.push(digest.clone());
+                }
+                Ok(_) => report.fail(digest.clone(), SyncStage::Upload, "remote digest mismatch"),
+                Err(e) => report.fail(digest.clone(), SyncStage::Upload, e.to_string()),
+            }
             continue;
         }
         match remote.put(digest, &bytes) {
@@ -152,7 +158,13 @@ pub fn pull_missing(
     let mut report = SyncReport::default();
     for digest in digests {
         if local.contains(digest) {
-            report.verified.push(digest.clone());
+            match local.get(digest) {
+                Ok(existing) if &Digest::of(&existing) == digest => {
+                    report.verified.push(digest.clone());
+                }
+                Ok(_) => report.fail(digest.clone(), SyncStage::Download, "local digest mismatch"),
+                Err(e) => report.fail(digest.clone(), SyncStage::Download, e.to_string()),
+            }
             continue;
         }
         match remote.get(digest) {
@@ -325,6 +337,27 @@ mod tests {
         assert!(report.uploaded.is_empty());
         assert_eq!(report.failures.len(), 1);
         assert_eq!(report.failures[0].stage, SyncStage::Upload);
+    }
+
+    #[test]
+    fn corrupt_existing_objects_are_not_verified() {
+        let local = MemoryStore::new();
+        let digest = local.put(b"original", None).unwrap();
+        let remote = FakeRemote::new();
+        remote.seed(&digest, b"wrong");
+        let push = push_missing(&local, &remote, std::slice::from_ref(&digest));
+        assert!(!push.success());
+        assert!(push.verified.is_empty());
+
+        remote.seed(&digest, b"original");
+        local
+            .objects
+            .lock()
+            .unwrap()
+            .insert(digest.to_string(), b"wrong".to_vec());
+        let pull = pull_missing(&local, &remote, &[digest]);
+        assert!(!pull.success());
+        assert!(pull.verified.is_empty());
     }
 
     #[test]

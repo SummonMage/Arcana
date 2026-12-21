@@ -167,6 +167,8 @@ fn race_error_status(err: &RaceError) -> StatusCode {
             StatusCode::CONFLICT
         }
         RaceError::NotRunning
+        | RaceError::InvalidSetup(_)
+        | RaceError::InvalidSequence
         | RaceError::UnknownPlayer(_)
         | RaceError::MissingCheckpoints(_)
         | RaceError::TimeTooFast { .. }

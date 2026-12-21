@@ -32,7 +32,6 @@
 //! exactly like an unowned entity key.
 
 use std::collections::HashSet;
-use std::path::Component;
 
 use serde::{Deserialize, Serialize};
 
@@ -155,7 +154,7 @@ impl Default for GuestLimits {
 /// Validate a command batch against host limits. Returns Err when the batch
 /// exceeds a limit; the host drops the batch and records a budget miss.
 pub fn validate_batch(batch: &[Command], limits: &GuestLimits) -> Result<(), String> {
-    if batch.len() as u32 > limits.max_commands_per_tick {
+    if batch.len() > limits.max_commands_per_tick as usize {
         return Err(format!(
             "command batch of {} exceeds limit {}",
             batch.len(),
@@ -368,9 +367,8 @@ impl ObjectOwnership {
 /// Whether an entity key contains a `..` path segment (path-traversal
 /// stand-in). Full asset-path checks live in the package crate.
 fn has_parent_dir_segment(key: &str) -> bool {
-    std::path::Path::new(key)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+    // Guest keys must have the same interpretation on Windows and Unix.
+    key.split(['/', '\\']).any(|segment| segment == "..")
 }
 
 /// Which resource quota a batch broke.
@@ -413,7 +411,7 @@ impl QuotaViolation {
 /// host can distinguish a count miss from an output-volume miss. The count
 /// check agrees with [`validate_batch`].
 pub fn check_quotas(batch: &[Command], limits: &GuestLimits) -> Result<(), QuotaViolation> {
-    if batch.len() as u32 > limits.max_commands_per_tick {
+    if batch.len() > limits.max_commands_per_tick as usize {
         return Err(QuotaViolation::CommandCount {
             limit: limits.max_commands_per_tick,
             actual: batch.len(),
@@ -608,6 +606,9 @@ mod tests {
         // segment is never well-formed. (Full asset-path checks live in the
         // package crate; this is the minimal validation-layer stand-in.)
         let traversal = set_component("../../etc/passwd");
+        assert!(ObjectOwnership::own_all()
+            .check(&set_component(r"assets\..\secret"))
+            .is_err());
         assert!(ObjectOwnership::own_all().check(&traversal).is_err());
         assert!(ObjectOwnership::default().check(&traversal).is_err());
         // A plain nested key is fine.

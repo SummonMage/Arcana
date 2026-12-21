@@ -18,7 +18,7 @@
 //!   so tests and the first slice need no wasm toolchain.
 //!
 //! [`WasmGuestHost`] drives either identically: it calls [`Guest::step`],
-//! validates the returned batch with [`validate_batch`], and on violation
+//! validates the returned batch with [`check_quotas`], and on violation
 //! records a [`BudgetMiss`] and drops the batch (the plan's metering rule).
 //!
 //! ## The `arcana_step` ABI
@@ -63,7 +63,7 @@ mod wasm_guest;
 
 use std::path::Path;
 
-use arcana_gameplay_sdk::{validate_batch, Command, GuestLimits};
+use arcana_gameplay_sdk::{check_quotas, Command, GuestLimits, QuotaViolation};
 
 pub use arcana_gameplay_sdk::{Event, Snapshot};
 pub use guest::{Guest, GuestError, ScriptedGuest};
@@ -77,6 +77,8 @@ pub enum BudgetMissKind {
     /// The guest returned more commands than
     /// [`GuestLimits::max_commands_per_tick`].
     CommandCountExceeded,
+    /// The serialized batch exceeded `GuestLimits::max_output_bytes`.
+    OutputBytesExceeded,
 }
 
 impl BudgetMissKind {
@@ -84,6 +86,7 @@ impl BudgetMissKind {
     pub fn tag(self) -> u32 {
         match self {
             BudgetMissKind::CommandCountExceeded => 1,
+            BudgetMissKind::OutputBytesExceeded => 2,
         }
     }
 }
@@ -181,6 +184,15 @@ impl WasmGuestHost {
             });
         }
 
+        let entity_count = serde_json::from_str::<arcana_gameplay_sdk::Snapshot>(snapshot_json)
+            .map_err(|err| GuestError::BadSnapshotJson(err.to_string()))?
+            .entities
+            .len();
+        if entity_count > self.limits.max_snapshot_entities as usize {
+            return Err(GuestError::SnapshotLimitExceeded(
+                self.limits.max_snapshot_entities,
+            ));
+        }
         let commands = match self.guest.step(snapshot_json, events_json) {
             Ok(commands) => commands,
             Err(err) => {
@@ -191,11 +203,14 @@ impl WasmGuestHost {
         };
         let guest_log = self.guest.drain_log();
 
-        let (accepted, dropped, misses) = match validate_batch(&commands, &self.limits) {
+        let (accepted, dropped, misses) = match check_quotas(&commands, &self.limits) {
             Ok(()) => (commands, Vec::new(), Vec::new()),
-            Err(_) => {
+            Err(violation) => {
                 let miss = BudgetMiss {
-                    kind: BudgetMissKind::CommandCountExceeded,
+                    kind: match violation {
+                        QuotaViolation::CommandCount { .. } => BudgetMissKind::CommandCountExceeded,
+                        QuotaViolation::OutputBytes { .. } => BudgetMissKind::OutputBytesExceeded,
+                    },
                     count: commands.len() as u32,
                 };
                 (Vec::new(), commands, vec![miss])
@@ -555,6 +570,25 @@ mod tests {
     }
 
     #[test]
+    fn oversized_snapshot_does_not_advance_guest() {
+        let limits = GuestLimits {
+            max_snapshot_entities: 0,
+            ..GuestLimits::default()
+        };
+        let guest = ScriptedGuest::canned(vec![vec![Command::Score {
+            rule: "first".into(),
+            points: 1,
+        }]]);
+        let mut host = WasmGuestHost::new(guest, limits);
+        assert!(matches!(
+            host.step(&one_entity_snapshot_json(), "[]"),
+            Err(GuestError::SnapshotLimitExceeded(0))
+        ));
+        let outcome = host.step(&empty_snapshot_json(), "[]").unwrap();
+        assert_eq!(outcome.accepted.len(), 1);
+    }
+
+    #[test]
     fn malformed_snapshot_is_error() {
         let mut host = WasmGuestHost::new(ScriptedGuest::echo(), GuestLimits::default());
         let err = host
@@ -580,30 +614,46 @@ mod tests {
     }
 
     #[test]
-    fn excessive_allocation_is_rejected() {
-        // A guest whose linear memory grows past the host budget is rejected
-        // with MemoryLimitExceeded (the "excessive allocation" guard). Load
-        // the example guest with a budget below a single memory page so any
-        // real allocation trips it.
-        let path = example_wasm_path();
-        if !path.exists() {
-            eprintln!(
-                "skipping excessive_allocation test: {} not found",
-                path.display()
-            );
-            return;
-        }
-        let guest = WasmGuestBuilder::new()
-            .max_memory_bytes(4 * 1024) // 4 KiB, under one 64 KiB page
-            .load(&path)
-            .expect("guest loads under a tight budget");
-        let mut host = WasmGuestHost::new(guest, GuestLimits::default());
-        let err = host
-            .step(&one_entity_snapshot_json(), "[]")
-            .expect_err("allocation beyond the budget should be rejected");
-        assert!(
-            matches!(err, GuestError::MemoryLimitExceeded(_)),
-            "expected MemoryLimitExceeded, got {err:?}"
+    fn output_byte_quota_drops_the_whole_batch() {
+        let limits = GuestLimits {
+            max_output_bytes: 2,
+            ..GuestLimits::default()
+        };
+        let guest = ScriptedGuest::canned(vec![vec![Command::Score {
+            rule: "large".into(),
+            points: 1,
+        }]]);
+        let mut host = WasmGuestHost::new(guest, limits);
+        let outcome = host.step(&one_entity_snapshot_json(), "[]").unwrap();
+        assert!(outcome.accepted.is_empty());
+        assert_eq!(outcome.dropped.len(), 1);
+        assert_eq!(
+            outcome.budget_misses[0].kind,
+            BudgetMissKind::OutputBytesExceeded
         );
+    }
+
+    #[test]
+    fn memory_and_fuel_limits_apply_without_external_artifacts() {
+        // One page of memory and an arcana_step that loops forever.
+        let module = b"\0asm\x01\0\0\0\
+            \x01\x07\x01\x60\x02\x7e\x7e\x01\x7e\
+            \x03\x02\x01\0\
+            \x05\x03\x01\0\x01\
+            \x07\x18\x02\x06memory\x02\0\x0barcana_step\0\0\
+            \x0a\x0b\x01\x09\0\x03\x40\x0c\0\x0b\x42\0\x0b";
+        assert!(matches!(
+            WasmGuestBuilder::new()
+                .max_memory_bytes(4096)
+                .from_bytes(module),
+            Err(GuestError::Instantiation(_))
+        ));
+        let guest = WasmGuest::from_bytes(module).unwrap();
+        let mut host = WasmGuestHost::new(guest, GuestLimits::default());
+        assert!(matches!(
+            host.step(&one_entity_snapshot_json(), "[]"),
+            Err(GuestError::Trap(_))
+        ));
+        assert!(host.is_disabled());
     }
 }

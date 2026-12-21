@@ -110,15 +110,13 @@ impl NativePlugin {
             unsafe { library.get(ENTRY_SYMBOL) }
                 .map_err(|error| PluginError::MissingEntry(error.to_string()))?;
 
-        // SAFETY: the symbol returns a pointer to a static entry table that
-        // lives as long as the library; dereferencing it once to copy the
-        // table is safe.
-        let entry = unsafe { &*entry_fn() };
-        check_entry(entry)?;
+        // SAFETY: trusted plugins export a static table with a common header,
+        // or null. Do not assume the full layout until the header matches.
+        let entry = unsafe { checked_entry(entry_fn())? };
 
         Ok(Self {
             library,
-            entry: *entry,
+            entry,
             file_hash,
             path,
         })
@@ -212,11 +210,7 @@ impl NativePlugin {
             output.as_mut_ptr(),
             output.len(),
         );
-        if written < 0 {
-            return Err(PluginError::NegativeLength(written));
-        }
-        output.truncate(written as usize);
-        Ok(output)
+        checked_output(output, written)
     }
 
     /// Serialize plugin instance `plugin_id`'s state, for transfer.
@@ -235,11 +229,7 @@ impl NativePlugin {
         // The plugin writes at most `output.len()` bytes; the C ABI function
         // pointer itself is safe to call.
         let written = snapshot(plugin_id, output.as_mut_ptr(), output.len());
-        if written < 0 {
-            return Err(PluginError::NegativeLength(written));
-        }
-        output.truncate(written as usize);
-        Ok(output)
+        checked_output(output, written)
     }
 
     /// Restore plugin instance `plugin_id`'s state from a transfer.
@@ -317,20 +307,40 @@ impl NativePlugin {
 ///
 /// Returns [`PluginError::AbiVersion`] on a version mismatch or
 /// [`PluginError::Layout`] when the table's size differs from the host's.
-fn check_entry(entry: &ArcanaPluginEntry) -> Result<(), PluginError> {
-    if entry.abi_version != ABI_VERSION {
+unsafe fn checked_entry(entry: *const ArcanaPluginEntry) -> Result<ArcanaPluginEntry, PluginError> {
+    if entry.is_null() {
+        return Err(PluginError::MissingEntry("null entry table".into()));
+    }
+    // SAFETY: only the two leading repr(C) u32 fields are common to all layouts.
+    let [version, size] = unsafe { entry.cast::<[u32; 2]>().read() };
+    if version != ABI_VERSION {
         return Err(PluginError::AbiVersion {
-            found: entry.abi_version,
+            found: version,
             expected: ABI_VERSION,
         });
     }
-    if entry.struct_size != std::mem::size_of::<ArcanaPluginEntry>() as u32 {
+    if size != std::mem::size_of::<ArcanaPluginEntry>() as u32 {
         return Err(PluginError::Layout {
-            found: entry.struct_size,
+            found: size,
             expected: std::mem::size_of::<ArcanaPluginEntry>() as u32,
         });
     }
-    Ok(())
+    // SAFETY: a matching header promises the full current ABI table.
+    Ok(unsafe { entry.read() })
+}
+
+fn checked_output(mut output: Vec<u8>, written: i64) -> Result<Vec<u8>, PluginError> {
+    if written < 0 {
+        return Err(PluginError::NegativeLength(written));
+    }
+    if written as u64 > output.len() as u64 {
+        return Err(PluginError::InvalidPayload(format!(
+            "plugin reported {written} bytes for a {} byte buffer",
+            output.len()
+        )));
+    }
+    output.truncate(written as usize);
+    Ok(output)
 }
 
 /// Hash the contents of a file with SHA-256, returning a hex string.
@@ -708,7 +718,7 @@ pub(crate) mod tests {
     fn a_matching_entry_table_is_accepted() {
         let entry = ArcanaPluginEntry::new(None, None, None, None, None);
         assert!(
-            check_entry(&entry).is_ok(),
+            unsafe { checked_entry(&entry) }.is_ok(),
             "a current-ABI table is accepted"
         );
     }
@@ -717,7 +727,7 @@ pub(crate) mod tests {
     fn a_foreign_abi_version_is_rejected() {
         let mut entry = ArcanaPluginEntry::new(None, None, None, None, None);
         entry.abi_version = ABI_VERSION + 1;
-        match check_entry(&entry) {
+        match unsafe { checked_entry(&entry) } {
             Err(PluginError::AbiVersion { found, expected }) => {
                 assert_eq!(found, ABI_VERSION + 1);
                 assert_eq!(expected, ABI_VERSION);
@@ -730,10 +740,22 @@ pub(crate) mod tests {
     fn a_changed_layout_is_rejected() {
         let mut entry = ArcanaPluginEntry::new(None, None, None, None, None);
         entry.struct_size = entry.struct_size.saturating_sub(1);
-        match check_entry(&entry) {
+        match unsafe { checked_entry(&entry) } {
             Err(PluginError::Layout { .. }) => {}
             other => panic!("expected a layout mismatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_missing_table_and_impossible_output_lengths() {
+        assert!(matches!(
+            unsafe { checked_entry(std::ptr::null()) },
+            Err(PluginError::MissingEntry(_))
+        ));
+        assert!(matches!(
+            checked_output(vec![0; 2], 3),
+            Err(PluginError::InvalidPayload(_))
+        ));
     }
 
     #[test]

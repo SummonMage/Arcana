@@ -99,7 +99,10 @@ impl ObjectStore for LocalStore {
         // Idempotent: never rewrite an object that is already present.
         let object = self.object_path(&digest);
         if let Some(parent) = object.parent() {
-            if !object.is_file() {
+            if object.is_file() {
+                // Presence alone cannot prove an earlier write is still intact.
+                self.get(&digest)?;
+            } else {
                 write_atomic(parent, &digest.0, bytes)?;
             }
         }

@@ -116,12 +116,13 @@ impl StudioSession {
     }
 
     /// Create an empty scene with the given name (bridge tool, no undo
-    /// snapshot), replacing any current scene.
+    /// snapshot), replacing any current scene and discarding its edit history.
     pub fn set_scene(&mut self, name: &str) -> Result<u64, StudioError> {
-        let response = self
-            .bridge
+        self.bridge
             .try_apply(&ToolRequest::new(TOOL_SET_SCENE, json!({ "name": name })))?;
-        let _ = response;
+        self.history.clear();
+        self.applied.clear();
+        self.redoable.clear();
         Ok(self.bridge.revision())
     }
 
@@ -261,6 +262,29 @@ mod tests {
                 },
             }],
         )
+    }
+
+    #[test]
+    fn scene_replacement_invalidates_both_history_stacks_only_on_success() {
+        let mut session = seeded_session();
+        for id in ["first", "second"] {
+            let proposal = add_component_proposal(id, session.revision());
+            session.apply(proposal, EditSource::Generated).unwrap();
+        }
+        session.undo().unwrap();
+        let revision = session.revision();
+        assert!(session.set_scene(" ").is_err());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.history().len(), 1);
+        assert!(session.redo().unwrap().is_some());
+        session.undo().unwrap();
+
+        assert!(session.set_scene("next").unwrap() > revision);
+        assert!(session.history().is_empty());
+        assert!(session.undo().unwrap().is_none());
+        assert!(session.redo().unwrap().is_none());
+        assert_eq!(session.scene().unwrap().name, "next");
+        assert!(session.scene().unwrap().entities.is_empty());
     }
 
     #[test]

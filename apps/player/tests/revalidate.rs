@@ -114,9 +114,10 @@ fn missing_manifest_fails_revalidation() {
 #[test]
 fn missing_object_bytes_are_reported() {
     let dir = TempDir::new("missing-object");
+    let digest = Digest::of(b"data");
     write(
         &dir.path().join("assets/car.asset.json"),
-        &record_json("vehicles/car", "deadbeef", 4),
+        &record_json("vehicles/car", &digest.0, 4),
     );
     let report = revalidate_package(dir.path()).expect("revalidation should not hard-fail");
     assert!(!report.is_valid());
@@ -124,10 +125,39 @@ fn missing_object_bytes_are_reported() {
         report
             .issues
             .iter()
-            .any(|issue| issue.message.contains("objects/sha256/deadbeef")),
+            .any(|issue| issue.message.contains(&format!("objects/sha256/{digest}"))),
         "unexpected issues: {:?}",
         report.issues
     );
+}
+
+#[test]
+fn invalid_object_paths_are_reported_before_reading() {
+    let dir = TempDir::new("invalid-object");
+    write(
+        &dir.path().join("assets/car.asset.json"),
+        &record_json("vehicles/car", "../../arcana.toml", 4),
+    );
+    let report = revalidate_package(dir.path()).unwrap();
+    assert!(report
+        .issues
+        .iter()
+        .any(|issue| issue.message.contains("invalid SHA-256")));
+}
+
+#[test]
+fn both_player_modes_reject_invalid_packages_before_startup() {
+    let dir = TempDir::new("invalid-package");
+    write(&dir.path().join("release.json"), "{ broken }");
+    for args in [&[][..], &["--window"][..]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arcana-player"))
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("package revalidation"));
+    }
 }
 
 #[test]
@@ -216,6 +246,18 @@ fn built_package_is_revalidated() {
     manifest.write_to(dir.path()).unwrap();
     let report = revalidate_package(dir.path()).expect("built package should revalidate");
     assert!(report.is_valid(), "unexpected issues: {:?}", report.issues);
+
+    let project = dir.path().join("arcana.toml");
+    let original = std::fs::read_to_string(&project).unwrap();
+    std::fs::copy(&scene, dir.path().join("scenes/other.scene.json")).unwrap();
+    write(&project, &original.replace("main.scene", "other.scene"));
+    assert!(!revalidate_package(dir.path()).unwrap().is_valid());
+    write(
+        &project,
+        &original.replace("scenes/main.scene", "../main.scene"),
+    );
+    assert!(revalidate_package(dir.path()).is_err());
+    write(&project, &original);
 
     // Corrupt the packaged bytes: revalidation must flag the digest mismatch.
     write(&scene, "{ corrupted }");

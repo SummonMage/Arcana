@@ -127,6 +127,15 @@ pub fn drive_race(race: &Race, max_ticks: u64) -> Result<RaceRun, AdapterError> 
         let gate = car.next;
         car.update(&driver.input(&car), TICK_MS, tick * TICK_MS);
         let elapsed_ms = (tick + 1) * TICK_MS;
+        // A pass on the deadline counts, but a tick ending after it cannot.
+        if let Some(limit_ms) = race.time_limit_ms {
+            if elapsed_ms > limit_ms {
+                return Ok(RaceRun {
+                    passes,
+                    outcome: RunOutcome::TimedOut { limit_ms },
+                });
+            }
+        }
         if car.next != gate {
             passes.push(CheckpointPass {
                 race_checkpoint: passes.len(),
@@ -142,7 +151,7 @@ pub fn drive_race(race: &Race, max_ticks: u64) -> Result<RaceRun, AdapterError> 
             }
         }
         if let Some(limit_ms) = race.time_limit_ms {
-            if elapsed_ms >= limit_ms {
+            if elapsed_ms == limit_ms {
                 return Ok(RaceRun {
                     passes,
                     outcome: RunOutcome::TimedOut { limit_ms },
@@ -266,6 +275,24 @@ mod tests {
         let run = drive_race(&race, 3_000).expect("the race drives");
         assert_eq!(run.outcome, RunOutcome::TimedOut { limit_ms: TICK_MS });
         assert!(run.passes.is_empty());
+    }
+
+    #[test]
+    fn finish_must_not_exceed_a_between_tick_deadline() {
+        let baseline = drive_race(&race_with(1, None), 3_000).unwrap();
+        let finish = baseline.passes[0].elapsed_ms;
+        assert_eq!(
+            drive_race(&race_with(1, Some(finish)), 3_000).unwrap(),
+            baseline
+        );
+        let late = drive_race(&race_with(1, Some(finish - 1)), 3_000).unwrap();
+        assert_eq!(
+            late.outcome,
+            RunOutcome::TimedOut {
+                limit_ms: finish - 1
+            }
+        );
+        assert!(late.passes.is_empty());
     }
 
     #[test]

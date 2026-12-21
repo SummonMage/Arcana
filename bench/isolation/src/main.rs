@@ -458,37 +458,52 @@ fn measure_native_and_wasm(
     // steady-state per-tick guest calls. Per-tick commands are cross-checked
     // against the native reference; mismatches are counted, not hidden.
     let wasm_path = isolation_guest_wasm_path();
+    let cold_start = Instant::now();
     let wasm = match WasmGuestHost::from_wasm_file(&wasm_path, GuestLimits::default()) {
         Ok(mut host) => {
+            let cold_load = cold_start.elapsed();
             let mut per_tick: Vec<Duration> = Vec::with_capacity(args.ticks as usize);
             let mut bytes_copied: u64 = 0;
             let mut mismatches: u64 = 0;
-            for (i, input) in scenario.inputs().iter().enumerate() {
-                let snapshot_json =
-                    serde_json::to_string(&input.snapshot).map_err(|e| e.to_string())?;
-                let events_json =
-                    serde_json::to_string(&input.events).map_err(|e| e.to_string())?;
-                bytes_copied += snapshot_json.len() as u64 + events_json.len() as u64;
-                let start = Instant::now();
-                let outcome = host
-                    .step(&snapshot_json, &events_json)
-                    .map_err(|e| format!("guest step {i} failed: {e}"))?;
-                per_tick.push(start.elapsed());
-                bytes_copied += serde_json::to_string(&outcome.accepted)
-                    .map_err(|e| e.to_string())?
-                    .len() as u64;
-                let guest_json =
-                    serde_json::to_string(&outcome.accepted).map_err(|e| e.to_string())?;
-                let native_json = serde_json::to_string(&native_run.per_tick_commands[i])
-                    .map_err(|e| e.to_string())?;
-                if guest_json != native_json {
-                    mismatches += 1;
+            let mut budget_misses: u64 = 0;
+            for repeat in 0..args.repeats {
+                if repeat != 0 {
+                    host = WasmGuestHost::from_wasm_file(&wasm_path, GuestLimits::default())
+                        .map_err(|e| format!("guest reload failed: {e}"))?;
+                }
+                for (i, input) in scenario.inputs().iter().enumerate() {
+                    let snapshot_json =
+                        serde_json::to_string(&input.snapshot).map_err(|e| e.to_string())?;
+                    let events_json =
+                        serde_json::to_string(&input.events).map_err(|e| e.to_string())?;
+                    bytes_copied += snapshot_json.len() as u64 + events_json.len() as u64;
+                    let start = Instant::now();
+                    let outcome = host
+                        .step(&snapshot_json, &events_json)
+                        .map_err(|e| format!("guest step {i} failed: {e}"))?;
+                    per_tick.push(start.elapsed());
+                    budget_misses += outcome.budget_misses.len() as u64;
+                    let returned = if outcome.dropped.is_empty() {
+                        &outcome.accepted
+                    } else {
+                        &outcome.dropped
+                    };
+                    bytes_copied += serde_json::to_vec(returned)
+                        .map_err(|e| e.to_string())?
+                        .len() as u64;
+                    let guest_json =
+                        serde_json::to_string(&outcome.accepted).map_err(|e| e.to_string())?;
+                    let native_json = serde_json::to_string(&native_run.per_tick_commands[i])
+                        .map_err(|e| e.to_string())?;
+                    if guest_json != native_json {
+                        mismatches += 1;
+                    }
                 }
             }
             let stats = TickStats::from_timed_runs(
-                args.ticks, // one guest step call per tick
+                per_tick.len() as u64,
                 bytes_copied,
-                0, // budget misses
+                budget_misses,
                 mismatches,
                 per_tick,
                 Vec::new(), // guest exec is not separately timed here
@@ -497,11 +512,12 @@ fn measure_native_and_wasm(
                 &stats,
                 gpu_access,
                 "cold wasmtime module compile + instantiation of the isolation guest (timed separately from steady-state guest ticks)",
-                Some(ms(report.cold_load)),
+                Some(ms(cold_load)),
                 None,
                 vec![
                     format!("guest artifact: {}", wasm_path.display()),
-                    format!("bytes copied across guest boundary: {bytes_copied}"),
+                    format!("serialized payload bytes: {bytes_copied}"),
+                    format!("budget misses: {budget_misses}"),
                     format!(
                         "guest command batches cross-checked against native: {} mismatches",
                         mismatches
@@ -509,24 +525,23 @@ fn measure_native_and_wasm(
                 ],
             )
         }
-        Err(_e) => {
-            // Fallback: the generic example guest driven by measure(). Honest
-            // about which guest produced the numbers.
-            mode_report(
-                &result.batched_guest,
-                gpu_access,
-                "cold wasmtime adapter construction (generic example guest; isolation guest artifact missing)",
-                Some(ms(report.cold_load)),
-                None,
-                vec![
-                    format!(
-                        "isolation guest artifact not found at {}; fell back to the generic example guest",
-                        wasm_path.display()
-                    ),
-                    format!("cold adapter load: {:.3} ms", ms(report.cold_load)),
-                ],
-            )
+        Err(e) if wasm_path.try_exists().unwrap_or(true) => {
+            return Err(format!("failed to load {}: {e}", wasm_path.display()));
         }
+        Err(_) => mode_report(
+            &result.batched_guest,
+            gpu_access,
+            "scripted guest construction (no Wasmtime; isolation guest artifact missing)",
+            Some(ms(report.cold_load)),
+            None,
+            vec![
+                format!(
+                    "isolation guest artifact not found at {}; fell back to the scripted guest",
+                    wasm_path.display()
+                ),
+                format!("cold adapter load: {:.3} ms", ms(report.cold_load)),
+            ],
+        ),
     };
 
     Ok((native, wasm))
@@ -989,6 +1004,20 @@ mod tests {
         assert_eq!(args.ticks, 9);
         assert_eq!(args.ipc_round_trips, 3);
         assert!(!args.worker && !args.self_check);
+    }
+
+    #[test]
+    fn guest_and_native_sample_each_repeat() {
+        let args = Args {
+            entities: 4,
+            ticks: 5,
+            repeats: 2,
+            ..Args::default_for_test()
+        };
+        let (native, wasm) = measure_native_and_wasm(&args, "NA").unwrap();
+        assert_eq!(native.ticks_sampled, 10);
+        assert_eq!(wasm.ticks_sampled, native.ticks_sampled);
+        assert_eq!(wasm.output_mismatches, 0);
     }
 
     #[test]

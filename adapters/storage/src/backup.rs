@@ -27,6 +27,9 @@ pub enum BackupError {
     /// The source folder does not exist (or is not a folder).
     #[error("source folder does not exist: {0}")]
     SourceMissing(String),
+    /// Copying between overlapping trees could overwrite the originals.
+    #[error("backup source and destination must not overlap")]
+    OverlappingFolders,
 }
 
 /// One file that could not be copied or verified.
@@ -115,6 +118,13 @@ fn copy_tree(
         let entry = entry?;
         let path = entry.path();
         let target = dest_dir.join(entry.file_name());
+        if target.is_symlink() {
+            report.failures.push(BackupFailure {
+                path: relative(root, &path),
+                message: "destination is a symlink".to_string(),
+            });
+            continue;
+        }
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
             fs::create_dir_all(&target)?;
@@ -159,6 +169,11 @@ pub fn backup_folder(src: &Path, dest: &Path) -> Result<BackupReport, BackupErro
         return Err(BackupError::SourceMissing(src.display().to_string()));
     }
     fs::create_dir_all(dest)?;
+    let source_root = src.canonicalize()?;
+    let dest_root = dest.canonicalize()?;
+    if dest_root.starts_with(&source_root) || source_root.starts_with(&dest_root) {
+        return Err(BackupError::OverlappingFolders);
+    }
     let mut report = BackupReport {
         copied: Vec::new(),
         verified: Vec::new(),
@@ -237,6 +252,37 @@ mod tests {
         assert!(report.verified.iter().any(|i| i == "ok.txt"));
 
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn overlapping_backups_are_rejected_without_changing_originals() {
+        let base = temp_dir("overlap");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("original"), b"intact").unwrap();
+        for dest in [&src, &src.join("nested"), &base] {
+            assert!(matches!(
+                backup_folder(&src, dest),
+                Err(BackupError::OverlappingFolders)
+            ));
+        }
+        assert_eq!(fs::read(src.join("original")).unwrap(), b"intact");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_does_not_follow_destination_symlinks() {
+        let base = temp_dir("linked-dest");
+        let src = base.join("src");
+        let dest = base.join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("original"), b"intact").unwrap();
+        std::os::unix::fs::symlink(src.join("original"), dest.join("original")).unwrap();
+        assert!(!backup_folder(&src, &dest).unwrap().success());
+        assert_eq!(fs::read(src.join("original")).unwrap(), b"intact");
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

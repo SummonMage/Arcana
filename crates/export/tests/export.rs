@@ -190,6 +190,45 @@ fn cosmos_stub_creates_manifest_with_correct_digests() {
 }
 
 #[test]
+fn corrupt_objects_are_not_published() {
+    let project_dir = project_fixture();
+    let out_dir = temp_dir("corrupt-object");
+    let object = project_dir
+        .join("objects/sha256")
+        .join(Digest::of(CAR_BYTES).0);
+    fs::write(object, b"corrupt").unwrap();
+    assert!(export_cosmos_stub(&project_dir, &out_dir).is_err());
+    assert!(export_independent(&project_dir, &out_dir.join("independent")).is_err());
+    cleanup(&project_dir);
+    cleanup(&out_dir);
+}
+
+#[test]
+fn exports_do_not_overlay_stale_content() {
+    let project = project_fixture();
+    let out = temp_dir("stale");
+    fs::write(out.join("private"), "private").unwrap();
+    assert!(export_cosmos_stub(&project, &out).is_err());
+    assert!(export_independent(&project, &out).is_err());
+    assert!(export_commercial_sample(&project, &out).is_err());
+    assert_eq!(fs::read_to_string(out.join("private")).unwrap(), "private");
+    cleanup(&project);
+    cleanup(&out);
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_reject_linked_inputs() {
+    let project = project_fixture();
+    let out = temp_dir("link");
+    std::os::unix::fs::symlink(&project, project.join("assets/loop")).unwrap();
+    assert!(export_cosmos_stub(&project, &out).is_err());
+    assert!(export_independent(&project, &out).is_err());
+    cleanup(&project);
+    cleanup(&out);
+}
+
+#[test]
 fn independent_export_rejects_missing_scene() {
     let project_dir = project_fixture();
     fs::remove_file(project_dir.join("scenes/main.scene.json")).expect("remove scene");
@@ -496,9 +535,18 @@ fn upgrade_save_writes_new_copy_and_leaves_original_untouched() {
     let original_path = saves_dir.join(SAVE_FILE);
     let original_json = r#"{"save_schema_version": 0, "project": "driving-demo"}"#;
     fs::write(&original_path, original_json).expect("write old save");
+    assert!(upgrade_save(&original_path, &original_path).is_err());
 
     let upgraded_path = saves_dir.join("save-v1.json");
     let upgraded = upgrade_save(&original_path, &upgraded_path).expect("upgrade save");
+    assert!(upgrade_save(&original_path, &upgraded_path).is_err());
+    let future = saves_dir.join("future.json");
+    fs::write(
+        &future,
+        r#"{"project":"driving-demo","save_schema_version":999}"#,
+    )
+    .unwrap();
+    assert!(upgrade_save(&future, &saves_dir.join("downgrade.json")).is_err());
 
     // The upgraded save is stamped with the current schema version and
     // keeps the project; missing progress fields take defaults.
@@ -534,9 +582,16 @@ fn both_builds_package_identical_content_for_trace_replay() {
     let project_dir = project_fixture();
     let independent_out = temp_dir("replay-independent-out");
     let cosmos_out = temp_dir("replay-cosmos-out");
+    fs::write(project_dir.join("race.json"), "{}").unwrap();
 
     let release = export_independent(&project_dir, &independent_out).expect("independent export");
     let cosmos = export_cosmos_stub(&project_dir, &cosmos_out).expect("cosmos export");
+    for path in ["arcana.toml", "scenes/main.scene.json", "race.json"] {
+        let original = fs::read(project_dir.join(path)).unwrap();
+        for output in [&independent_out, &cosmos_out] {
+            assert_eq!(fs::read(output.join(path)).unwrap(), original);
+        }
+    }
 
     // Same asset set and same digests in both manifests.
     let independent_assets: std::collections::BTreeMap<String, String> = release

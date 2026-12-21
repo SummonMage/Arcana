@@ -2,7 +2,10 @@
 //! ABI (see `crates/wasm-host/README.md` for the full contract).
 
 use std::path::Path;
-use wasmtime::{Caller, Engine, Func, Linker, Memory, Module, Store, Val};
+use wasmtime::{
+    Caller, Config, Engine, Func, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    Val,
+};
 
 use arcana_gameplay_sdk::Command;
 
@@ -24,10 +27,19 @@ pub const LOG_EXPORT: &str = "arcana_log";
 
 /// A wasm memory page is 64 KiB.
 const PAGE_SIZE: u64 = 65536;
+const FUEL_PER_CALL: u64 = 10_000_000;
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
+
+fn engine() -> Result<Engine, GuestError> {
+    Engine::new(Config::new().consume_fuel(true)).map_err(|e| GuestError::ModuleLoad(e.to_string()))
+}
 
 /// Per-instance host state carried in the wasmtime [`Store`].
 struct GuestState {
     log: Vec<String>,
+    log_bytes: usize,
+    limits: StoreLimits,
 }
 
 /// A guest loaded from a compiled wasm module.
@@ -48,7 +60,7 @@ struct GuestState {
 /// buffer) would need more memory than the cap, [`Guest::step`] returns
 /// [`GuestError::MemoryLimitExceeded`] instead of growing further — the
 /// "excessive allocation" half of the deny-ambient-resources box. The default
-/// is unbounded.
+/// is 64 MiB. Store limits also apply during instantiation and guest growth.
 pub struct WasmGuest {
     store: Store<GuestState>,
     memory: Memory,
@@ -75,10 +87,10 @@ impl Default for WasmGuestBuilder {
 }
 
 impl WasmGuestBuilder {
-    /// A builder with an unbounded memory budget.
+    /// A builder with a 64 MiB memory budget.
     pub fn new() -> Self {
         Self {
-            max_memory_bytes: u64::MAX,
+            max_memory_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -91,7 +103,7 @@ impl WasmGuestBuilder {
 
     /// Load and instantiate a guest from a `.wasm` file on disk.
     pub fn load(self, path: impl AsRef<Path>) -> Result<WasmGuest, GuestError> {
-        let engine = Engine::default();
+        let engine = engine()?;
         let module = Module::from_file(&engine, path.as_ref())
             .map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
         WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
@@ -99,7 +111,7 @@ impl WasmGuestBuilder {
 
     /// Load and instantiate a guest from in-memory wasm bytes.
     pub fn from_bytes(self, bytes: &[u8]) -> Result<WasmGuest, GuestError> {
-        let engine = Engine::default();
+        let engine = engine()?;
         let module =
             Module::new(&engine, bytes).map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
         WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
@@ -107,14 +119,12 @@ impl WasmGuestBuilder {
 }
 
 impl WasmGuest {
-    /// Load and instantiate a guest from a `.wasm` file on disk, with an
-    /// unbounded memory budget. Use [`WasmGuestBuilder`] to cap memory.
+    /// Load a guest from disk with the default 64 MiB memory budget.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, GuestError> {
         WasmGuestBuilder::new().load(path)
     }
 
-    /// Load and instantiate a guest from in-memory wasm bytes, with an
-    /// unbounded memory budget. Use [`WasmGuestBuilder`] to cap memory.
+    /// Load a guest from bytes with the default 64 MiB memory budget.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GuestError> {
         WasmGuestBuilder::new().from_bytes(bytes)
     }
@@ -129,24 +139,49 @@ impl WasmGuest {
             .func_wrap(
                 HOST_MODULE,
                 LOG_EXPORT,
-                |mut caller: Caller<'_, GuestState>, ptr: i64, len: i64| {
-                    // Read the log line the guest pointed at, then record it.
-                    let mut buf = vec![0u8; len.max(0) as usize];
-                    if let Some(memory) = caller
+                |mut caller: Caller<'_, GuestState>, ptr: i64, len: i64| -> wasmtime::Result<()> {
+                    let ptr = usize::try_from(ptr)?;
+                    let len = usize::try_from(len)?;
+                    // Charge even empty lines, and validate before allocating.
+                    if len >= MAX_LOG_BYTES - caller.data().log_bytes {
+                        return Err(wasmtime::Error::msg("guest log budget exceeded"));
+                    }
+                    let memory = caller
                         .get_export(MEMORY_EXPORT)
                         .and_then(|e| e.into_memory())
-                    {
-                        let _ = memory.read(&caller, ptr.max(0) as usize, &mut buf);
-                    }
-                    caller
-                        .data_mut()
-                        .log
-                        .push(String::from_utf8_lossy(&buf).into_owned());
+                        .ok_or_else(|| wasmtime::Error::msg("missing log memory"))?;
+                    let bytes = memory
+                        .data(&caller)
+                        .get(ptr..)
+                        .and_then(|tail| tail.get(..len))
+                        .ok_or_else(|| wasmtime::Error::msg("log outside guest memory"))?;
+                    let line = String::from_utf8_lossy(bytes).into_owned();
+                    caller.data_mut().log_bytes += len + 1;
+                    caller.data_mut().log.push(line);
+                    Ok(())
                 },
             )
             .map_err(|e| GuestError::Instantiation(e.to_string()))?;
 
-        let mut store = Store::new(engine, GuestState { log: Vec::new() });
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(usize::try_from(max_memory_bytes).unwrap_or(usize::MAX))
+            .memories(1)
+            .tables(1)
+            .table_elements(100_000)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = Store::new(
+            engine,
+            GuestState {
+                log: Vec::new(),
+                log_bytes: 0,
+                limits,
+            },
+        );
+        store.limiter(|state| &mut state.limits);
+        store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(|e| GuestError::Instantiation(e.to_string()))?;
         let instance = linker
             .instantiate(&mut store, module)
             .map_err(|e| GuestError::Instantiation(e.to_string()))?;
@@ -206,6 +241,7 @@ impl WasmGuest {
 
     /// Log messages the guest emitted via `arcana_log` since the last drain.
     pub fn drain_log(&mut self) -> Vec<String> {
+        self.store.data_mut().log_bytes = 0;
         std::mem::take(&mut self.store.data_mut().log)
     }
 }
@@ -228,6 +264,9 @@ impl Guest for WasmGuest {
             .map_err(|e| GuestError::MemoryAccess(e.to_string()))?;
 
         let mut results = [Val::I64(0)];
+        self.store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(|e| GuestError::Trap(e.to_string()))?;
         self.step
             .call(
                 &mut self.store,
@@ -260,12 +299,17 @@ impl Guest for WasmGuest {
         if ptr == 0 || len == 0 {
             return Ok(Vec::new());
         }
-        let mut buf = vec![0u8; len];
-        self.memory
-            .read(&self.store, ptr, &mut buf)
-            .map_err(|e| GuestError::MemoryAccess(e.to_string()))?;
+        if len > MAX_RESULT_BYTES {
+            return Err(GuestError::BadOutput("oversized guest result".into()));
+        }
+        let buf = self
+            .memory
+            .data(&self.store)
+            .get(ptr..)
+            .and_then(|tail| tail.get(..len))
+            .ok_or_else(|| GuestError::MemoryAccess("result outside guest memory".into()))?;
         let commands: Vec<Command> =
-            serde_json::from_slice(&buf).map_err(|e| GuestError::BadJson(e.to_string()))?;
+            serde_json::from_slice(buf).map_err(|e| GuestError::BadJson(e.to_string()))?;
         Ok(commands)
     }
 

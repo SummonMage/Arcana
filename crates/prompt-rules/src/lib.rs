@@ -423,34 +423,43 @@ impl PromptRuleEngine {
             return Err(RuleError::SequenceClosed);
         }
 
-        let chunks = self.plan_chunks(request.size);
-        if chunks.is_empty() {
-            // Unreachable for size >= 0 (planning always yields >= 1 chunk),
-            // kept for exhaustiveness without unwrap.
+        // Check the count before allocating anything proportional to the spawn.
+        let max = self.config.small_spawn.max_spawn_size;
+        let count = if max == 0 || request.size <= max {
+            1
+        } else if self.config.small_spawn.overflow == SpawnOverflow::Reject {
             return Err(RuleError::SpawnTooLarge {
                 size: request.size,
-                max_spawn_size: self.config.small_spawn.max_spawn_size,
+                max_spawn_size: max,
             });
-        }
+        } else {
+            request.size.div_ceil(max)
+        };
 
-        if self.state.in_flight.len() + chunks.len() > limit.max_concurrent {
+        if count
+            > limit
+                .max_concurrent
+                .saturating_sub(self.state.in_flight.len())
+        {
             return Err(RuleError::ConcurrencyLimit {
                 rule: request.rule.clone(),
                 max_concurrent: limit.max_concurrent,
             });
         }
-        if self.state.issued_total + chunks.len() > limit.max_total {
+        if count > limit.max_total.saturating_sub(self.state.issued_total) {
             return Err(RuleError::TotalLimit {
                 rule: request.rule.clone(),
                 max_total: limit.max_total,
             });
         }
 
-        let mut handles = Vec::with_capacity(chunks.len());
-        for size in chunks {
+        let base = request.size / count;
+        let rem = request.size % count;
+        let mut handles = Vec::with_capacity(count);
+        for i in 0..count {
             let chunk = PromptRequest {
                 rule: request.rule.clone(),
-                size,
+                size: if i < rem { base + 1 } else { base },
                 is_final: false,
             };
             let handle = self.alloc_handle();
@@ -631,31 +640,6 @@ impl PromptRuleEngine {
             });
         }
         Ok(())
-    }
-
-    /// Plan the chunk sizes for a spawn under the small-spawn policy.
-    /// Returns an empty vec when the policy is [`SpawnOverflow::Reject`] and
-    /// the spawn exceeds the maximum.
-    fn plan_chunks(&self, size: usize) -> Vec<usize> {
-        let max = self.config.small_spawn.max_spawn_size;
-        if max == 0 || size <= max {
-            // A zero-size spawn is a single (degenerate) prompt; so is any
-            // spawn within the bound.
-            return vec![size];
-        }
-        match self.config.small_spawn.overflow {
-            SpawnOverflow::Reject => Vec::new(),
-            SpawnOverflow::Split => {
-                let n = size.div_ceil(max).max(1);
-                let base = size / n;
-                let rem = size % n;
-                let mut chunks = Vec::with_capacity(n);
-                for i in 0..n {
-                    chunks.push(if i < rem { base + 1 } else { base });
-                }
-                chunks
-            }
-        }
     }
 }
 
@@ -1070,6 +1054,20 @@ mod tests {
             engine.submit(&request("editor", 4)),
             Err(RuleError::ConcurrencyLimit { .. })
         ));
+    }
+
+    #[test]
+    fn huge_spawn_hits_limits_before_allocating_chunks() {
+        let mut engine = PromptRuleEngine::new(config(PromptLimit {
+            max_concurrent: 10,
+            max_total: 100,
+        }));
+        let before = state_json(&engine);
+        assert!(matches!(
+            engine.submit(&request("editor", usize::MAX)),
+            Err(RuleError::ConcurrencyLimit { .. })
+        ));
+        assert_eq!(state_json(&engine), before);
     }
 
     #[test]

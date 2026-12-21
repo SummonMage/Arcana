@@ -607,7 +607,7 @@ impl std::fmt::Debug for BYOKProvider {
 /// it.
 pub struct MixedProvider {
     providers: Vec<Box<dyn InferenceProvider>>,
-    routes: Mutex<HashMap<String, usize>>,
+    routes: Mutex<HashMap<String, (usize, String)>>,
 }
 
 impl MixedProvider {
@@ -638,18 +638,22 @@ impl MixedProvider {
             .ok_or(InferenceError::CapabilityUnavailable(capability))
     }
 
-    fn provider_for_job(&self, job_id: &str) -> Result<&dyn InferenceProvider, InferenceError> {
-        let index = {
+    fn provider_for_job(
+        &self,
+        job_id: &str,
+    ) -> Result<(&dyn InferenceProvider, String), InferenceError> {
+        let (index, backend_id) = {
             let routes = self
                 .routes
                 .lock()
                 .expect("mixed provider route lock poisoned");
-            *routes
+            routes
                 .get(job_id)
+                .cloned()
                 .ok_or_else(|| InferenceError::JobNotFound(job_id.to_string()))?
         };
         match self.providers.get(index) {
-            Some(provider) => Ok(&**provider),
+            Some(provider) => Ok((&**provider, backend_id)),
             None => Err(InferenceError::JobNotFound(job_id.to_string())),
         }
     }
@@ -674,24 +678,31 @@ impl InferenceProvider for MixedProvider {
         request: serde_json::Value,
     ) -> Result<String, InferenceError> {
         let index = self.route_index(capability)?;
-        let job_id = self.providers[index].submit(capability, request)?;
+        let backend_id = self.providers[index].submit(capability, request)?;
+        // Backend IDs are unique only within the issuing provider.
+        let job_id = format!("{index}:{backend_id}");
         self.routes
             .lock()
             .expect("mixed provider route lock poisoned")
-            .insert(job_id.clone(), index);
+            .insert(job_id.clone(), (index, backend_id));
         Ok(job_id)
     }
 
     fn state(&self, job_id: &str) -> Result<JobState, InferenceError> {
-        self.provider_for_job(job_id)?.state(job_id)
+        let (provider, backend_id) = self.provider_for_job(job_id)?;
+        provider.state(&backend_id)
     }
 
     fn result(&self, job_id: &str) -> Result<JobResult, InferenceError> {
-        self.provider_for_job(job_id)?.result(job_id)
+        let (provider, backend_id) = self.provider_for_job(job_id)?;
+        let mut result = provider.result(&backend_id)?;
+        result.job_id = job_id.to_string();
+        Ok(result)
     }
 
     fn cancel(&self, job_id: &str) -> Result<(), InferenceError> {
-        self.provider_for_job(job_id)?.cancel(job_id)
+        let (provider, backend_id) = self.provider_for_job(job_id)?;
+        provider.cancel(&backend_id)
     }
 }
 
@@ -1040,6 +1051,23 @@ mod tests {
             mixed.submit(Capability::Embeddings, json!({})),
             Err(InferenceError::CapabilityUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn mixed_provider_isolates_identical_backend_job_ids() {
+        let mut text = RecordedProvider::new([Capability::Text]);
+        let mut image = RecordedProvider::new([Capability::Image]);
+        text.record(json!({}), json!("text"));
+        image.record(json!({}), json!("image"));
+        let mixed = MixedProvider::new(vec![Box::new(text), Box::new(image)]);
+        let a = mixed.submit(Capability::Text, json!({})).unwrap();
+        let b = mixed.submit(Capability::Image, json!({})).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(mixed.result(&a).unwrap().job_id, a);
+        assert_eq!(mixed.result(&a).unwrap().output, json!("text"));
+        mixed.cancel(&a).unwrap();
+        assert_eq!(mixed.state(&a).unwrap(), JobState::Cancelled);
+        assert_eq!(mixed.state(&b).unwrap(), JobState::Succeeded);
     }
 
     #[test]

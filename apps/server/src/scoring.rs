@@ -99,6 +99,10 @@ pub struct FinishSubmission {
 /// Why a submitted finish (or join/start) was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaceError {
+    /// Lobby, player or track settings cannot produce a valid race.
+    InvalidSetup(&'static str),
+    /// All gates were reported, but not exactly once in track order.
+    InvalidSequence,
     /// No session with that id exists.
     SessionNotFound(String),
     /// The session has already started.
@@ -135,6 +139,8 @@ impl fmt::Display for RaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SessionNotFound(id) => write!(f, "no race session '{id}'"),
+            Self::InvalidSetup(reason) => f.write_str(reason),
+            Self::InvalidSequence => f.write_str("invalid checkpoint sequence"),
             Self::AlreadyStarted => write!(f, "race has already started"),
             Self::NotRunning => write!(f, "race is not running"),
             Self::UnknownPlayer(p) => write!(f, "player '{p}' is not registered"),
@@ -225,6 +231,9 @@ impl RaceSession {
     /// Register a player. Rejects duplicates, a full session, and joins
     /// after the start.
     pub fn join(&mut self, player: &str) -> Result<(), RaceError> {
+        if player.trim().is_empty() {
+            return Err(RaceError::InvalidSetup("player name is required"));
+        }
         if self.phase != RacePhase::Lobby {
             return Err(RaceError::AlreadyStarted);
         }
@@ -242,6 +251,9 @@ impl RaceSession {
     pub fn start(&mut self) -> Result<(), RaceError> {
         if self.phase != RacePhase::Lobby {
             return Err(RaceError::AlreadyStarted);
+        }
+        if self.players.is_empty() {
+            return Err(RaceError::InvalidSetup("cannot start an empty lobby"));
         }
         self.phase = RacePhase::Running;
         Ok(())
@@ -265,9 +277,19 @@ impl RaceSession {
         if self.finished.iter().any(|f| f.player == submission.player) {
             return Err(RaceError::DuplicateFinish(submission.player.clone()));
         }
-        let missing = self.track.missing_checkpoints(&submission.crossed);
-        if !missing.is_empty() {
-            return Err(RaceError::MissingCheckpoints(missing));
+        if !self
+            .track
+            .checkpoints
+            .iter()
+            .map(|cp| &cp.id)
+            .eq(&submission.crossed)
+        {
+            let missing = self.track.missing_checkpoints(&submission.crossed);
+            return Err(if missing.is_empty() {
+                RaceError::InvalidSequence
+            } else {
+                RaceError::MissingCheckpoints(missing)
+            });
         }
         let min_ms = self.track.min_finish_ms();
         if submission.elapsed_ms < min_ms {
@@ -353,6 +375,27 @@ impl ScoringService {
 
     /// Create a session and return its id.
     pub fn create(&self, track: TrackSpec, max_players: usize) -> Result<String, RaceError> {
+        if max_players == 0 || track.checkpoints.is_empty() {
+            return Err(RaceError::InvalidSetup(
+                "race needs capacity and checkpoints",
+            ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for cp in &track.checkpoints {
+            if cp.id.trim().is_empty() || !ids.insert(&cp.id) {
+                return Err(RaceError::InvalidSetup(
+                    "checkpoint IDs must be nonblank and unique",
+                ));
+            }
+        }
+        if track
+            .max_time_ms
+            .is_some_and(|max| max < track.min_finish_ms())
+        {
+            return Err(RaceError::InvalidSetup(
+                "time limit precedes minimum finish",
+            ));
+        }
         let id = format!("race-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
         let session = RaceSession::new(track, max_players);
         self.sessions
@@ -448,6 +491,37 @@ mod tests {
             elapsed_ms,
             crossed: crossed.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn invalid_setup_does_not_strand_a_session() {
+        let svc = ScoringService::new();
+        assert!(svc.create(track(), 0).is_err());
+        let mut invalid = track();
+        invalid.checkpoints[1].id = "cp-1".into();
+        assert!(svc.create(invalid, 1).is_err());
+        let id = svc.create(track(), 1).unwrap();
+        assert!(svc.join(&id, " ").is_err());
+        assert!(svc.start(&id).is_err());
+        svc.join(&id, "alice").unwrap();
+        svc.start(&id).unwrap();
+    }
+
+    #[test]
+    fn invalid_sequences_leave_the_race_running() {
+        let (svc, id) = running_session();
+        for gates in [
+            &["cp-2", "cp-1"][..],
+            &["cp-1", "cp-1", "cp-2"],
+            &["cp-1", "cp-2", "other"],
+        ] {
+            assert_eq!(
+                svc.submit_finish(&id, &submission("alice", 5000, gates)),
+                Err(RaceError::InvalidSequence)
+            );
+        }
+        svc.submit_finish(&id, &submission("alice", 5000, &["cp-1", "cp-2"]))
+            .unwrap();
     }
 
     #[test]

@@ -27,7 +27,7 @@
 //! problems as issues ([`Report`]).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Component, Path};
+use std::path::Path;
 
 use arcana_project::{Report, Version};
 use arcana_storage::{AssetRecord, Digest};
@@ -61,6 +61,7 @@ pub enum GuestProfile {
 /// plus the packaged file location. The digest is over the *packaged*
 /// bytes; [`build`] guarantees it equals the record digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IncludedAsset {
     /// Stable project-unique asset ID, e.g. `vehicles/car`.
     pub id: String,
@@ -144,6 +145,7 @@ impl ReleaseInput {
 
 /// The release manifest: `release.json` inside a package directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseManifest {
     /// Human-readable release name.
     pub name: String,
@@ -201,6 +203,7 @@ impl ReleaseManifest {
     /// Write `release.json` into `package_dir`.
     pub fn write_to(&self, package_dir: &Path) -> Result<(), PackageError> {
         let text = self.to_json()?;
+        check_file_path(package_dir, RELEASE_FILE)?;
         let path = package_dir.join(RELEASE_FILE);
         std::fs::write(&path, text).map_err(|e| PackageError::Io {
             path: path.display().to_string(),
@@ -211,6 +214,7 @@ impl ReleaseManifest {
 
     /// Load `release.json` from `package_dir`.
     pub fn load(package_dir: &Path) -> Result<Self, PackageError> {
+        check_file_path(package_dir, RELEASE_FILE)?;
         let path = package_dir.join(RELEASE_FILE);
         let text = std::fs::read_to_string(&path).map_err(|e| PackageError::Io {
             path: path.display().to_string(),
@@ -264,13 +268,37 @@ pub enum PackageError {
 /// Validate a package-relative path: relative, non-empty, no `.`/`..` or
 /// root components.
 fn validate_rel_path(path_str: &str) -> Result<(), PackageError> {
-    let path = Path::new(path_str);
-    if path_str.is_empty() || path.is_absolute() {
+    // Path::components normalizes interior "." and repeated separators.
+    // Check the wire spelling so aliases cannot bypass path uniqueness.
+    if path_str.contains(['\\', ':', '\0'])
+        || path_str
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || path_str.eq_ignore_ascii_case(RELEASE_FILE)
+    {
         return Err(PackageError::InvalidPath(path_str.to_string()));
     }
-    for component in path.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(PackageError::InvalidPath(path_str.to_string()));
+    Ok(())
+}
+
+/// Check each component below the package root without following links.
+/// Callers handle missing files (including creation of release.json).
+fn check_file_path(root: &Path, relative: &str) -> Result<(), PackageError> {
+    let mut path = root.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(meta) if parts.peek().is_some() && meta.is_dir() => {}
+            Ok(meta) if parts.peek().is_none() && meta.is_file() => {}
+            Ok(_) => return Err(PackageError::InvalidPath(relative.into())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(PackageError::Io {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
         }
     }
     Ok(())
@@ -334,12 +362,16 @@ fn collect_record_files(
     }
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let kind = path.symlink_metadata().map_err(|source| PackageError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if kind.is_dir() {
             collect_record_files(&path, out)?;
-        } else if path
-            .file_name()
-            .map(|name| name.to_string_lossy().ends_with(ASSET_RECORD_SUFFIX))
-            .unwrap_or(false)
+        } else if kind.is_file()
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(ASSET_RECORD_SUFFIX))
         {
             out.push(path);
         }
@@ -359,6 +391,7 @@ fn collect_record_files(
 /// is absent from `objects_root` or disagrees with the packaged bytes, and
 /// unsafe or duplicate paths.
 pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest, PackageError> {
+    check_file_path(package_dir, RELEASE_INPUT_FILE)?;
     let input_path = package_dir.join(RELEASE_INPUT_FILE);
     let text = std::fs::read_to_string(&input_path).map_err(|e| PackageError::Io {
         path: input_path.display().to_string(),
@@ -379,6 +412,13 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
             .ok_or_else(|| PackageError::RecordNotFound {
                 id: asset.id.clone(),
             })?;
+        if record.content_type.trim().is_empty() || record.rights.trim().is_empty() {
+            return Err(PackageError::Invalid {
+                file: asset.id.clone(),
+                message: "content type and rights must not be empty".into(),
+            });
+        }
+        check_file_path(package_dir, &asset.path)?;
         let file = package_dir.join(&asset.path);
         if !file.is_file() {
             return Err(PackageError::MissingFile {
@@ -413,6 +453,7 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
         });
     }
 
+    check_file_path(package_dir, &input.entry_scene)?;
     let scene = package_dir.join(&input.entry_scene);
     if !scene.is_file() {
         return Err(PackageError::MissingFile {
@@ -444,23 +485,45 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
 pub fn verify(package_dir: &Path) -> Report {
     let mut report = Report::default();
     match ReleaseManifest::load(package_dir) {
-        Ok(manifest) => verify_manifest(package_dir, &manifest, &mut report),
+        Ok(manifest) => return verify_manifest(package_dir, &manifest),
         Err(err) => report.push(Some(RELEASE_FILE), err.to_string()),
     }
     report
 }
 
-fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest, report: &mut Report) {
-    let scene = package_dir.join(&manifest.entry_scene);
-    if !scene.is_file() {
+/// Verify the exact manifest a caller loaded, without reopening release.json.
+pub fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest) -> Report {
+    let mut report = Report::default();
+    if manifest.name.trim().is_empty() {
+        report.push(Some("name"), "name must not be empty");
+    }
+    if let Err(err) = validate_rel_path(&manifest.entry_scene)
+        .and_then(|()| check_file_path(package_dir, &manifest.entry_scene))
+    {
+        report.push(Some("entry_scene"), err.to_string());
+    } else if !package_dir.join(&manifest.entry_scene).is_file() {
         report.push(
             Some("entry_scene"),
             format!("missing file: {}", manifest.entry_scene),
         );
     }
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
     for (index, asset) in manifest.assets.iter().enumerate() {
         let location = format!("assets[{index}]");
-        if let Err(err) = validate_rel_path(&asset.path) {
+        if asset.id.trim().is_empty() || !ids.insert(&asset.id) {
+            report.push(Some(&location), "empty or duplicate asset id");
+        }
+        if asset.content_type.trim().is_empty() || asset.rights.trim().is_empty() {
+            report.push(Some(&location), "empty content type or rights");
+        }
+        if !paths.insert(&asset.path) {
+            report.push(Some(&location), "duplicate asset path");
+            continue;
+        }
+        if let Err(err) =
+            validate_rel_path(&asset.path).and_then(|()| check_file_path(package_dir, &asset.path))
+        {
             report.push(Some(&location), err.to_string());
             continue;
         }
@@ -486,6 +549,7 @@ fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest, report: &mut 
             }
         }
     }
+    report
 }
 
 #[cfg(test)]

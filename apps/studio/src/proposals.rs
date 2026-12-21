@@ -23,6 +23,8 @@
 //! This module is Bevy-free: previewing is pure logic over the bridge's
 //! `ChangeProposal` and the project's `Scene`.
 
+use std::collections::HashSet;
+
 use arcana_mage_bridge::Change;
 use arcana_project::{Component, Scene};
 
@@ -126,7 +128,8 @@ impl ProposalReview {
         let mut verdict = CompatVerdict::Compatible;
         let mut reasons: Vec<String> = Vec::new();
 
-        let exists = |id: &str| scene.entities.iter().any(|e| e.id.0 == id);
+        // The bridge applies changes in order, including within a single batch.
+        let mut ids: HashSet<_> = scene.entities.iter().map(|e| e.id.0.as_str()).collect();
         let track = |key: String, affected: &mut Vec<String>| {
             if !affected.contains(&key) {
                 affected.push(key);
@@ -143,14 +146,14 @@ impl ProposalReview {
                             prefab_assets.push(prefab.clone());
                         }
                     }
-                    if exists(&entity.id.0) {
+                    if !ids.insert(entity.id.0.as_str()) {
                         verdict = CompatVerdict::Uncompatible;
                         reasons.push(format!("entity {:?} already exists", entity.id.0));
                     }
                 }
                 Change::RemoveEntity { entity } => {
                     track(entity.0.clone(), &mut affected_objects);
-                    if !exists(&entity.0) {
+                    if !ids.remove(entity.0.as_str()) {
                         verdict = CompatVerdict::Uncompatible;
                         reasons.push(format!("entity {:?} not found", entity.0));
                     }
@@ -160,7 +163,7 @@ impl ProposalReview {
                         format!("{}.{}", entity.0, component.kind),
                         &mut affected_objects,
                     );
-                    if !exists(&entity.0) {
+                    if !ids.contains(entity.0.as_str()) {
                         verdict = CompatVerdict::Uncompatible;
                         reasons.push(format!("entity {:?} not found", entity.0));
                     } else if DEPRECATED_COMPONENT_KINDS.contains(&component.kind.as_str()) {
@@ -262,6 +265,32 @@ mod tests {
                 components: vec![component("Transform", serde_json::json!({}))],
             }],
         }
+    }
+
+    #[test]
+    fn preview_tracks_entity_lifetimes_within_a_batch() {
+        let scene = sample_scene();
+        let add = Change::AddEntity {
+            entity: scene.entities[0].clone(),
+        };
+        let remove = Change::RemoveEntity {
+            entity: EntityId("player".into()),
+        };
+        let edit = Change::SetComponent {
+            entity: EntityId("player".into()),
+            component: component("Transform", serde_json::json!({})),
+        };
+        let verdict = |changes| {
+            let proposal = ChangeProposal::new("batch", 0, changes);
+            ProposalReview::preview(&proposal, &scene)
+                .export_compat
+                .verdict
+        };
+        assert_eq!(
+            verdict(vec![remove.clone(), add, edit.clone()]),
+            CompatVerdict::Compatible
+        );
+        assert_eq!(verdict(vec![remove, edit]), CompatVerdict::Uncompatible);
     }
 
     #[test]

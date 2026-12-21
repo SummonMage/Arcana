@@ -258,6 +258,24 @@ impl Archive {
     /// this fail with [`ArchiveError::Corrupt`] instead of passing silently.
     pub fn verify(&self) -> Result<(), ArchiveError> {
         let mut archive = open_zip(&self.zip_path)?;
+        self.verify_zip(&mut archive)
+    }
+
+    fn verify_zip(&self, archive: &mut ZipArchive<File>) -> Result<(), ArchiveError> {
+        for name in archive.file_names() {
+            if !is_safe_entry_path(name) {
+                return Err(ArchiveError::UnsafeEntry(name.to_string()));
+            }
+            if !name.ends_with('/')
+                && name != MANIFEST_NAME
+                && !self.manifest.files.contains_key(name)
+            {
+                return Err(ArchiveError::Corrupt {
+                    entry: name.to_string(),
+                    message: "not listed in the manifest".to_string(),
+                });
+            }
+        }
         for (name, entry) in &self.manifest.files {
             let mut file = match archive.by_name(name) {
                 Ok(file) => file,
@@ -298,17 +316,23 @@ impl Archive {
     /// Entries with absolute paths or `..` components are rejected with
     /// [`ArchiveError::UnsafeEntry`] before anything is written.
     pub fn extract(&self, dest: &Path) -> Result<(), ArchiveError> {
-        self.verify()?;
         let mut archive = open_zip(&self.zip_path)?;
+        self.verify_zip(&mut archive)?;
         let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+        for name in &names {
+            let mut target = dest.to_path_buf();
+            for component in Path::new(name).components() {
+                target.push(component);
+                if target.is_symlink() {
+                    return Err(ArchiveError::UnsafeEntry(name.clone()));
+                }
+            }
+        }
         for name in names {
             if name.ends_with('/') {
                 let dir = dest.join(name.trim_end_matches('/'));
                 fs::create_dir_all(&dir)?;
                 continue;
-            }
-            if !is_safe_entry_path(&name) {
-                return Err(ArchiveError::UnsafeEntry(name));
             }
             let mut file = archive
                 .by_name(&name)
@@ -510,14 +534,50 @@ mod tests {
         }
 
         let archive = open_archive(&zip_path).unwrap();
-        // Verification passes (the manifest lists no files); extraction
-        // rejects the unsafe entry path.
-        archive.verify().unwrap();
+        assert!(matches!(
+            archive.verify(),
+            Err(ArchiveError::UnsafeEntry(_))
+        ));
         match archive.extract(&base.join("out")) {
             Err(ArchiveError::UnsafeEntry(name)) => assert_eq!(name, "../evil.txt"),
             other => panic!("expected UnsafeEntry, got {other:?}"),
         }
 
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn extraction_checks_directories_and_unlisted_files_before_writing() {
+        let base = temp_dir("preflight");
+        let zip_path = base.join("test.zip");
+        let out = base.join("out");
+        for directory in [true, false] {
+            let mut writer = ZipWriter::new(File::create(&zip_path).unwrap());
+            let options = SimpleFileOptions::default();
+            writer.start_file(MANIFEST_NAME, options).unwrap();
+            let manifest = Manifest {
+                version: MANIFEST_VERSION,
+                files: BTreeMap::new(),
+            };
+            writer
+                .write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            if directory {
+                writer.add_directory("../outside/", options).unwrap();
+            } else {
+                writer.start_file("unknown", options).unwrap();
+            }
+            writer.finish().unwrap();
+            let archive = open_archive(&zip_path).unwrap();
+            let result = archive.extract(&out);
+            if directory {
+                assert!(matches!(result, Err(ArchiveError::UnsafeEntry(_))));
+            } else {
+                assert!(matches!(result, Err(ArchiveError::Corrupt { .. })));
+            }
+            assert!(!out.exists());
+            assert!(!base.join("outside").exists());
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 }

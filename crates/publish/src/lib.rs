@@ -54,6 +54,7 @@ pub enum PermissionKind {
 impl PermissionKind {
     /// The permission kind an asset with `content_type` falls under.
     pub fn for_content_type(content_type: &str) -> Self {
+        let content_type = content_type.trim().to_ascii_lowercase();
         if content_type.starts_with("model/") {
             PermissionKind::ModelWeights
         } else if content_type.starts_with("font/") {
@@ -226,7 +227,7 @@ impl PublishingService {
     /// Publish a release.
     ///
     /// The package is re-validated first ([`ReleaseManifest::load`] plus
-    /// [`arcana_package::verify`]) so a corrupt bundle is rejected, then the
+    /// [`arcana_package::verify_manifest`]) so a corrupt bundle is rejected, then the
     /// rights records are checked (box 87), then immutability is enforced:
     /// a version number can be published once and never mutated. The first
     /// published release becomes the active version; later publishes do not
@@ -234,7 +235,7 @@ impl PublishingService {
     pub fn publish(&mut self, request: PublishRequest) -> Result<&ReleaseRecord, PublishError> {
         // Re-validate the package before accepting it.
         let manifest = ReleaseManifest::load(&request.package_dir)?;
-        let report = arcana_package::verify(&request.package_dir);
+        let report = arcana_package::verify_manifest(&request.package_dir, &manifest);
         if !report.is_valid() {
             let details = report
                 .issues
@@ -260,12 +261,18 @@ impl PublishingService {
             return Err(PublishError::VersionExists(key));
         }
 
+        let compatible_range = request.compatible_range.unwrap_or_else(CompatRange::any);
+        if !compatible_range.contains(&compatible_range.min) {
+            return Err(PublishError::InvalidPackage(
+                "minimum compatible player version exceeds maximum".into(),
+            ));
+        }
         self.releases.insert(
             key.clone(),
             ReleaseRecord {
                 manifest,
                 permissions: request.permissions,
-                compatible_range: request.compatible_range.unwrap_or_else(CompatRange::any),
+                compatible_range,
                 counters: Counters::default(),
                 revoked: false,
                 revoked_reason: None,
@@ -452,7 +459,9 @@ fn missing_permissions(manifest: &ReleaseManifest, records: &[PermissionRecord])
     }
     let mut missing = Vec::new();
     for (kind, asset_id) in required {
-        let present = records.iter().any(|record| record.kind == kind);
+        let present = records
+            .iter()
+            .any(|record| record.kind == kind && !record.source.trim().is_empty());
         if !present {
             match asset_id {
                 Some(id) => missing.push(format!("{kind} (asset {id:?})")),
@@ -543,6 +552,38 @@ mod tests {
                 max: version(2, 0, 0),
             }),
         }
+    }
+
+    #[test]
+    fn rejects_blank_evidence_and_inverted_compatibility_before_publishing() {
+        let dir = unique_dir("invalid-request");
+        write_package(&dir, version(1, 0, 0), &[]);
+        let mut service = PublishingService::new();
+        let mut blank = request(&dir, version(1, 0, 0));
+        blank.permissions[0].source = "  ".into();
+        assert!(matches!(
+            service.publish(blank),
+            Err(PublishError::MissingPermissions(_))
+        ));
+        let mut inverted = request(&dir, version(1, 0, 0));
+        inverted.compatible_range = Some(CompatRange {
+            min: version(2, 0, 0),
+            max: version(1, 0, 0),
+        });
+        assert!(matches!(
+            service.publish(inverted),
+            Err(PublishError::InvalidPackage(_))
+        ));
+        assert!(service.active().is_none());
+        assert_eq!(service.list().count(), 0);
+    }
+
+    #[test]
+    fn permission_kind_ignores_mime_case_and_whitespace() {
+        assert_eq!(
+            PermissionKind::for_content_type(" Audio/ogg; codecs=opus"),
+            PermissionKind::Music
+        );
     }
 
     #[test]

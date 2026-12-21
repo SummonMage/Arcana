@@ -112,6 +112,10 @@ fn get_verifies_length_and_content() {
     }
     // contains is presence, not content verification.
     assert!(store.contains(&digest));
+    assert!(matches!(
+        store.put(&bytes, None),
+        Err(StorageError::DigestMismatch { .. })
+    ));
 
     // Truncation is also a mismatch (length changes).
     let truncated = bytes.len() - 1;

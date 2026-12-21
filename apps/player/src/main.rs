@@ -78,22 +78,14 @@ fn main() -> ExitCode {
         }
     };
 
-    if window {
-        run_windowed(&project_dir);
-        ExitCode::SUCCESS
-    } else {
-        run_headless(&project_dir, ticks)
-    }
+    run_player(&project_dir, ticks, window)
 }
 
-/// Revalidate the project's package, then load and simulate it headlessly,
-/// printing the revalidation result and a [`SimulationReport`].
+/// Revalidate before starting either the window or the headless simulation.
 ///
 /// Revalidation issues (and hard revalidation errors) fail the run without
 /// simulating, so a corrupt package is never silently played.
-///
-/// [`SimulationReport`]: arcana::SimulationReport
-fn run_headless(project_dir: &Path, ticks: usize) -> ExitCode {
+fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
     match revalidate_package(project_dir) {
         Err(err) => {
             eprintln!("package revalidation failed: {err}");
@@ -114,6 +106,10 @@ fn run_headless(project_dir: &Path, ticks: usize) -> ExitCode {
         }
         Ok(_) => {
             println!("package revalidation: ok");
+            if window {
+                run_windowed(project_dir);
+                return ExitCode::SUCCESS;
+            }
             let report = HeadlessRunner::run(project_dir, ticks);
             println!("{}", report.render());
             if report.load_errors.is_empty() {

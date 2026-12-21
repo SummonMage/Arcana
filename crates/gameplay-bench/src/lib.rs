@@ -793,10 +793,9 @@ pub fn compare_command_lists(a: &[Command], b: &[Command]) -> OutputComparison {
 pub fn compare_runs(a: &[Vec<Command>], b: &[Vec<Command>]) -> OutputComparison {
     let mut identical = a.len() == b.len();
     let mut equivalent = identical;
-    let mut mismatched_ticks = 0usize;
-    let mut total_commands = 0usize;
+    let mut mismatched_ticks = a.len().abs_diff(b.len());
+    let total_commands = a.iter().chain(b).map(Vec::len).sum();
     for (x, y) in a.iter().zip(b.iter()) {
-        total_commands += x.len() + y.len();
         if x != y {
             mismatched_ticks += 1;
             identical = false;
@@ -1627,6 +1626,10 @@ mod tests {
         assert!(cmp_len.identical && cmp_len.equivalent);
         let cmp_short = compare_runs(&runs_a, &runs_a[..1]);
         assert!(!cmp_short.identical && !cmp_short.equivalent);
+        assert_eq!(cmp_short.mismatched_ticks, 1);
+        let missing = compare_runs(&[], &runs_b);
+        assert_eq!(missing.mismatched_ticks, runs_b.len());
+        assert_eq!(missing.total_commands, a.len() * 2);
     }
 
     // -- 4. Measurement at increasing entity counts -------------------------
