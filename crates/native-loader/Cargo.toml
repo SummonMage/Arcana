@@ -14,6 +14,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 arcana-sample-scoring.workspace = true
+arcana-foreign-plugin.workspace = true
 serde_json.workspace = true
 
 [lints]

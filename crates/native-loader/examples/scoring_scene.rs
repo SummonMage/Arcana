@@ -47,17 +47,27 @@ fn main() {
 
 /// Locate the sample scoring plugin's dynamic library.
 ///
-/// The example binary lives in the target directory's `examples` directory; the
-/// plugin's cdylib sits one level up, in the target directory itself.
+/// The example binary lives in the target directory's `examples` directory. The
+/// plugin's cdylib is a dev-dependency of this crate, so Cargo builds it into
+/// the `deps` directory; a copy may also sit in the profile directory from an
+/// explicit build. This searches the `deps` directory first — the freshly built
+/// library — then the profile directory, so the example works whether or not
+/// the plugin was also built as a top-level target.
 fn sample_plugin_path() -> PathBuf {
     let file_name = format!(
         "{}arcana_sample_scoring.{}",
         if cfg!(windows) { "" } else { "lib" },
         std::env::consts::DLL_EXTENSION
     );
-    let mut path = std::env::current_exe().expect("the example has a path");
-    path.pop(); // the examples directory
-    path.pop(); // the target directory
-    path.push(file_name);
-    path
+    let profile_dir = {
+        let mut path = std::env::current_exe().expect("the example has a path");
+        path.pop(); // the examples directory
+        path.pop(); // the target directory's profile directory
+        path
+    };
+    let deps_candidate = profile_dir.join("deps").join(&file_name);
+    if deps_candidate.is_file() {
+        return deps_candidate;
+    }
+    profile_dir.join(file_name)
 }

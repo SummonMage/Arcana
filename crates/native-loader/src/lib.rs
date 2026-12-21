@@ -27,6 +27,55 @@
 //! loader's job is to make plugin iteration cheap and to record the hash and
 //! ABI of what ran, so a compatible swap can replace scoring during play.
 //!
+//! # Platform support
+//!
+//! Loading goes through `libloading`, so a plugin is a platform dynamic
+//! library — `.so` on Linux, `.dll` on Windows, `.dylib` on macOS — and the
+//! host resolves the right extension for the target it runs on. The supported
+//! targets are the ones the workspace builds for:
+//!
+//! | Target | Plugin file |
+//! | --- | --- |
+//! | `x86_64-unknown-linux-gnu` | `lib<name>.so` |
+//! | `aarch64-unknown-linux-gnu` | `lib<name>.so` |
+//! | `x86_64-pc-windows-msvc` | `<name>.dll` |
+//! | `aarch64-pc-windows-msvc` | `<name>.dll` |
+//! | `x86_64-apple-darwin` | `lib<name>.dylib` |
+//! | `aarch64-apple-darwin` | `lib<name>.dylib` |
+//!
+//! The entry table and the calling convention are plain C ABI, so a plugin
+//! written in another language that exports `arcana_plugin_entry` loads the
+//! same way. The ABI is only verified on the target the host runs on; the other
+//! targets share the same table layout.
+//!
+//! # Hot reload and restart-only cases
+//!
+//! [`NativePlugin::hot_reload`] swaps a running plugin for a freshly built one
+//! at a tick boundary: it snapshots the instance state, loads the candidate —
+//! which is validated against the ABI before any of its logic runs — and
+//! restores the state. The world keeps running, so scoring can change during
+//! play without a reset.
+//!
+//! A swap is **restart-only** when the candidate cannot take the state, or when
+//! the change is not an in-place swap at all. In each case the host falls back
+//! to a restart, and the last good revision is recorded (by
+//! [`NativePlugin::file_hash`]) so the next launch can recover from it:
+//!
+//! - The plugin's [`ABI_VERSION`](abi::ABI_VERSION) differs from the host's, or
+//!   its entry layout size no longer matches — an incompatible plugin, rejected
+//!   before any of its logic runs.
+//! - The candidate library cannot be loaded — a broken build. The old plugin
+//!   resumes on this recoverable failure.
+//! - The instance state cannot be migrated — a stateless plugin has no
+//!   snapshot to carry, or the stored state no longer parses into the new
+//!   plugin's state format.
+//! - Adding or removing a plugin, rather than replacing one instance's
+//!   library. Only a like-for-like swap of the same instance is hot-reloadable.
+//!
+//! A native crash can take down the process, which is why restart stays the
+//! fallback: persistence of the last good revision is what makes recovery on
+//! the next launch possible.
+//!
 //! # Quick start
 //!
 //! ```no_run

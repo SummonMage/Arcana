@@ -1,0 +1,15 @@
+[package]
+name = "arcana-foreign-plugin"
+description = "Fixture native plugin built against a foreign ABI version, so the loader's compatibility gate is tested against a real library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+arcana-native-loader.workspace = true
+
+[lints]
+workspace = true

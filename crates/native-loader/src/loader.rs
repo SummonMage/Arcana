@@ -314,23 +314,33 @@ fn hash_file(path: &Path) -> Result<String, PluginError> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Path to the sample scoring plugin's dynamic library.
+    /// Path to a plugin's dynamic library.
     ///
-    /// Cargo builds the sample cdylib — a dev-dependency of this crate — into
-    /// the target directory, one level above the `deps` directory the test
-    /// binary itself lives in. Navigating up from the running test binary finds
-    /// it wherever the target directory lives.
-    pub(crate) fn sample_plugin_path() -> PathBuf {
+    /// Cargo builds each plugin cdylib — a dev-dependency of this crate — into
+    /// the `deps` directory of the target directory, the same directory the test
+    /// binary itself lives in. Stepping up one level from the running test
+    /// binary finds the freshly built library wherever the target directory
+    /// lives, rather than a stale copy elsewhere in the target tree.
+    fn target_dir_plugin_path(stem: &str) -> PathBuf {
         let file_name = format!(
-            "{}arcana_sample_scoring.{}",
-            if cfg!(windows) { "" } else { "lib" },
+            "{stem}.{}",
             std::env::consts::DLL_EXTENSION
         );
+        let prefixed = if cfg!(windows) { file_name } else { format!("lib{file_name}") };
         let mut path = std::env::current_exe().expect("the test binary has a path");
-        path.pop(); // the deps directory the test binary lives in
-        path.pop(); // the target directory's profile directory
-        path.push(file_name);
+        path.pop(); // the deps directory the test binary and the plugin both live in
+        path.push(prefixed);
         path
+    }
+
+    /// Path to the sample scoring plugin's dynamic library.
+    pub(crate) fn sample_plugin_path() -> PathBuf {
+        target_dir_plugin_path("arcana_sample_scoring")
+    }
+
+    /// Path to the foreign-ABI fixture plugin's dynamic library.
+    pub(crate) fn foreign_plugin_path() -> PathBuf {
+        target_dir_plugin_path("arcana_foreign_plugin")
     }
 
     #[test]
@@ -429,16 +439,26 @@ pub(crate) mod tests {
     /// Loading a copy from a new path makes `dlopen` treat it as a genuinely new
     /// library — with its own data segment — so a hot reload swaps in a real
     /// second plugin rather than reusing the first. That is what lets the hot
-    /// reload test prove the state was transferred, not merely shared.
-    fn copy_sample_to_temp() -> PathBuf {
+    /// reload tests prove the state was transferred, not merely shared. Each
+    /// caller passes a distinct `suffix` so repeated swaps never reuse a path.
+    fn copy_sample_to_temp(suffix: &str) -> PathBuf {
         let mut dst = std::env::temp_dir();
         dst.push(format!(
-            "arcana_sample_scoring_hot_reload_{}.{}",
+            "arcana_sample_scoring_{suffix}_{}.{}",
             std::process::id(),
             std::env::consts::DLL_EXTENSION
         ));
         std::fs::copy(sample_plugin_path(), &dst).expect("the sample plugin copies to a temp path");
         dst
+    }
+
+    /// Feed one scoring delta to `plugin` and return the reported running score.
+    fn score_tick(plugin: &NativePlugin, instance: u32, value: f64) -> f64 {
+        let input =
+            serde_json::to_vec(&serde_json::json!({ "value": value })).expect("input serializes");
+        let output = plugin.tick(instance, &input).expect("the tick runs");
+        let reported: serde_json::Value = serde_json::from_slice(&output).expect("output parses");
+        reported["score"].as_f64().expect("the score is a number")
     }
 
     #[test]
@@ -448,22 +468,16 @@ pub(crate) mod tests {
         plugin.init(instance).expect("the instance initializes");
 
         // Accumulate a score with the original plugin.
-        let input =
-            serde_json::to_vec(&serde_json::json!({ "value": 1.5 })).expect("input serializes");
-        plugin.tick(instance, &input).expect("the tick runs");
+        score_tick(&plugin, instance, 1.5);
 
         // Simulate a rebuilt plugin: load a copy of the library from a fresh
         // path, so the host swaps in a genuinely new library. The running score
         // must carry across the swap.
-        let rebuilt = copy_sample_to_temp();
+        let rebuilt = copy_sample_to_temp("swap");
         let swapped = plugin.hot_reload(instance, &rebuilt).expect("the hot reload swaps");
 
         // The swapped plugin continues from the carried-over score: 1.5 + 2.5.
-        let next =
-            serde_json::to_vec(&serde_json::json!({ "value": 2.5 })).expect("input serializes");
-        let output = swapped.tick(instance, &next).expect("the tick runs on the new plugin");
-        let reported: serde_json::Value = serde_json::from_slice(&output).expect("output parses");
-        let score = reported["score"].as_f64().expect("the score is a number");
+        let score = score_tick(&swapped, instance, 2.5);
         assert!(
             (score - 4.0).abs() < 1e-9,
             "the score carried across the hot reload: 1.5 + 2.5 = 4.0, got {score}"
@@ -472,5 +486,87 @@ pub(crate) mod tests {
         swapped.shutdown(instance);
         plugin.shutdown(instance);
         std::fs::remove_file(&rebuilt).ok();
+    }
+
+    #[test]
+    fn repeated_swaps_keep_accumulating_the_score() {
+        let mut plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
+        let instance = 205;
+        plugin.init(instance).expect("the instance initializes");
+
+        // Score a tick, then hot-reload to a freshly built plugin and score
+        // another. The score must accumulate across every swap, and each swap
+        // must load a genuinely new library (a unique temp path per swap).
+        let mut expected = 0.0_f64;
+        for (swap, &value) in [1.0_f64, 2.0, 3.0].iter().enumerate() {
+            expected += value;
+            let score = score_tick(&plugin, instance, value);
+            assert!(
+                (score - expected).abs() < 1e-9,
+                "after scoring {value} the running score is {score}, expected {expected}"
+            );
+
+            let rebuilt = copy_sample_to_temp(&format!("repeat{swap}"));
+            plugin = plugin.hot_reload(instance, &rebuilt).expect("the hot reload swaps");
+            std::fs::remove_file(&rebuilt).ok();
+        }
+
+        plugin.shutdown(instance);
+    }
+
+    #[test]
+    fn a_broken_build_resumes_the_old_plugin() {
+        let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
+        let instance = 206;
+        plugin.init(instance).expect("the instance initializes");
+        score_tick(&plugin, instance, 1.5);
+
+        // A broken build: a path that cannot be loaded. The update is rejected
+        // and the old plugin — and its running score — survive untouched.
+        let broken = std::env::temp_dir().join(format!(
+            "arcana_missing_build_{}.{}",
+            std::process::id(),
+            std::env::consts::DLL_EXTENSION
+        ));
+        match plugin.hot_reload(instance, &broken) {
+            Err(PluginError::Load { .. }) => {}
+            other => panic!("expected a load failure for a broken build, got {other:?}"),
+        }
+
+        // The old plugin still runs and the score carried through the rejection.
+        let score = score_tick(&plugin, instance, 2.5);
+        assert!(
+            (score - 4.0).abs() < 1e-9,
+            "the old score survived the rejected update: 1.5 + 2.5 = 4.0, got {score}"
+        );
+
+        plugin.shutdown(instance);
+    }
+
+    #[test]
+    fn an_incompatible_plugin_is_rejected_and_the_old_score_survives() {
+        let plugin = NativePlugin::load(sample_plugin_path()).expect("the sample plugin loads");
+        let instance = 207;
+        plugin.init(instance).expect("the instance initializes");
+        score_tick(&plugin, instance, 2.0);
+
+        // An incompatible plugin: a real library whose entry table reports a
+        // foreign ABI version. The host rejects it before any of its logic runs.
+        match plugin.hot_reload(instance, foreign_plugin_path()) {
+            Err(PluginError::AbiVersion { found, expected }) => {
+                assert_eq!(found, 999, "the foreign plugin reports its ABI version");
+                assert_eq!(expected, ABI_VERSION, "the host expects its own ABI version");
+            }
+            other => panic!("expected an ABI version mismatch, got {other:?}"),
+        }
+
+        // The old plugin's score and rules survive the rejected update.
+        let score = score_tick(&plugin, instance, 1.0);
+        assert!(
+            (score - 3.0).abs() < 1e-9,
+            "the old score survived the incompatible update: 2.0 + 1.0 = 3.0, got {score}"
+        );
+
+        plugin.shutdown(instance);
     }
 }

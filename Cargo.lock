@@ -247,6 +247,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcana-foreign-plugin"
+version = "0.1.0"
+dependencies = [
+ "arcana-native-loader",
+]
+
+[[package]]
 name = "arcana-gameplay-sdk"
 version = "0.1.0"
 dependencies = [
@@ -306,6 +313,7 @@ dependencies = [
 name = "arcana-native-loader"
 version = "0.1.0"
 dependencies = [
+ "arcana-foreign-plugin",
  "arcana-sample-scoring",
  "libloading",
  "serde",

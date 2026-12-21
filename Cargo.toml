@@ -12,6 +12,7 @@ members = [
     "crates/gameplay-sdk",
     "crates/native-loader",
     "crates/native-loader/sample",
+    "crates/native-loader/foreign",
     "crates/wasm-host",
     "crates/wasm-host/guest",
     "crates/package",
@@ -43,6 +44,7 @@ libloading = "0.8"
 arcana = { path = "crates/arcana" }
 arcana-native-loader = { path = "crates/native-loader" }
 arcana-sample-scoring = { path = "crates/native-loader/sample" }
+arcana-foreign-plugin = { path = "crates/native-loader/foreign" }
 arcana-runtime = { path = "crates/runtime" }
 arcana-project = { path = "crates/project" }
 arcana-storage = { path = "crates/storage" }
