@@ -30,17 +30,22 @@
 
 pub mod components;
 pub mod plugin;
+pub mod race;
 pub mod runner;
 pub mod scene;
 
 pub use arcana_project::{
     load_project, AssetId, Component, Entity, EntityId, LoadedProject, Manifest, ProjectError,
-    ProjectId, Scene, Version, default_scene_path, MAIN_SCENE, PROJECT_MANIFEST,
+    ProjectId, Race, Scene, Version, default_scene_path, MAIN_SCENE, PROJECT_MANIFEST,
 };
 pub use components::Velocity;
 pub use plugin::{
     load_project_tolerant, ArcanaPlugins, HeadlessPlugin, HeadlessTicker, ProjectPlugin,
     DEFAULT_TIMESTEP,
+};
+pub use race::{
+    detect_checkpoints, replay_race, resolve_checkpoint_positions, CheckpointHit, RaceTiming,
+    DEFAULT_PASSAGE_RADIUS,
 };
 pub use runner::{HeadlessRunner, SimulationReport};
 pub use scene::{parse_transform, parse_velocity, spawn_loaded_project, spawn_scene, SceneSpawnStats};
