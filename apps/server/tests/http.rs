@@ -380,3 +380,82 @@ async fn unknown_race_is_not_found() {
     assert_eq!(status, 404);
     assert!(err["error"].as_str().expect("error").contains("nope"));
 }
+
+#[tokio::test]
+async fn community_discover_install_launch_round_trip() {
+    let addr = spawn_server().await;
+
+    // List a release for discovery.
+    let listing = json!({
+        "id": "kart-racer",
+        "release": {
+            "name": "kart-racer",
+            "version": { "major": 0, "minor": 1, "patch": 0 },
+            "engine": { "major": 0, "minor": 1, "patch": 0 },
+            "format_version": { "major": 0, "minor": 1, "patch": 0 },
+            "entry_scene": "scenes/main.scene.json",
+            "guest_profile": "native",
+            "assets": []
+        },
+        "tags": ["racing"]
+    });
+    let (status, _) = request(
+        addr,
+        "POST",
+        "/community/listings",
+        Some(&listing.to_string()),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    // The catalog shows it.
+    let (status, catalog) = request(addr, "GET", "/community/listings", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        catalog["listings"]
+            .as_array()
+            .expect("listings array")
+            .len(),
+        1
+    );
+
+    // Discovery matches a compatible player (engine major 0, player engine
+    // 0.2.0 >= release engine 0.1.0, matching format and guest profile).
+    let discover = json!({
+        "player": {
+            "engine": { "major": 0, "minor": 2, "patch": 0 },
+            "format_version": { "major": 0, "minor": 1, "patch": 0 },
+            "guest_profile": "native"
+        },
+        "tags": ["racing"]
+    });
+    let (status, found) = request(
+        addr,
+        "POST",
+        "/community/discover",
+        Some(&discover.to_string()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(found["matches"], json!(["kart-racer"]));
+
+    // Install, then launch the install.
+    let (status, install) = request(
+        addr,
+        "POST",
+        "/community/install",
+        Some(r#"{"id":"kart-racer"}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let install_id = install["install"]["id"].as_u64().expect("install id");
+    let (status, launched) = request(
+        addr,
+        "POST",
+        "/community/launch",
+        Some(&json!({ "install_id": install_id }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(launched["manifest"]["name"], json!("kart-racer"));
+}

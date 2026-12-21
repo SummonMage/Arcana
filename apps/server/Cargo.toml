@@ -20,3 +20,7 @@ tokio = { workspace = true, features = ["signal", "io-util"] }
 axum = { workspace = true }
 arcana-publish = { workspace = true }
 arcana-cosmos = { workspace = true }
+
+[dev-dependencies]
+arcana-package = { workspace = true }
+arcana-project = { workspace = true }

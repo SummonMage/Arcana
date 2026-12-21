@@ -103,6 +103,11 @@ impl CommunityIndex {
         self.listings.get(id)
     }
 
+    /// Every listed release, ordered by id. Backs the "catalog" listing.
+    pub fn listings(&self) -> Vec<&CommunityRelease> {
+        self.listings.values().collect()
+    }
+
     /// Discovery: listed, non-revoked releases compatible with `player` and
     /// carrying at least one of `tags` (an empty tag filter matches all).
     /// Ordered by listing id.

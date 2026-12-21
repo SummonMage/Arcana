@@ -452,6 +452,8 @@ name = "arcana-server"
 version = "0.1.0"
 dependencies = [
  "arcana-cosmos",
+ "arcana-package",
+ "arcana-project",
  "arcana-publish",
  "axum",
  "serde",

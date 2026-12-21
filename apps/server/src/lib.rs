@@ -8,6 +8,7 @@
 //! The router is built with [`app`] (fresh state) or [`app_with_state`] (a
 //! caller-supplied [`AppState`]); [`main`](crate) binds it to a port.
 
+pub mod cosmos_community;
 pub mod cosmos_ledger;
 pub mod cosmos_marketplace;
 pub mod cosmos_saves;
@@ -83,13 +84,17 @@ pub fn app_with_state(state: AppState) -> Router {
         .route("/races/{id}/start", post(start_race))
         .route("/races/{id}/finish", post(finish_race))
         .route("/races/{id}/results", get(results))
-        // Cosmos services (PLAN.md phase 6): cloud saves, marketplace, ledger.
+        // Cosmos services (PLAN.md phase 6): cloud saves, marketplace, ledger, community.
         .nest("/saves", cosmos_saves::saves_router(state.clone()))
         .nest(
             "/market",
             cosmos_marketplace::marketplace_router(state.clone()),
         )
         .nest("/ledger", cosmos_ledger::ledger_router(state.clone()))
+        .nest(
+            "/community",
+            cosmos_community::community_router(state.clone()),
+        )
         .with_state(state)
 }
 
