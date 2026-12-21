@@ -219,6 +219,16 @@ impl Marketplace {
         self.listings.get(id)
     }
 
+    /// Every catalog listing id, in insertion order.
+    pub fn listing_ids(&self) -> Vec<String> {
+        self.listings.keys().cloned().collect()
+    }
+
+    /// The purchase with `id`, if any.
+    pub fn entitlement(&self, purchase_id: &str) -> Option<&Entitlement> {
+        self.purchases.get(purchase_id)
+    }
+
     /// Purchase `listing_id` as `buyer`. Produces an [`Entitlement`]
     /// carrying the listing's license; the export permissions travel with
     /// the listing into [`Marketplace::import_to_studio`].

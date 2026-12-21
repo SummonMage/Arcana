@@ -8,6 +8,10 @@
 //! The router is built with [`app`] (fresh state) or [`app_with_state`] (a
 //! caller-supplied [`AppState`]); [`main`](crate) binds it to a port.
 
+pub mod cosmos_ledger;
+pub mod cosmos_marketplace;
+pub mod cosmos_saves;
+
 mod scoring;
 
 pub use arcana_publish::{
@@ -79,6 +83,13 @@ pub fn app_with_state(state: AppState) -> Router {
         .route("/races/{id}/start", post(start_race))
         .route("/races/{id}/finish", post(finish_race))
         .route("/races/{id}/results", get(results))
+        // Cosmos services (PLAN.md phase 6): cloud saves, marketplace, ledger.
+        .nest("/saves", cosmos_saves::saves_router(state.clone()))
+        .nest(
+            "/market",
+            cosmos_marketplace::marketplace_router(state.clone()),
+        )
+        .nest("/ledger", cosmos_ledger::ledger_router(state.clone()))
         .with_state(state)
 }
 

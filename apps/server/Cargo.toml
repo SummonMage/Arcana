@@ -19,3 +19,4 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal", "io-util"] }
 axum = { workspace = true }
 arcana-publish = { workspace = true }
+arcana-cosmos = { workspace = true }
