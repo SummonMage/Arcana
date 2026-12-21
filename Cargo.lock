@@ -240,6 +240,7 @@ dependencies = [
 [[package]]
 name = "arcana-cosmos"
 version = "0.1.0"
+source = "git+ssh://git@github.com/SummonMage/Cosmos.git?branch=main#ebea2d2edaaba025904df42759017ee951f12ba1"
 dependencies = [
  "arcana-package",
  "arcana-project",

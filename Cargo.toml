@@ -22,7 +22,6 @@ members = [
     "crates/package",
     "crates/export",
     "crates/publish",
-    "crates/cosmos",
     "apps/server",
     "bench/isolation",
     "adapters/storage",
@@ -91,4 +90,15 @@ axum = "0.8"
 
 # local crates (phase 5/6: publishing, hosted services, local server)
 arcana-publish = { path = "crates/publish" }
-arcana-cosmos = { path = "crates/cosmos" }
+# phase 7+: the Cosmos service implementations moved to the private
+# SummonMage/Cosmos repository (PLAN.md, "Private Cosmos repository"); this
+# public repo consumes them as a git dependency. Building the server needs
+# SSH access to github.com.
+arcana-cosmos = { git = "ssh://git@github.com/SummonMage/Cosmos.git", branch = "main" }
+
+# The Cosmos repo depends back on arcana-package / arcana-project from this
+# same repository (over git). Patch that source to the local workspace so
+# there is a single copy of each crate and the types stay identical.
+[patch."ssh://git@github.com/SummonMage/Arcana.git"]
+arcana-package = { path = "crates/package" }
+arcana-project = { path = "crates/project" }
