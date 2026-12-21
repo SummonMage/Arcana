@@ -281,6 +281,92 @@ pub fn validate_race(race: &Race, scene: &Scene) -> Report {
     report
 }
 
+/// An undoable editor for a race running in a scene.
+///
+/// The editor holds the current race and an undo stack of the races it replaced.
+/// Each edit is applied to a candidate race, validated against the scene with
+/// [`validate_race`], and committed only if the candidate is valid. An edit that
+/// leaves an invalid checkpoint reference — or any other issue — is reported and
+/// the running race is left unchanged, with nothing pushed to the undo stack.
+///
+/// This is the editing half of a data-driven race: a hand-authored race can be
+/// edited, undone and saved without a compiler or an inference call, and a bad
+/// edit never disturbs the race that is running.
+#[derive(Debug, Clone)]
+pub struct RaceEditor {
+    /// The scene the race's checkpoints are validated against.
+    scene: Scene,
+    /// The race the editor currently holds.
+    current: Race,
+    /// The races the current one replaced, most recent last, for undo.
+    undo_stack: Vec<Race>,
+}
+
+impl RaceEditor {
+    /// Create an editor for `race` running in `scene`.
+    #[must_use]
+    pub fn new(scene: Scene, race: Race) -> Self {
+        Self {
+            scene,
+            current: race,
+            undo_stack: Vec::new(),
+        }
+    }
+
+    /// The race the editor currently holds.
+    #[must_use]
+    pub fn race(&self) -> &Race {
+        &self.current
+    }
+
+    /// The scene the race runs in.
+    #[must_use]
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Apply `edit` to the race, validate the result against the scene, and
+    /// commit it if it is valid.
+    ///
+    /// The edit is applied to a candidate copy of the running race. If the
+    /// candidate has issues, they are returned and the running race is left
+    /// unchanged — the undo stack is untouched, so a rejected edit is invisible
+    /// to undo. On success the race the edit replaced is pushed onto the undo
+    /// stack and the candidate becomes the running race.
+    pub fn apply(&mut self, edit: impl FnOnce(&mut Race)) -> Result<(), Vec<Issue>> {
+        let mut candidate = self.current.clone();
+        edit(&mut candidate);
+        let report = validate_race(&candidate, &self.scene);
+        if report.is_valid() {
+            self.undo_stack.push(std::mem::replace(&mut self.current, candidate));
+            Ok(())
+        } else {
+            Err(report.issues)
+        }
+    }
+
+    /// Undo the last committed edit, returning the race the editor reverts to.
+    ///
+    /// Returns `None` when there is nothing to undo. The undone race is removed
+    /// from the undo stack; redo is not tracked, so an undone edit is gone.
+    pub fn undo(&mut self) -> Option<Race> {
+        let previous = self.undo_stack.pop()?;
+        self.current = previous.clone();
+        Some(previous)
+    }
+
+    /// Whether there is a committed edit to undo.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Serialize the running race, for saving to a project's `race.json`.
+    pub fn save(&self) -> Result<String, ProjectError> {
+        self.current.to_json()
+    }
+}
+
 /// Canonical project-relative paths, shared by the loader and tooling.
 ///
 /// A project directory always contains an `arcana.toml` manifest; the entry
@@ -548,5 +634,82 @@ mod tests {
         let report = validate_race(&race, &scene);
         assert!(!report.is_valid());
         assert!(report.issues.iter().any(|i| i.message.contains("behavior")));
+    }
+
+    #[test]
+    fn race_editor_applies_and_undoes_an_edit() {
+        let scene = checkpoint_scene();
+        let original = Race::default();
+        let mut editor = RaceEditor::new(scene, original.clone());
+        assert!(!editor.can_undo(), "a fresh editor has nothing to undo");
+
+        // Add a valid checkpoint: the edit commits.
+        editor
+            .apply(|race| race.checkpoints.push(EntityId("gate-1".into())))
+            .expect("a valid checkpoint is accepted");
+        assert_eq!(editor.race().checkpoints, vec![EntityId("gate-1".into())]);
+        assert!(editor.can_undo(), "a committed edit is undoable");
+
+        // Undo reverts to the original race.
+        let reverted = editor.undo().expect("there is an edit to undo");
+        assert_eq!(reverted, original, "undo returns the race it reverts to");
+        assert_eq!(editor.race(), &original, "the editor holds the original race again");
+        assert!(!editor.can_undo());
+    }
+
+    #[test]
+    fn an_invalid_checkpoint_reference_leaves_the_race_unchanged() {
+        let scene = checkpoint_scene();
+        let original = Race::default();
+        let mut editor = RaceEditor::new(scene, original.clone());
+
+        // Reference a checkpoint that is not a scene entity: the edit is rejected.
+        let issues = editor
+            .apply(|race| race.checkpoints.push(EntityId("nowhere".into())))
+            .expect_err("an unknown checkpoint is rejected");
+        assert_eq!(issues.len(), 1, "only the unknown checkpoint is flagged");
+        assert!(issues[0].message.contains("nowhere"));
+
+        // The running race is unchanged, and the rejected edit is invisible to undo.
+        assert_eq!(editor.race(), &original);
+        assert!(!editor.can_undo());
+        assert!(editor.undo().is_none(), "a rejected edit leaves nothing to undo");
+    }
+
+    #[test]
+    fn race_editor_undo_reverts_edits_in_reverse_order() {
+        let scene = checkpoint_scene();
+        let mut editor = RaceEditor::new(scene, Race::default());
+
+        editor.apply(|race| race.time_limit_ms = Some(1000)).unwrap();
+        editor.apply(|race| race.behaviors.push("traffic".into())).unwrap();
+        editor.apply(|race| race.checkpoints.push(EntityId("gate-1".into()))).unwrap();
+        assert_eq!(editor.race().time_limit_ms, Some(1000));
+
+        // Undo reverts in reverse order: the checkpoint edit first, then the
+        // behavior edit, then the time-limit edit.
+        editor.undo();
+        assert!(editor.race().checkpoints.is_empty(), "the checkpoint edit is undone first");
+        assert_eq!(editor.race().time_limit_ms, Some(1000));
+        editor.undo();
+        assert!(editor.race().behaviors.is_empty(), "the behavior edit is undone next");
+        assert_eq!(editor.race().time_limit_ms, Some(1000));
+        editor.undo();
+        assert_eq!(editor.race().time_limit_ms, None, "the time-limit edit is undone last");
+        assert!(!editor.can_undo());
+    }
+
+    #[test]
+    fn race_editor_save_roundtrips() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            checkpoints: vec![EntityId("gate-1".into()), EntityId("gate-2".into())],
+            time_limit_ms: Some(180_000),
+            behaviors: vec!["traffic".into()],
+        };
+        let editor = RaceEditor::new(scene, race.clone());
+        let saved = editor.save().expect("the race serializes");
+        let back = Race::from_json(&saved).expect("the saved race parses");
+        assert_eq!(back, race, "a saved race round-trips to the same race");
     }
 }
