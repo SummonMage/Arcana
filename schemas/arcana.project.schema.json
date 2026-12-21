@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Arcana project manifest (arcana.toml)",
+  "description": "Matches arcana_project::Manifest: project identity, format/engine pins and the entry scene. arcana.toml is TOML on disk; this schema describes its data shape.",
+  "type": "object",
+  "required": ["project", "format", "engine", "entry_scene"],
+  "additionalProperties": false,
+  "properties": {
+    "project": {
+      "description": "ProjectId: lowercase slug of [a-z0-9_-], non-empty.",
+      "type": "string",
+      "pattern": "^[a-z0-9_-]+$"
+    },
+    "format": {
+      "description": "Project file format version.",
+      "$ref": "#/definitions/version"
+    },
+    "engine": {
+      "description": "Locked Arcana engine version.",
+      "$ref": "#/definitions/version"
+    },
+    "entry_scene": {
+      "description": "Entry scene relative to the project root.",
+      "type": "string",
+      "minLength": 1
+    },
+    "bevy": {
+      "description": "Bevy version the project targets (informational; workspace pins the build). Defaults to null when absent.",
+      "type": ["string", "null"]
+    },
+    "license": {
+      "description": "Optional license note for the game content. Defaults to null when absent.",
+      "type": ["string", "null"]
+    }
+  },
+  "definitions": {
+    "version": {
+      "description": "arcana_project::Version: semver-ish version triple.",
+      "type": "object",
+      "required": ["major", "minor", "patch"],
+      "additionalProperties": false,
+      "properties": {
+        "major": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "minor": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "patch": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    }
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Arcana scene",
+  "description": "Matches arcana_project::Scene with its Entity and Component types: a collection of entities referencing stable asset IDs, with component data stored as JSON.",
+  "type": "object",
+  "required": ["name", "entities"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "description": "Scene name; validated non-empty.",
+      "type": "string",
+      "minLength": 1
+    },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/entity" }
+    }
+  },
+  "definitions": {
+    "entity": {
+      "description": "arcana_project::Entity: stable entity reference within a scene.",
+      "type": "object",
+      "required": ["id", "components"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "EntityId: stable entity ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "prefab": {
+          "description": "AssetId of the prefab this entity instantiates; null or absent when the entity is not a prefab instance.",
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "components": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/component" }
+        }
+      }
+    },
+    "component": {
+      "description": "arcana_project::Component: one component attached to an entity.",
+      "type": "object",
+      "required": ["kind", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "description": "Component type name, e.g. \"Transform\".",
+          "type": "string",
+          "minLength": 1
+        },
+        "data": {
+          "description": "Component payload as any JSON value (serde_json::Value), validated against the component schema by the runtime.",
+          "default": null
+        }
+      }
+    }
+  }
+}

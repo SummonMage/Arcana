@@ -1,0 +1,105 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Arcana release manifest (release.json)",
+  "description": "Matches arcana_package::ReleaseManifest with its IncludedAsset entries: exactly what shipped in a release package, with SHA-256 digests of the packaged bytes.",
+  "type": "object",
+  "required": [
+    "name",
+    "version",
+    "engine",
+    "format_version",
+    "entry_scene",
+    "guest_profile",
+    "assets"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "description": "Human-readable release name.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "Release version.",
+      "$ref": "#/definitions/version"
+    },
+    "engine": {
+      "description": "Pinned Arcana engine version this release was built with.",
+      "$ref": "#/definitions/version"
+    },
+    "format_version": {
+      "description": "Project file format version.",
+      "$ref": "#/definitions/version"
+    },
+    "entry_scene": {
+      "description": "Package-relative path of the entry scene.",
+      "type": "string",
+      "minLength": 1
+    },
+    "guest_profile": {
+      "description": "Guest execution profile the release targets.",
+      "$ref": "#/definitions/guest_profile"
+    },
+    "assets": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/included_asset" }
+    }
+  },
+  "definitions": {
+    "version": {
+      "description": "arcana_project::Version: semver-ish version triple.",
+      "type": "object",
+      "required": ["major", "minor", "patch"],
+      "additionalProperties": false,
+      "properties": {
+        "major": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "minor": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "patch": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "guest_profile": {
+      "description": "arcana_package::GuestProfile: native plugins/trusted builds, or untrusted metered WASM guests.",
+      "type": "string",
+      "enum": ["native", "metered-wasm"]
+    },
+    "included_asset": {
+      "description": "arcana_package::IncludedAsset: one asset shipped in the release.",
+      "type": "object",
+      "required": ["id", "path", "content_type", "digest", "byte_count", "rights"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Stable project-unique asset ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "description": "Package-relative POSIX path of the packaged file.",
+          "type": "string",
+          "pattern": "^[^/\\\\].*",
+          "minLength": 1
+        },
+        "content_type": {
+          "description": "MIME type of the original bytes.",
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "description": "arcana_storage::Digest: lowercase hex SHA-256 of the packaged bytes.",
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "byte_count": {
+          "description": "Byte length of the packaged file.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "rights": {
+          "description": "Rights/licensing metadata, e.g. \"CC0-1.0\" or \"original\".",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+# Arcana project manifest for the driving example.
+#
+# `project` is a stable slug (lowercase letters, digits, `-`/`_`). `format` is
+# the project file format version; `engine` is the locked Arcana engine version.
+# `entry_scene` is relative to this directory and defaults to
+# `scenes/main.scene.json` when omitted.
+
+project = "driving"
+entry_scene = "scenes/main.scene.json"
+bevy = "0.15"
+license = "Apache-2.0"
+
+[format]
+major = 0
+minor = 1
+patch = 0
+
+[engine]
+major = 0
+minor = 1
+patch = 0

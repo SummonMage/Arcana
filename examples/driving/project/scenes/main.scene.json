@@ -1,0 +1,29 @@
+{
+  "name": "driving",
+  "entities": [
+    {
+      "id": "ground",
+      "prefab": null,
+      "components": [
+        {
+          "kind": "Transform",
+          "data": { "translation": [0.0, 0.0, 0.0] }
+        }
+      ]
+    },
+    {
+      "id": "car",
+      "prefab": null,
+      "components": [
+        {
+          "kind": "Transform",
+          "data": { "translation": [0.0, 0.0, 0.0] }
+        },
+        {
+          "kind": "Velocity",
+          "data": { "linear": [0.0, 0.0, -5.0] }
+        }
+      ]
+    }
+  ]
+}

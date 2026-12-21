@@ -1,0 +1,20 @@
+[package]
+name = "arcana-project"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana arcana-project"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml = "0.8"
+bevy_ecs = { version = "0.15", optional = true }
+
+[features]
+default = []
+# Make `LoadedProject` a Bevy `Resource` so the runtime can insert it into a
+# `World` without coupling the data model to Bevy by default. The runtime (and
+# only runtime-facing consumers) enable this; tooling crates do not.
+bevy = ["dep:bevy_ecs"]

@@ -1,0 +1,11 @@
+[package]
+name = "arcana-player"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana arcana-player"
+
+[dependencies]
+bevy.workspace = true
+arcana.workspace = true
+arcana-runtime.workspace = true

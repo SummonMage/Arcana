@@ -1,0 +1,15 @@
+[package]
+name = "arcana-guest-example"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Example wasm guest speaking the Arcana gameplay SDK contract"
+
+[[bin]]
+name = "arcana-guest-example"
+path = "src/main.rs"
+
+[dependencies]
+arcana-gameplay-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true

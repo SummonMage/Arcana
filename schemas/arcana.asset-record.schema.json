@@ -1,0 +1,55 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Arcana asset record",
+  "description": "Matches arcana_storage::AssetRecord: content-addressed original bytes plus the project's metadata for one asset.",
+  "type": "object",
+  "required": [
+    "id",
+    "record_path",
+    "content_type",
+    "digest",
+    "byte_count",
+    "rights",
+    "import"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "description": "AssetId: stable project-unique ID, e.g. \"vehicles/car\".",
+      "type": "string",
+      "minLength": 1
+    },
+    "record_path": {
+      "description": "Project-relative path of the record file, e.g. \"assets/vehicles/car.asset.json\".",
+      "type": "string",
+      "minLength": 1
+    },
+    "content_type": {
+      "description": "MIME type of the original bytes, e.g. \"model/gltf-binary\".",
+      "type": "string",
+      "minLength": 1
+    },
+    "digest": {
+      "description": "Digest: lowercase hex SHA-256 of the original bytes.",
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "byte_count": {
+      "description": "Byte length of the original bytes.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "rights": {
+      "description": "Rights/licensing metadata, e.g. \"CC0-1.0\" or \"original\".",
+      "type": "string",
+      "minLength": 1
+    },
+    "import": {
+      "description": "Free-form import metadata (serde_json::Map); defaults to an empty object.",
+      "type": "object",
+      "additionalProperties": true,
+      "default": {}
+    }
+  }
+}

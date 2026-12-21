@@ -1,0 +1,14 @@
+[package]
+name = "arcana-package"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Arcana release package format, build and verification"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+arcana-project.workspace = true
+arcana-storage.workspace = true
