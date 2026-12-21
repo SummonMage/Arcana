@@ -34,6 +34,8 @@ pub fn load_project_tolerant(project_dir: &Path) -> LoadedProject {
                 manifest: Manifest::default(),
                 scene: Scene::default(),
                 scene_path: arcana_project::default_scene_path(project_dir),
+                // A failed load has no race: the manifest itself was unusable.
+                race: None,
                 errors: vec![err.to_string()],
             }
         }

@@ -128,6 +128,45 @@ impl Scene {
     }
 }
 
+/// A race definition: the ordered checkpoints a racer must pass, an optional
+/// time limit, and the behaviors the race supports.
+///
+/// Checkpoints are **stable references** to scene entities — the racer must pass
+/// through them in order. Runtime entity handles stay out of saved files: the
+/// race refers to entities by their stable [`EntityId`], so a saved race stays
+/// valid across loads and edits.
+///
+/// A race is data, not code: it can be hand-authored, saved, loaded, edited and
+/// undone, and no compiler or inference call is needed to play it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Race {
+    /// The ordered checkpoints the racer must pass through, in order.
+    ///
+    /// Each entry is a stable reference to a scene entity marking that
+    /// checkpoint's position. An empty list is a valid race with no checkpoints.
+    #[serde(default)]
+    pub checkpoints: Vec<EntityId>,
+    /// The time limit in milliseconds, or `None` for no limit.
+    #[serde(default)]
+    pub time_limit_ms: Option<u64>,
+    /// The names of the behaviors this race supports (e.g. `"traffic"`,
+    /// `"lap-timing"`). An empty list is valid.
+    #[serde(default)]
+    pub behaviors: Vec<String>,
+}
+
+impl Race {
+    /// Parse a race from JSON text (the on-disk `race.json` shape).
+    pub fn from_json(text: &str) -> Result<Self, ProjectError> {
+        serde_json::from_str(text).map_err(|e| ProjectError::Race(e.to_string()))
+    }
+
+    /// Serialize the race back to pretty JSON text.
+    pub fn to_json(&self) -> Result<String, ProjectError> {
+        serde_json::to_string_pretty(self).map_err(|e| ProjectError::Race(e.to_string()))
+    }
+}
+
 /// A validation problem found in a manifest, scene or asset record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Issue {
@@ -166,6 +205,8 @@ pub enum ProjectError {
     Manifest(String),
     #[error("scene error: {0}")]
     Scene(String),
+    #[error("race error: {0}")]
+    Race(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -194,6 +235,52 @@ pub fn validate_scene(scene: &Scene) -> Report {
     report
 }
 
+/// Validate a race against the scene it runs in.
+///
+/// Checks that every checkpoint reference resolves to a scene entity, that no
+/// checkpoint is listed twice, that a time limit is positive when present, and
+/// that behavior names are non-empty. An invalid checkpoint reference is a
+/// reported issue — the caller decides whether to apply the race or keep the
+/// previous one, which is what lets a bad edit leave the running race unchanged.
+pub fn validate_race(race: &Race, scene: &Scene) -> Report {
+    let mut report = Report::default();
+
+    let entities: std::collections::HashSet<&str> =
+        scene.entities.iter().map(|e| e.id.0.as_str()).collect();
+    let mut seen = std::collections::HashSet::new();
+    for (i, checkpoint) in race.checkpoints.iter().enumerate() {
+        if !entities.contains(checkpoint.0.as_str()) {
+            report.push(
+                Some(&format!("checkpoints[{i}]")),
+                format!("checkpoint {:?} does not match a scene entity", checkpoint.0),
+            );
+        }
+        if !seen.insert(checkpoint.0.clone()) {
+            report.push(
+                Some(&format!("checkpoints[{i}]")),
+                format!("duplicate checkpoint {:?}", checkpoint.0),
+            );
+        }
+    }
+
+    if let Some(limit) = race.time_limit_ms {
+        if limit == 0 {
+            report.push(Some("time_limit_ms"), "time limit must be positive");
+        }
+    }
+
+    for (i, behavior) in race.behaviors.iter().enumerate() {
+        if behavior.trim().is_empty() {
+            report.push(
+                Some(&format!("behaviors[{i}]")),
+                "behavior name must not be empty".to_string(),
+            );
+        }
+    }
+
+    report
+}
+
 /// Canonical project-relative paths, shared by the loader and tooling.
 ///
 /// A project directory always contains an `arcana.toml` manifest; the entry
@@ -201,6 +288,8 @@ pub fn validate_scene(scene: &Scene) -> Report {
 /// `entry_scene`.
 pub const PROJECT_MANIFEST: &str = "arcana.toml";
 pub const MAIN_SCENE: &str = "scenes/main.scene.json";
+/// The optional project-relative race definition, loaded when present.
+pub const RACE_FILE: &str = "race.json";
 
 /// The default entry-scene path for a project directory.
 ///
@@ -230,6 +319,8 @@ pub struct LoadedProject {
     /// The resolved entry-scene path (the manifest's `entry_scene`, or the
     /// default [`MAIN_SCENE`]).
     pub scene_path: PathBuf,
+    /// The parsed race definition, when the project has one ([`RACE_FILE`]).
+    pub race: Option<Race>,
     /// Schema validation issues (empty on a clean project).
     pub errors: Vec<String>,
 }
@@ -269,17 +360,37 @@ pub fn load_project(project_dir: &Path) -> Result<LoadedProject, ProjectError> {
     })?;
     let scene = Scene::from_json(&scene_text)?;
 
-    let errors = validate_scene(&scene)
+    let mut errors = validate_scene(&scene)
         .issues
         .into_iter()
         .map(|issue| issue.message)
-        .collect();
+        .collect::<Vec<_>>();
+
+    // The race is optional: a project without a `race.json` simply has no race.
+    // When present it is parsed (a hard error if unparsable) and validated
+    // against the scene, with issues recorded alongside the scene's.
+    let race_path = project_dir.join(RACE_FILE);
+    let race = match std::fs::read_to_string(&race_path) {
+        Ok(race_text) => {
+            let race = Race::from_json(&race_text)
+                .map_err(|e| ProjectError::Race(format!("{}: {e}", race_path.display())))?;
+            errors.extend(
+                validate_race(&race, &scene)
+                    .issues
+                    .into_iter()
+                    .map(|issue| issue.message),
+            );
+            Some(race)
+        }
+        Err(_) => None,
+    };
 
     Ok(LoadedProject {
         project_dir: project_dir.to_path_buf(),
         manifest,
         scene,
         scene_path,
+        race,
         errors,
     })
 }
@@ -330,5 +441,112 @@ mod tests {
         let report = validate_scene(&scene);
         assert!(!report.is_valid());
         assert_eq!(report.issues.len(), 2);
+    }
+
+    /// A scene with two checkpoint entities, for the race tests.
+    fn checkpoint_scene() -> Scene {
+        Scene {
+            name: "race".into(),
+            entities: vec![
+                Entity {
+                    id: EntityId("start".into()),
+                    prefab: None,
+                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                },
+                Entity {
+                    id: EntityId("gate-1".into()),
+                    prefab: None,
+                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                },
+                Entity {
+                    id: EntityId("gate-2".into()),
+                    prefab: None,
+                    components: vec![Component { kind: "Transform".into(), data: serde_json::json!({}) }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn race_roundtrip() {
+        let race = Race {
+            checkpoints: vec![EntityId("gate-1".into()), EntityId("gate-2".into())],
+            time_limit_ms: Some(180_000),
+            behaviors: vec!["traffic".into(), "lap-timing".into()],
+        };
+        let text = race.to_json().unwrap();
+        let back = Race::from_json(&text).unwrap();
+        assert_eq!(race, back);
+    }
+
+    #[test]
+    fn race_fields_default_when_omitted() {
+        // A race.json that only names checkpoints leaves the time limit and
+        // behaviors at their defaults rather than failing to parse.
+        let race = Race::from_json(r#"{ "checkpoints": ["gate-1"] }"#).unwrap();
+        assert_eq!(race.checkpoints, vec![EntityId("gate-1".into())]);
+        assert_eq!(race.time_limit_ms, None);
+        assert!(race.behaviors.is_empty());
+    }
+
+    #[test]
+    fn validate_race_accepts_a_valid_race() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            checkpoints: vec![EntityId("gate-1".into()), EntityId("gate-2".into())],
+            time_limit_ms: Some(180_000),
+            behaviors: vec!["traffic".into()],
+        };
+        let report = validate_race(&race, &scene);
+        assert!(report.is_valid(), "unexpected issues: {:?}", report.issues);
+    }
+
+    #[test]
+    fn validate_race_rejects_an_unknown_checkpoint() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            checkpoints: vec![EntityId("gate-1".into()), EntityId("nowhere".into())],
+            ..Default::default()
+        };
+        let report = validate_race(&race, &scene);
+        assert!(!report.is_valid());
+        assert_eq!(report.issues.len(), 1, "only the unknown checkpoint is flagged");
+        assert!(report.issues[0].message.contains("nowhere"));
+    }
+
+    #[test]
+    fn validate_race_rejects_a_duplicate_checkpoint() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            checkpoints: vec![EntityId("gate-1".into()), EntityId("gate-1".into())],
+            ..Default::default()
+        };
+        let report = validate_race(&race, &scene);
+        assert!(!report.is_valid());
+        assert!(report.issues.iter().any(|i| i.message.contains("duplicate")));
+    }
+
+    #[test]
+    fn validate_race_rejects_a_nonpositive_time_limit() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            time_limit_ms: Some(0),
+            ..Default::default()
+        };
+        let report = validate_race(&race, &scene);
+        assert!(!report.is_valid());
+        assert!(report.issues.iter().any(|i| i.path.as_deref() == Some("time_limit_ms")));
+    }
+
+    #[test]
+    fn validate_race_rejects_an_empty_behavior_name() {
+        let scene = checkpoint_scene();
+        let race = Race {
+            behaviors: vec!["".into()],
+            ..Default::default()
+        };
+        let report = validate_race(&race, &scene);
+        assert!(!report.is_valid());
+        assert!(report.issues.iter().any(|i| i.message.contains("behavior")));
     }
 }
