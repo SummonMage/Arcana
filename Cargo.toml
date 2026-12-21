@@ -58,6 +58,7 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 # Foundry Mile, the reference workload. Kept in its own repository and pinned
 # to a recorded revision so baseline runs reproduce exactly.
 foundry_mile = { git = "ssh://git@git.cuemu.com/ibytt/foundry-mile.git", rev = "c04b24f4e4dd4ff58cd8d92c95ff331aa731839e", default-features = false }
+glam = "0.29"
 
 toml = "0.8"
 wasmtime = "34"

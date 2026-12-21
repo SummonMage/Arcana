@@ -1,11 +1,17 @@
 //! Arcana cross-checks.
 //!
-//! This crate captures a reproducible Foundry Mile workload — the reference
-//! traffic the engine is benchmarked and replayed against. Foundry Mile stays
-//! in its own repository; the workload references a recorded revision rather
-//! than copying the game in, so a baseline run can be reproduced exactly.
+//! This crate captures reproducible Foundry Mile workloads — the reference
+//! traffic the engine is benchmarked and replayed against, plus a recorded
+//! race drive with its fixed input script, checkpoint sequence and final race
+//! state. Foundry Mile stays in its own repository; the workloads reference a
+//! recorded revision rather than copying the game in, so a baseline run can be
+//! reproduced exactly.
+//!
+//! The headless record covers simulated time and race state; frame times and
+//! memory belong to a desktop app run and are recorded there.
 
-use foundry_mile::{traffic, Car};
+use foundry_mile::{traffic, Car, COURSE, Input};
+use serde::{Deserialize, Serialize};
 
 /// A captured traffic pose: the deterministic state of one civilian vehicle.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +74,193 @@ pub fn capture_drive(start_ms: u64, step_ms: u64, ticks: u64, players: &[Car]) -
     Drive { samples }
 }
 
+/// Simulated milliseconds stepped per race tick.
+pub const RACE_TICK_MS: u64 = 33;
+
+/// Sampled telemetry interval, in race ticks.
+pub const RACE_TELEMETRY_EVERY: u64 = 100;
+
+/// A gate crossed during a recorded race.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointHit {
+    /// Simulated tick at which the gate was crossed.
+    pub tick: u64,
+    /// Index of the gate crossed, in `foundry_mile::COURSE`.
+    pub checkpoint: usize,
+    /// The car's lap clock when the gate was crossed, in milliseconds.
+    pub lap_ms: u64,
+}
+
+/// A speed sample from a recorded race, for target-profile comparison.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub tick: u64,
+    pub speed: f32,
+}
+
+/// The final state of a recorded race.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaceState {
+    pub laps: u32,
+    pub best_ms: u64,
+    pub x: f32,
+    pub y: f32,
+    pub speed: f32,
+}
+
+/// A recorded Foundry Mile race: the fixed input script the drive ran on, the
+/// checkpoint sequence, the finish tick, a telemetry profile and the final
+/// race state.
+///
+/// The script is captured so a replay feeds the recorded inputs back through
+/// the engine — the replay gate then checks the engine's stepping, not the
+/// driver. `replay_race` on a recorded race reproduces it exactly.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RaceRecord {
+    /// Simulated milliseconds per tick.
+    pub tick_ms: u64,
+    /// Per-tick `[steer, throttle]` — the fixed script the drive ran on.
+    pub inputs: Vec<[i8; 2]>,
+    /// Every gate crossing, in order.
+    pub checkpoints: Vec<CheckpointHit>,
+    /// Tick at which the first lap completed, if it completed at all.
+    pub finish_tick: Option<u64>,
+    /// Speed samples taken every `RACE_TELEMETRY_EVERY` ticks.
+    pub telemetry: Vec<TelemetrySample>,
+    /// The race state when the drive ended.
+    pub final_state: RaceState,
+}
+
+/// The deterministic circuit autopilot a recorded drive runs on: the same
+/// control law Foundry Mile's own `full_circuit_is_drivable` test uses —
+/// steer toward the next gate, cut across the inside of a corner when the
+/// approach changes direction, and lift off above 8 m/s. Deterministic in car
+/// state, so the same drive always produces the same script.
+#[derive(Default)]
+struct Autopilot {
+    corner: Option<usize>,
+}
+
+impl Autopilot {
+    fn input(&mut self, car: &Car) -> [i8; 2] {
+        let (mut target, dir) = COURSE[car.next];
+        let (prev, approach) = COURSE[(car.next + 15) % COURSE.len()];
+        if approach != dir && self.corner != Some(car.next) {
+            let cross = prev + approach * 48.;
+            if cross.distance(car.position()) > 10. {
+                target = cross;
+            } else {
+                self.corner = Some(car.next);
+            }
+        }
+        if target.distance(car.position()) < 6. {
+            target += dir * 12.;
+        }
+        let delta = (target - car.position()).to_angle() - car.angle;
+        let delta = delta.sin().atan2(delta.cos());
+        let steer = if delta.abs() < 0.05 { 0 } else { delta.signum() as i8 };
+        let throttle = if car.speed < 8. { 1 } else { 0 };
+        [steer, throttle]
+    }
+}
+
+/// Collected while stepping a recorded drive.
+#[derive(Default)]
+struct Outcome {
+    checkpoints: Vec<CheckpointHit>,
+    telemetry: Vec<TelemetrySample>,
+    finish_tick: Option<u64>,
+}
+
+/// Step the engine one tick and collect the drive's checkpoints and telemetry.
+fn step(car: &mut Car, input: &[i8; 2], tick_ms: u64, tick: u64, outcome: &mut Outcome) {
+    let gate = car.next;
+    car.update(
+        &Input {
+            steer: input[0],
+            throttle: input[1],
+            ..Default::default()
+        },
+        tick_ms,
+        tick * tick_ms,
+    );
+    if car.next != gate {
+        outcome.checkpoints.push(CheckpointHit {
+            tick,
+            checkpoint: gate,
+            lap_ms: car.lap_ms,
+        });
+    }
+    if tick.is_multiple_of(RACE_TELEMETRY_EVERY) {
+        outcome
+            .telemetry
+            .push(TelemetrySample { tick, speed: car.speed });
+    }
+    if car.laps > 0 && outcome.finish_tick.is_none() {
+        outcome.finish_tick = Some(tick);
+    }
+}
+
+/// The final race state of a car.
+fn final_state(car: &Car) -> RaceState {
+    let position = car.position();
+    RaceState {
+        laps: car.laps,
+        best_ms: car.best,
+        x: position.x,
+        y: position.y,
+        speed: car.speed,
+    }
+}
+
+/// Record a Foundry Mile race: the autopilot drives the circuit at a fixed
+/// tick rate until the first lap completes (or `max_ticks` is reached), and
+/// the fixed input script, checkpoint sequence, telemetry profile and final
+/// race state are captured.
+pub fn record_race(tick_ms: u64, max_ticks: u64) -> RaceRecord {
+    let mut car = Car::new(1);
+    let mut autopilot = Autopilot::default();
+    let mut inputs = Vec::new();
+    let mut outcome = Outcome::default();
+    for tick in 1..=max_ticks {
+        let input = autopilot.input(&car);
+        inputs.push(input);
+        step(&mut car, &input, tick_ms, tick, &mut outcome);
+        if outcome.finish_tick.is_some() {
+            break;
+        }
+    }
+    RaceRecord {
+        tick_ms,
+        inputs,
+        checkpoints: outcome.checkpoints,
+        finish_tick: outcome.finish_tick,
+        telemetry: outcome.telemetry,
+        final_state: final_state(&car),
+    }
+}
+
+/// Replay a recorded race by feeding its fixed input script back through the
+/// engine. A faithful replay reproduces the recorded record exactly.
+pub fn replay_race(recorded: &RaceRecord) -> RaceRecord {
+    let mut car = Car::new(1);
+    let mut outcome = Outcome::default();
+    for (index, input) in recorded.inputs.iter().enumerate() {
+        step(&mut car, input, recorded.tick_ms, index as u64 + 1, &mut outcome);
+        if outcome.finish_tick.is_some() {
+            break;
+        }
+    }
+    RaceRecord {
+        tick_ms: recorded.tick_ms,
+        inputs: recorded.inputs.clone(),
+        checkpoints: outcome.checkpoints,
+        finish_tick: outcome.finish_tick,
+        telemetry: outcome.telemetry,
+        final_state: final_state(&car),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +292,35 @@ mod tests {
         let times: Vec<u64> = recorded.samples.iter().map(|s| s.time_ms).collect();
         assert_eq!(times.first(), Some(&0), "the drive starts at the recorded start");
         assert!(times.windows(2).all(|w| w[1] > w[0]), "the clock advances monotonically");
+    }
+
+    #[test]
+    fn race_replay_reproduces_the_sequence() {
+        let recorded = record_race(RACE_TICK_MS, 7_000);
+        assert_eq!(recorded, record_race(RACE_TICK_MS, 7_000), "the same drive records identically");
+        let replayed = replay_race(&recorded);
+        assert_eq!(replayed, recorded, "replaying the fixed script reproduces the record");
+
+        let finish = recorded.finish_tick.expect("the autopilot completes the lap");
+        assert_eq!(recorded.final_state.laps, 1, "the recorded drive completes one lap");
+        assert!(recorded.final_state.best_ms > 0, "the lap time is recorded");
+        assert!(recorded.checkpoints.len() >= COURSE.len(), "every gate is crossed");
+        let ticks: Vec<u64> = recorded.checkpoints.iter().map(|c| c.tick).collect();
+        assert!(ticks.windows(2).all(|w| w[1] > w[0]), "checkpoints advance with the clock");
+        assert_eq!(ticks.last(), Some(&finish), "the last checkpoint is the finish");
+        assert!(!recorded.telemetry.is_empty(), "the drive leaves a telemetry profile");
+    }
+
+    #[test]
+    fn recorded_race_fixture_replays() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/race.json");
+        let fixture: RaceRecord =
+            serde_json::from_slice(&std::fs::read(&path).expect("the fixture is committed"))
+                .expect("the fixture parses");
+        assert_eq!(
+            replay_race(&fixture),
+            fixture,
+            "the committed fixture replays on this revision"
+        );
     }
 }

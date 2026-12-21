@@ -220,6 +220,9 @@ name = "arcana-checks"
 version = "0.1.0"
 dependencies = [
  "foundry_mile",
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
