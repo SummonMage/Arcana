@@ -2,12 +2,14 @@
 //! do real HTTP round-trips through a tiny hand-rolled client (no extra HTTP
 //! client dependency).
 
-use arcana_server::app;
+use arcana_server::{app, local_app_with_state, network_app_with_state, AppState};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 /// Bind the router on an ephemeral port and spawn it; returns the address.
 async fn spawn_server() -> std::net::SocketAddr {
@@ -17,6 +19,26 @@ async fn spawn_server() -> std::net::SocketAddr {
         axum::serve(listener, app()).await.expect("serve");
     });
     addr
+}
+
+async fn spawn_durable(directory: &Path) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let state = AppState::open(directory).expect("open state");
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            local_app_with_state(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("serve");
+    });
+    (addr, server)
+}
+
+async fn stop_server(server: JoinHandle<()>) {
+    server.abort();
+    assert!(server.await.expect_err("abort server").is_cancelled());
 }
 
 /// A minimal HTTP/1.1 client: send one request, read the whole response.
@@ -70,7 +92,7 @@ async fn request(
 fn temp_package_dir(name: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("arcana-server-{name}-{n}"));
+    let dir = std::env::temp_dir().join(format!("arcana-server-{}-{name}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -106,6 +128,252 @@ fn publish_body(dir: &Path) -> String {
         ]
     });
     body.to_string()
+}
+
+const RACE: &str = r#"{"track":{"checkpoints":[{"id":"cp-1","min_time_ms":100}]},"max_players":2}"#;
+const JOIN_ALICE: &str = r#"{"player":"alice"}"#;
+const FINISH_ALICE: &str = r#"{"player":"alice","crossed":["cp-1"],"elapsed_ms":5000}"#;
+
+#[tokio::test]
+async fn publishing_and_scoring_survive_restart() {
+    let root = temp_package_dir("restart");
+    let state = root.join("state");
+    let first = root.join("first");
+    let second = root.join("second");
+    write_package(&first, 1, 0, 0);
+    write_package(&second, 2, 0, 0);
+    let (addr, server) = spawn_durable(&state).await;
+    assert!(
+        AppState::open(&state).is_err(),
+        "second writer acquired lock"
+    );
+
+    for package in [&first, &second] {
+        assert_eq!(
+            request(addr, "POST", "/publish", Some(&publish_body(package)))
+                .await
+                .0,
+            201
+        );
+    }
+    assert_eq!(
+        request(addr, "POST", "/releases/1.0.0/rollback", None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(
+            addr,
+            "POST",
+            "/releases/2.0.0/revoke",
+            Some(r#"{"reason":"recalled"}"#)
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, releases) = request(addr, "GET", "/releases", None).await;
+    assert_eq!(
+        releases["active"],
+        json!({"major": 1, "minor": 0, "patch": 0})
+    );
+    let (_, report) = request(addr, "GET", "/releases/2.0.0/report", None).await;
+    assert_eq!(report["revocation_reason"], json!("recalled"));
+
+    let (status, race) = request(addr, "POST", "/races", Some(RACE)).await;
+    assert_eq!(status, 201);
+    let id = race["id"].as_str().unwrap();
+    let route = format!("/races/{id}");
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/join"), Some(JOIN_ALICE))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(
+            addr,
+            "POST",
+            &format!("{route}/join"),
+            Some(r#"{"player":"bob"}"#)
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/start"), None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/finish"), Some(FINISH_ALICE))
+            .await
+            .0,
+        200
+    );
+    let (_, race_state) = request(addr, "GET", &route, None).await;
+    let (_, results) = request(addr, "GET", &format!("{route}/results"), None).await;
+    assert_eq!(results["standings"][0]["player"], json!("alice"));
+    stop_server(server).await;
+
+    // Simulate an interruption after staging but before replacement.
+    std::fs::write(state.join("state.json.tmp"), b"uncommitted").unwrap();
+    let (addr, server) = spawn_durable(&state).await;
+    assert!(!state.join("state.json.tmp").exists());
+    assert_eq!(
+        request(addr, "GET", "/releases", None).await,
+        (200, releases)
+    );
+    assert_eq!(
+        request(addr, "GET", "/releases/2.0.0/report", None).await,
+        (200, report)
+    );
+    assert_eq!(request(addr, "GET", &route, None).await, (200, race_state));
+    assert_eq!(
+        request(addr, "GET", &format!("{route}/results"), None).await,
+        (200, results)
+    );
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/finish"), Some(FINISH_ALICE))
+            .await
+            .0,
+        422
+    );
+    let finish_bob = r#"{"player":"bob","crossed":["cp-1"],"elapsed_ms":4000}"#;
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/finish"), Some(finish_bob))
+            .await
+            .0,
+        200
+    );
+    let (_, results) = request(addr, "GET", &format!("{route}/results"), None).await;
+    assert_eq!(results["standings"][0]["player"], json!("bob"));
+    let (status, next) = request(addr, "POST", "/races", Some(RACE)).await;
+    assert_eq!(status, 201);
+    assert_ne!(next["id"], race["id"]);
+    stop_server(server).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_writes_do_not_mutate_live_or_restarted_state() {
+    let root = temp_package_dir("write-failure");
+    let state = root.join("state");
+    let package = root.join("release");
+    write_package(&package, 1, 0, 0);
+    let (addr, server) = spawn_durable(&state).await;
+    let publish_body = publish_body(&package);
+    assert_eq!(
+        request(addr, "POST", "/publish", Some(&publish_body))
+            .await
+            .0,
+        201
+    );
+    let (_, releases) = request(addr, "GET", "/releases", None).await;
+    let (status, race) = request(addr, "POST", "/races", Some(RACE)).await;
+    assert_eq!(status, 201);
+    let route = format!("/races/{}", race["id"].as_str().unwrap());
+    let snapshot = std::fs::read(state.join("state.json")).unwrap();
+
+    // Block creation of the staging file, independent of UID or umask.
+    let obstruction = state.join("state.json.tmp");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert_eq!(
+        request(addr, "POST", "/releases/1.0.0/revoke", None)
+            .await
+            .0,
+        503
+    );
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/join"), Some(JOIN_ALICE))
+            .await
+            .0,
+        503
+    );
+    assert_eq!(request(addr, "POST", "/races", Some(RACE)).await.0, 503);
+    assert_eq!(
+        request(addr, "GET", "/releases", None).await,
+        (200, releases.clone())
+    );
+    assert_eq!(
+        request(addr, "GET", &route, None).await,
+        (200, race.clone())
+    );
+    assert_eq!(std::fs::read(state.join("state.json")).unwrap(), snapshot);
+    std::fs::remove_dir(&obstruction).unwrap();
+    stop_server(server).await;
+
+    let (addr, server) = spawn_durable(&state).await;
+    assert_eq!(
+        request(addr, "GET", "/releases", None).await,
+        (200, releases)
+    );
+    assert_eq!(request(addr, "GET", &route, None).await, (200, race));
+    assert_eq!(
+        request(addr, "POST", &format!("{route}/join"), Some(JOIN_ALICE))
+            .await
+            .0,
+        200
+    );
+    let (status, next) = request(addr, "POST", "/races", Some(RACE)).await;
+    assert_eq!(status, 201);
+    assert_eq!(race_id_after_one_committed_create(&next), "race-1");
+    stop_server(server).await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn race_id_after_one_committed_create(race: &Value) -> &str {
+    race["id"].as_str().expect("race id")
+}
+
+#[tokio::test]
+async fn filesystem_publishing_rejects_remote_forwarded_loopback() {
+    let state = AppState::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote_peer = "192.0.2.10:12345".parse::<SocketAddr>().unwrap();
+    let router = network_app_with_state(state)
+        .layer(axum::Extension(axum::extract::ConnectInfo(remote_peer)));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let body = r#"{"package_dir":"/tmp","permissions":[]}"#;
+    let req = format!(
+        "POST /publish HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: 127.0.0.1\r\n\
+         Forwarded: for=127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    assert_eq!(request(addr, "GET", "/releases", None).await.0, 200);
+    stop_server(server).await;
+}
+
+#[test]
+fn corrupt_snapshot_does_not_start_an_empty_registry() {
+    let root = temp_package_dir("corrupt-state");
+    let state = root.join("state");
+    drop(AppState::open(&state).unwrap());
+    let path = state.join("state.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    options.open(&path).unwrap().write_all(b"{").unwrap();
+    assert!(AppState::open(&state).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"{");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

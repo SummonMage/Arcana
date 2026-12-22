@@ -207,7 +207,7 @@ pub struct SessionState {
 ///
 /// All state lives server-side; clients only submit joins and finishes and
 /// read back the server's record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaceSession {
     track: TrackSpec,
     max_players: usize,
@@ -361,13 +361,26 @@ impl RaceSession {
 ///
 /// Each session is mutated only through this service, so every finish is
 /// validated against the server's own state before it is recorded.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ScoringService {
     sessions: Mutex<HashMap<String, RaceSession>>,
     next_id: AtomicUsize,
 }
 
 impl ScoringService {
+    /// Copy a quiescent registry for staging a local HTTP transaction.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            sessions: Mutex::new(
+                self.sessions
+                    .lock()
+                    .expect("scoring mutex poisoned")
+                    .clone(),
+            ),
+            next_id: AtomicUsize::new(self.next_id.load(Ordering::SeqCst)),
+        }
+    }
+
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()

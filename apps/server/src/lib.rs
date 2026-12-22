@@ -25,33 +25,114 @@ pub use scoring::{
 };
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-/// Shared server state: the publishing registry and the scoring registry.
-///
-/// Both are cheap to clone (inner `Arc`s). The publishing service is guarded
-/// by an [`RwLock`] because [`PublishingService`] is not itself sync; the
-/// scoring service is internally synchronized.
+mod local_state;
+use local_state::{CommitError, Registries, StateFile};
+
+/// Shared local publishing and scoring state. Clones share one transaction
+/// lock and (for durable state) hold the directory's exclusive writer lock.
 #[derive(Clone)]
 pub struct AppState {
-    publishing: Arc<RwLock<PublishingService>>,
-    scoring: Arc<ScoringService>,
+    inner: Arc<LocalState>,
+}
+
+struct LocalState {
+    registries: RwLock<Option<Registries>>,
+    file: Option<StateFile>,
 }
 
 impl AppState {
-    /// Build fresh state: an empty publishing registry and an empty scoring
-    /// registry.
+    /// Build fresh in-memory state for tests and ephemeral embedding.
     pub fn new() -> Self {
+        Self::from_parts(Registries::default(), None)
+    }
+
+    /// Open local state in a dedicated, private data directory. A second
+    /// process using the same directory is rejected, as are unreadable or
+    /// unsupported snapshots; startup never silently discards state.
+    pub fn open(directory: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        let (file, registries) = StateFile::open(directory.as_ref())?;
+        Ok(Self::from_parts(registries, Some(file)))
+    }
+
+    fn from_parts(registries: Registries, file: Option<StateFile>) -> Self {
         Self {
-            publishing: Arc::new(RwLock::new(PublishingService::new())),
-            scoring: Arc::new(ScoringService::new()),
+            inner: Arc::new(LocalState {
+                registries: RwLock::new(Some(registries)),
+                file,
+            }),
+        }
+    }
+
+    fn read(&self, op: impl FnOnce(&Registries) -> ApiResult) -> ApiResult {
+        let guard = self
+            .inner
+            .registries
+            .read()
+            .expect("registry lock poisoned");
+        match guard.as_ref() {
+            Some(registries) => op(registries),
+            None => state_unavailable(),
+        }
+    }
+
+    async fn mutate(
+        self,
+        op: impl FnOnce(&mut Registries) -> ApiResult + Send + 'static,
+    ) -> ApiResult {
+        match tokio::task::spawn_blocking(move || {
+            let mut guard = self
+                .inner
+                .registries
+                .write()
+                .expect("registry lock poisoned");
+            let Some(registries) = guard.as_mut() else {
+                return state_unavailable();
+            };
+            let Some(file) = &self.inner.file else {
+                return op(registries);
+            };
+            let mut staged = registries.snapshot();
+            let response = op(&mut staged);
+            if !response.0.is_success() {
+                return response;
+            }
+            match file.commit(&staged) {
+                Ok(()) => {
+                    *registries = staged;
+                    response
+                }
+                Err(CommitError::Unchanged(err)) => {
+                    eprintln!("local state write failed: {err}");
+                    error(StatusCode::SERVICE_UNAVAILABLE, "local state write failed")
+                }
+                #[cfg(unix)]
+                Err(CommitError::Indeterminate(err)) => {
+                    eprintln!("local state commit could not be confirmed; restart required: {err}");
+                    *guard = None;
+                    state_unavailable()
+                }
+            }
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                eprintln!("local state task failed: {err}");
+                state_unavailable()
+            }
         }
     }
 }
@@ -67,11 +148,50 @@ pub fn app() -> Router {
     app_with_state(AppState::new())
 }
 
-/// Build the router with the given state.
+/// Build the combined router for trusted in-process use.
 pub fn app_with_state(state: AppState) -> Router {
+    combined_router(state, false)
+}
+
+/// Build the combined network router. Serve it with
+/// `into_make_service_with_connect_info::<SocketAddr>()`. The filesystem
+/// publishing endpoint rejects non-loopback peers and missing peer metadata.
+pub fn network_app_with_state(state: AppState) -> Router {
+    combined_router(state, true)
+}
+
+/// Build only the public publishing/scoring routes, with the filesystem
+/// endpoint restricted to direct loopback connections.
+pub fn local_app_with_state(state: AppState) -> Router {
+    local_router(true).with_state(state)
+}
+
+async fn require_loopback(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback())
+    {
+        next.run(request).await
+    } else {
+        error(
+            StatusCode::FORBIDDEN,
+            "filesystem publishing requires a loopback connection",
+        )
+        .into_response()
+    }
+}
+
+fn local_router(restrict_publish: bool) -> Router<AppState> {
+    let filesystem_publish = post(publish);
+    let filesystem_publish = if restrict_publish {
+        filesystem_publish.layer(middleware::from_fn(require_loopback))
+    } else {
+        filesystem_publish
+    };
     Router::new()
         // Publishing registry (PLAN.md box 91).
-        .route("/publish", post(publish))
+        .route("/publish", filesystem_publish)
         .route("/releases", get(list_releases))
         .route("/releases/{version}/compat", get(compat))
         .route("/releases/{version}/rollback", post(rollback))
@@ -84,6 +204,10 @@ pub fn app_with_state(state: AppState) -> Router {
         .route("/races/{id}/start", post(start_race))
         .route("/races/{id}/finish", post(finish_race))
         .route("/races/{id}/results", get(results))
+}
+
+fn combined_router(state: AppState, restrict_publish: bool) -> Router {
+    local_router(restrict_publish)
         // Cosmos services (PLAN.md phase 6): cloud saves, marketplace, ledger, community.
         .nest("/saves", cosmos_saves::saves_router(state.clone()))
         .nest(
@@ -106,6 +230,13 @@ const DEFAULT_MAX_PLAYERS: usize = 4;
 
 fn error(status: StatusCode, message: impl Into<String>) -> ApiResult {
     (status, Json(json!({ "error": message.into() })))
+}
+
+fn state_unavailable() -> ApiResult {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "local state is unavailable",
+    )
 }
 
 fn ok_json(value: Value) -> ApiResult {
@@ -199,20 +330,19 @@ fn parse_version(text: &str) -> Option<Version> {
 
 /// `POST /publish` — publish a release from a package directory.
 async fn publish(State(state): State<AppState>, Json(req): Json<PublishRequest>) -> ApiResult {
-    let mut publishing = state
-        .publishing
-        .write()
-        .expect("publishing registry lock poisoned");
-    match publishing.publish(req) {
-        Ok(record) => {
-            // Clone to end the borrow from `publish` before querying the
-            // active version.
-            let record = record.clone();
-            let active = is_active(&publishing, &record);
-            (StatusCode::CREATED, Json(release_view(&record, active)))
-        }
-        Err(err) => error(publish_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(move |registries| {
+            let publishing = &mut registries.publishing;
+            match publishing.publish(req) {
+                Ok(record) => {
+                    let record = record.clone();
+                    let active = is_active(publishing, &record);
+                    (StatusCode::CREATED, Json(release_view(&record, active)))
+                }
+                Err(err) => error(publish_error_status(&err), err.to_string()),
+            }
+        })
+        .await
 }
 
 /// `GET /releases` — list published versions and the active one.
@@ -220,20 +350,19 @@ async fn publish(State(state): State<AppState>, Json(req): Json<PublishRequest>)
 /// `active` is the active release's version object, or `null` when nothing
 /// published is active (including when the active release was revoked).
 async fn list_releases(State(state): State<AppState>) -> ApiResult {
-    let publishing = state
-        .publishing
-        .read()
-        .expect("publishing registry lock poisoned");
-    let active = publishing
-        .active_version()
-        .and_then(|version| publishing.get(version))
-        .filter(|record| !record.revoked)
-        .map(|record| json_response(&record.manifest.version));
-    let releases: Vec<Value> = publishing
-        .list()
-        .map(|record| release_view(record, is_active(&publishing, record)))
-        .collect();
-    ok_json(json!({ "active": active, "releases": releases }))
+    state.read(|registries| {
+        let publishing = &registries.publishing;
+        let active = publishing
+            .active_version()
+            .and_then(|version| publishing.get(version))
+            .filter(|record| !record.revoked)
+            .map(|record| json_response(&record.manifest.version));
+        let releases: Vec<Value> = publishing
+            .list()
+            .map(|record| release_view(record, is_active(publishing, record)))
+            .collect();
+        ok_json(json!({ "active": active, "releases": releases }))
+    })
 }
 
 /// `GET /releases/:version/compat?player=<ver>` — compatibility check.
@@ -257,13 +386,12 @@ async fn compat(
             format!("invalid release version '{version}'"),
         );
     };
-    let publishing = state
-        .publishing
-        .read()
-        .expect("publishing registry lock poisoned");
-    // The registry keys releases by their canonical version string.
-    let report = publishing.check_compatibility(&release_version.to_string(), &player_version);
-    ok_json(json_response(report))
+    state.read(|registries| {
+        let report = registries
+            .publishing
+            .check_compatibility(&release_version.to_string(), &player_version);
+        ok_json(json_response(report))
+    })
 }
 
 /// `POST /releases/:version/rollback` — roll back the active version.
@@ -274,20 +402,19 @@ async fn rollback(State(state): State<AppState>, Path(version): Path<String>) ->
             format!("invalid release version '{version}'"),
         );
     };
-    let mut publishing = state
-        .publishing
-        .write()
-        .expect("publishing registry lock poisoned");
-    match publishing.rollback(&release_version.to_string()) {
-        Ok(record) => {
-            // Clone to end the borrow from `rollback` before querying the
-            // active version.
-            let record = record.clone();
-            let active = is_active(&publishing, &record);
-            ok_json(release_view(&record, active))
-        }
-        Err(err) => error(publish_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(move |registries| {
+            let publishing = &mut registries.publishing;
+            match publishing.rollback(&release_version.to_string()) {
+                Ok(record) => {
+                    let record = record.clone();
+                    let active = is_active(publishing, &record);
+                    ok_json(release_view(&record, active))
+                }
+                Err(err) => error(publish_error_status(&err), err.to_string()),
+            }
+        })
+        .await
 }
 
 /// `POST /releases/:version/revoke` — revoke a release.
@@ -314,21 +441,20 @@ async fn revoke(
                     .map(str::to_string)
             })
     };
-    let mut publishing = state
-        .publishing
-        .write()
-        .expect("publishing registry lock poisoned");
     let reason = reason.unwrap_or_else(|| "revoked".to_string());
-    match publishing.revoke(&release_version.to_string(), reason) {
-        Ok(record) => {
-            // Clone to end the borrow from `revoke` before querying the
-            // active version.
-            let record = record.clone();
-            let active = is_active(&publishing, &record);
-            ok_json(release_view(&record, active))
-        }
-        Err(err) => error(publish_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(move |registries| {
+            let publishing = &mut registries.publishing;
+            match publishing.revoke(&release_version.to_string(), reason) {
+                Ok(record) => {
+                    let record = record.clone();
+                    let active = is_active(publishing, &record);
+                    ok_json(release_view(&record, active))
+                }
+                Err(err) => error(publish_error_status(&err), err.to_string()),
+            }
+        })
+        .await
 }
 
 /// `GET /releases/:version/report` — usage counters for a release.
@@ -339,15 +465,13 @@ async fn report(State(state): State<AppState>, Path(version): Path<String>) -> A
             format!("invalid release version '{version}'"),
         );
     };
-    let publishing = state
-        .publishing
-        .read()
-        .expect("publishing registry lock poisoned");
-    // `PublishingService::report` keys by the version's string form.
-    match publishing.report(&release_version.to_string()) {
-        Ok(record) => ok_json(release_view(record, is_active(&publishing, record))),
-        Err(err) => error(publish_error_status(&err), err.to_string()),
-    }
+    state.read(|registries| {
+        let publishing = &registries.publishing;
+        match publishing.report(&release_version.to_string()) {
+            Ok(record) => ok_json(release_view(record, is_active(publishing, record))),
+            Err(err) => error(publish_error_status(&err), err.to_string()),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -377,21 +501,25 @@ async fn create_race(
     Json(req): Json<CreateRaceRequest>,
 ) -> ApiResult {
     let max_players = req.max_players.unwrap_or(DEFAULT_MAX_PLAYERS);
-    match state.scoring.create(req.track, max_players) {
-        Ok(id) => match state.scoring.state(&id) {
-            Ok(session) => (StatusCode::CREATED, Json(json_response(session))),
-            Err(err) => error(race_error_status(&err), err.to_string()),
-        },
-        Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(
+            move |registries| match registries.scoring.create(req.track, max_players) {
+                Ok(id) => match registries.scoring.state(&id) {
+                    Ok(session) => (StatusCode::CREATED, Json(json_response(session))),
+                    Err(err) => error(race_error_status(&err), err.to_string()),
+                },
+                Err(err) => error(race_error_status(&err), err.to_string()),
+            },
+        )
+        .await
 }
 
 /// `GET /races/:id` — the current session state.
 async fn session_state(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    match state.scoring.state(&id) {
+    state.read(|registries| match registries.scoring.state(&id) {
         Ok(session) => ok_json(json_response(session)),
         Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    })
 }
 
 /// `POST /races/:id/join` — register a player.
@@ -400,18 +528,24 @@ async fn join_race(
     Path(id): Path<String>,
     Json(req): Json<JoinRaceRequest>,
 ) -> ApiResult {
-    match state.scoring.join(&id, &req.player) {
-        Ok(session) => ok_json(json_response(session)),
-        Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(
+            move |registries| match registries.scoring.join(&id, &req.player) {
+                Ok(session) => ok_json(json_response(session)),
+                Err(err) => error(race_error_status(&err), err.to_string()),
+            },
+        )
+        .await
 }
 
 /// `POST /races/:id/start` — start the race.
 async fn start_race(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    match state.scoring.start(&id) {
-        Ok(session) => ok_json(json_response(session)),
-        Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(move |registries| match registries.scoring.start(&id) {
+            Ok(session) => ok_json(json_response(session)),
+            Err(err) => error(race_error_status(&err), err.to_string()),
+        })
+        .await
 }
 
 /// `POST /races/:id/finish` — submit a finish, validated against server state.
@@ -420,16 +554,20 @@ async fn finish_race(
     Path(id): Path<String>,
     Json(submission): Json<FinishSubmission>,
 ) -> ApiResult {
-    match state.scoring.submit_finish(&id, &submission) {
-        Ok(record) => ok_json(json_response(record)),
-        Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    state
+        .mutate(
+            move |registries| match registries.scoring.submit_finish(&id, &submission) {
+                Ok(record) => ok_json(json_response(record)),
+                Err(err) => error(race_error_status(&err), err.to_string()),
+            },
+        )
+        .await
 }
 
 /// `GET /races/:id/results` — the authoritative standings.
 async fn results(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    match state.scoring.results(&id) {
+    state.read(|registries| match registries.scoring.results(&id) {
         Ok(standings) => ok_json(json_response(standings)),
         Err(err) => error(race_error_status(&err), err.to_string()),
-    }
+    })
 }

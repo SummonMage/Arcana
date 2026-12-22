@@ -209,7 +209,7 @@ pub enum PublishError {
 /// Pure, in-memory logic: immutable versions, compatibility checks,
 /// rollback, reporting and revocation. The local server (`apps/server`)
 /// hosts it over HTTP; tests and tools can drive it directly.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct PublishingService {
     /// Published releases keyed by their (immutable) version string.
     ///
