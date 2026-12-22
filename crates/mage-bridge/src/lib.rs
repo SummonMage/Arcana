@@ -645,6 +645,32 @@ impl BridgeSession {
         ))
     }
 
+    /// Simulate a proposal against the current scene without changing the revision.
+    /// Hosts can validate project-specific references and policy before committing.
+    pub fn candidate_scene(&self, proposal: &ChangeProposal) -> Result<Scene, BridgeError> {
+        self.check_proposal_revision(proposal)?;
+        Self::simulate_changes(self.scene_for_proposals()?, &proposal.changes)
+    }
+
+    fn check_proposal_revision(&self, proposal: &ChangeProposal) -> Result<(), BridgeError> {
+        if proposal.base_revision < self.revision {
+            return Err(BridgeError::StaleProposal {
+                id: proposal.id.clone(),
+                base: proposal.base_revision,
+                current: self.revision,
+            });
+        }
+        if proposal.base_revision > self.revision {
+            return Err(BridgeError::InvalidProposal {
+                reason: format!(
+                    "base revision {} is ahead of the session revision {}",
+                    proposal.base_revision, self.revision
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Apply a [`ChangeProposal`] to the session, mutating it and bumping the
     /// revision; returns a [`ProposalPreview`] of what changed.
     ///
@@ -659,25 +685,10 @@ impl BridgeSession {
         &mut self,
         proposal: ChangeProposal,
     ) -> Result<ProposalPreview, BridgeError> {
-        if proposal.base_revision < self.revision {
-            return Err(BridgeError::StaleProposal {
-                id: proposal.id,
-                base: proposal.base_revision,
-                current: self.revision,
-            });
-        }
-        if proposal.base_revision > self.revision {
-            return Err(BridgeError::InvalidProposal {
-                reason: format!(
-                    "base revision {} is ahead of the session revision {}",
-                    proposal.base_revision, self.revision
-                ),
-            });
-        }
         // Validate against the current state first: the changes are simulated
         // on a clone, so an invalid proposal leaves the session untouched.
+        let after = self.candidate_scene(&proposal)?;
         let before = self.scene_for_proposals()?.clone();
-        let after = Self::simulate_changes(&before, &proposal.changes)?;
         let preview = Self::build_preview(&proposal, &before, &after, self.revision);
 
         let scene = self
