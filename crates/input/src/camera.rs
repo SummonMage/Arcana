@@ -29,6 +29,75 @@ pub enum CameraMode {
     Follow,
 }
 
+/// An explicit camera instruction attached to a request to spawn entities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpawnFollow<T> {
+    /// Follow the sole requested entity, or the designated player of a group.
+    #[default]
+    Default,
+    /// Preserve both the mode and target (for example, "don't follow").
+    Preserve,
+    /// Switch to free roam while preserving the current pose.
+    FreeRoam,
+    /// Follow a specific requested entity.
+    Target(T),
+}
+
+/// A requested entity successfully created by the committed proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowCandidate<T> {
+    /// The identifier of the spawned entity.
+    pub id: T,
+    /// Whether the request designates this entity as the controlled player.
+    pub designated_player: bool,
+}
+
+/// The camera action to take after a spawn request completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnCameraAction<T> {
+    /// Do not disturb the current camera.
+    Preserve,
+    /// Return to free roam.
+    FreeRoam,
+    /// Follow the identified entity.
+    Follow(T),
+    /// Leave the camera where it is and ask the user which entity to follow.
+    Ask,
+}
+
+/// Resolve the camera action from committed, directly requested spawns only.
+///
+/// Callers exclude incidental entities and prefab children. Pass an empty
+/// slice for a rejected, cancelled, or otherwise unsuccessful spawn request.
+pub fn resolve_spawn_follow<T: Copy + PartialEq>(
+    requested: &[FollowCandidate<T>],
+    instruction: SpawnFollow<T>,
+) -> SpawnCameraAction<T> {
+    if requested.is_empty() {
+        return SpawnCameraAction::Preserve;
+    }
+    match instruction {
+        SpawnFollow::Preserve => SpawnCameraAction::Preserve,
+        SpawnFollow::FreeRoam => SpawnCameraAction::FreeRoam,
+        SpawnFollow::Target(target) if requested.iter().any(|candidate| candidate.id == target) => {
+            SpawnCameraAction::Follow(target)
+        }
+        SpawnFollow::Target(_) => SpawnCameraAction::Ask,
+        SpawnFollow::Default => match requested {
+            [only] => SpawnCameraAction::Follow(only.id),
+            multiple => {
+                let mut players = multiple
+                    .iter()
+                    .filter(|candidate| candidate.designated_player);
+                match (players.next(), players.next()) {
+                    (Some(player), None) => SpawnCameraAction::Follow(player.id),
+                    _ => SpawnCameraAction::Ask,
+                }
+            }
+        },
+    }
+}
+
 /// A camera pose: a world position plus yaw/pitch orientation in radians.
 ///
 /// Yaw rotates around the world up axis (`+Y`); pitch tilts up/down and is
@@ -185,6 +254,32 @@ impl SceneCamera {
     pub fn enter_free_roam(&mut self) {
         self.mode = CameraMode::FreeRoam;
         self.follow_target = None;
+    }
+
+    /// Place the free-roam camera at `position`, looking toward `target`.
+    ///
+    /// Returns false without changing the pose for invalid or coincident points.
+    pub fn frame_at(&mut self, position: [f32; 3], target: [f32; 3]) -> bool {
+        let [dx, dy, dz] = std::array::from_fn(|axis| target[axis] - position[axis]);
+        if ![dx, dy, dz].iter().all(|delta| delta.is_finite()) || [dx, dy, dz] == [0.0; 3] {
+            return false;
+        }
+        let horizontal = f64::from(dx).hypot(f64::from(dz));
+        let yaw = if horizontal == 0.0 {
+            self.pose.yaw
+        } else {
+            (-dx).atan2(-dz)
+        };
+        let pitch = (f64::from(dy).atan2(horizontal) as f32)
+            .clamp(-self.config.pitch_limit, self.config.pitch_limit);
+        self.enter_free_roam();
+        self.pose = CameraPose {
+            position,
+            yaw,
+            pitch,
+        };
+        self.last_valid_pose = Some(self.pose);
+        true
     }
 
     /// The followed target was lost: resume from the last valid pose instead of
@@ -564,6 +659,64 @@ pub use bridge::{spawn_scene_camera, SceneCameraEntity, SceneCameraPlugin};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_follow_respects_commit_group_selection_and_explicit_overrides() {
+        let other = FollowCandidate {
+            id: "crate",
+            designated_player: false,
+        };
+        let player = FollowCandidate {
+            id: "driver",
+            designated_player: true,
+        };
+        let group = [other, player];
+        assert_eq!(
+            resolve_spawn_follow(&[], SpawnFollow::<&str>::FreeRoam),
+            SpawnCameraAction::Preserve
+        );
+        assert_eq!(
+            resolve_spawn_follow(&group, SpawnFollow::Default),
+            SpawnCameraAction::Follow("driver")
+        );
+        assert_eq!(
+            resolve_spawn_follow(&[other], SpawnFollow::Default),
+            SpawnCameraAction::Follow("crate")
+        );
+        assert_eq!(
+            resolve_spawn_follow(&[other, other], SpawnFollow::Default),
+            SpawnCameraAction::Ask
+        );
+        assert_eq!(
+            resolve_spawn_follow(&group, SpawnFollow::Target("crate")),
+            SpawnCameraAction::Follow("crate")
+        );
+        assert_eq!(
+            resolve_spawn_follow(&group, SpawnFollow::Target("child")),
+            SpawnCameraAction::Ask
+        );
+        assert_eq!(
+            resolve_spawn_follow(&group, SpawnFollow::Preserve),
+            SpawnCameraAction::Preserve
+        );
+        assert_eq!(
+            resolve_spawn_follow(&group, SpawnFollow::FreeRoam),
+            SpawnCameraAction::FreeRoam
+        );
+    }
+
+    #[test]
+    fn framing_points_toward_the_target_and_rejects_invalid_inputs() {
+        let mut camera = SceneCamera::new();
+        camera.enter_follow(42);
+        assert!(!camera.frame_at([1.0; 3], [1.0; 3]));
+        assert!(!camera.frame_at([0.0; 3], [f32::NAN; 3]));
+        assert_eq!(camera.follow_target(), Some(42));
+        assert!(camera.frame_at([0.0; 3], [1.0, 1.0, 0.0]));
+        assert_eq!(camera.mode(), CameraMode::FreeRoam);
+        assert!((camera.forward()[0] - 1.0).abs() < 1e-6);
+        assert!((camera.pose().pitch - std::f32::consts::FRAC_PI_4).abs() < 1e-6);
+    }
 
     fn input(move_x: f32, move_forward: f32, move_vertical: f32) -> CameraInput {
         CameraInput {
