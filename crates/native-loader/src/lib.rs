@@ -106,6 +106,7 @@
 #![allow(unsafe_code)]
 
 pub mod abi;
+pub mod cargo;
 pub mod loader;
 pub mod scoring;
 

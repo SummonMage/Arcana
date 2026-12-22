@@ -311,31 +311,42 @@ fn asset_staging_covers_inspection_placement_and_rights_review() {
 // projects.
 // ---------------------------------------------------------------------------
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 #[test]
 fn native_workflow_diffs_builds_and_recovers() {
-    let mut workflow = arcana_studio::native_workflow::NativeWorkflow::new();
+    use arcana_studio::native_workflow::NativeWorkflow;
+    use native_fixture::{contents, project, ORIGINAL, SETTING_PATH};
 
-    // Source diff for a native change.
+    let root = project();
+    let original_tree = contents(root.path());
+    let mut workflow = NativeWorkflow::for_local_project(root.path()).expect("trusted fixture");
     let diff = SourceDiff::from_files(vec![(
-        "src/car.rs".to_string(),
-        "fn drive() {}".to_string(),
-        "fn drive() { accelerate() }".to_string(),
+        SETTING_PATH.to_string(),
+        ORIGINAL.to_string(),
+        "pub const INITIAL: u8 = 42;\n".to_string(),
     )]);
     let change = NativeChange::new("car-tune", diff);
-    workflow
+    let shown = workflow
         .propose_native_change(change)
         .expect("propose change");
+    assert!(shown.render().contains("+pub const INITIAL: u8 = 42;"));
 
-    // Build/test in the trusted workflow (the change must be approved first),
-    // then diagnostics, then a reload or restart path.
     workflow.approve().expect("approve change");
     let build = workflow.build_and_test().expect("build and test");
-    let _ = build.ok;
-    let _ = workflow.surface_diagnostics().expect("diagnostics");
-    workflow
-        .reload()
-        .or_else(|_| workflow.restart())
-        .expect("recover");
+    assert!(build.ok, "{:?}", build.diagnostics);
+    assert_eq!(
+        workflow.surface_diagnostics().expect("diagnostics"),
+        build.diagnostics
+    );
+    workflow.reload().expect("load revision");
+    let active = workflow.last_known_good().expect("active revision");
+    assert_eq!(Some(active), build.artifact.as_ref());
+    assert!(active.path.is_file());
+    assert!(!active.path.starts_with(root.path()));
+    assert!(!workflow.save_contains_artifacts());
+    assert_eq!(contents(root.path()), original_tree, "source tree changed");
 }
 
 // ---------------------------------------------------------------------------

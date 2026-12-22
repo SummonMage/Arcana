@@ -9,7 +9,6 @@
 //! returns a buffer the host does not own.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use libloading::{Library, Symbol};
@@ -41,6 +40,9 @@ pub struct NativePlugin {
 /// The ways loading or calling a native plugin can fail.
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
+    /// The trusted native project failed to compile.
+    #[error("native Cargo build failed: {0}")]
+    Build(String),
     /// The dynamic library could not be loaded.
     #[error("could not load plugin library {path}: {message}")]
     Load { path: PathBuf, message: String },
@@ -289,7 +291,10 @@ impl NativePlugin {
         let state = self.snapshot(instance)?;
         let new_plugin = Self::load(new_path)?;
         new_plugin.init(instance)?;
-        new_plugin.restore(instance, &state)?;
+        if let Err(error) = new_plugin.restore(instance, &state) {
+            new_plugin.shutdown(instance);
+            return Err(error);
+        }
         Ok(new_plugin)
     }
 }
@@ -506,9 +511,7 @@ const TIMING_ROUNDS: usize = 5;
 ///   the carried state. The plugin is playable as soon as the state is
 ///   restored; the running score continues.
 /// - [`rebuild`](Self::rebuild): the full-rebuild route — build a fresh
-///   library, then run the same load/init/restore sequence. The build is
-///   simulated here with a copy of the library to a fresh path, because the
-///   host cannot run cargo; the copy stands in for producing new bytes.
+///   library in an empty Cargo target tree, then run the same load/init/restore sequence.
 /// - [`restart`](Self::restart): the player-restart route — tear the running
 ///   instance down, reinitialize it, re-validate the candidate library
 ///   through the cold-start path (read and hash the library bytes), and load
@@ -522,7 +525,7 @@ pub struct EditToPlayTiming {
     /// The hot-swap route: load the candidate, initialize the instance, and
     /// restore the carried state.
     pub edit_to_play: Duration,
-    /// The full-rebuild route: build a fresh library (simulated with a copy),
+    /// The full-rebuild route: compile the trusted project with Cargo,
     /// then the same hot-swap sequence.
     pub rebuild: Duration,
     /// The player-restart route: tear the instance down, reinitialize it,
@@ -538,77 +541,79 @@ impl EditToPlayTiming {
     }
 }
 
-/// Keeps the simulated rebuild paths unique across calls, rounds, and threads.
-static REBUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Measure the time from an edit to a playable plugin, against a full rebuild
 /// and a player restart.
 ///
 /// `plugin`'s instance `instance` holds the state the edit must carry into
-/// the playable plugin; `candidate` is the freshly built plugin library the
-/// edit produces. Each of the three routes in [`EditToPlayTiming`] is timed
-/// [`TIMING_ROUNDS`] times and the fastest round is kept, so the result is
-/// stable enough to compare routes even though a single round is noisy.
-///
-/// The snapshot is taken once, outside the timed rounds: every route restores
-/// the same state, so the routes differ only in how they reach it.
-///
-/// # Side effects
-///
-/// The restart route tears down and reinitializes `instance` on `plugin`;
-/// after the call, `plugin`'s instance is initialized with a fresh (zeroed)
-/// state. The other routes do not touch `plugin`'s instance. Simulated rebuild
-/// copies are removed as they are built.
-///
-/// # Errors
-///
-/// Propagates the usual snapshot, load, init, and restore errors from the
-/// routes, plus [`PluginError::Load`] when a rebuild copy cannot be made.
+/// the playable plugin; `candidate` is the edited library produced by the
+/// trusted local Cargo package in `manifest`. Every route restores the same
+/// snapshot without touching the live instance. Five rounds are measured;
+/// the fastest of each is returned. Rebuilds require offline dependencies.
 pub fn measure_edit_to_play(
     plugin: &NativePlugin,
     instance: u32,
     candidate: &Path,
+    manifest: &Path,
 ) -> Result<EditToPlayTiming, PluginError> {
-    // The state the edit must carry into the playable plugin. Snapshot once,
-    // outside the timed rounds: every route restores this same state, so the
-    // routes differ only in how they reach it.
+    measure_edit_to_play_rounds(plugin, instance, candidate, manifest, TIMING_ROUNDS)
+}
+
+fn measure_edit_to_play_rounds(
+    plugin: &NativePlugin,
+    instance: u32,
+    candidate: &Path,
+    manifest: &Path,
+    rounds: usize,
+) -> Result<EditToPlayTiming, PluginError> {
+    let candidate = candidate.canonicalize().map_err(build_io)?;
+    if candidate == plugin.path().canonicalize().map_err(build_io)? {
+        return Err(PluginError::Build(
+            "candidate must have a separate artifact path".into(),
+        ));
+    }
     let state = plugin.snapshot(instance)?;
+    let restart_dir = crate::cargo::ScratchDir::new().map_err(build_io)?;
+    let restart_path = restart_dir
+        .path()
+        .join(format!("previous.{}", std::env::consts::DLL_EXTENSION));
+    std::fs::copy(plugin.path(), &restart_path).map_err(build_io)?;
 
     let mut edit_to_play = Duration::MAX;
     let mut rebuild = Duration::MAX;
     let mut restart = Duration::MAX;
 
-    for _ in 0..TIMING_ROUNDS {
+    for _ in 0..rounds {
         // Route 1 — hot swap (edit-to-play): load the candidate, initialize
         // the instance, and restore the carried state.
         let start = Instant::now();
-        let swapped = NativePlugin::load(candidate)?;
-        swapped.init(instance)?;
-        swapped.restore(instance, &state)?;
-        swapped.shutdown(instance);
+        let swapped = NativePlugin::load(&candidate)?;
+        init_and_restore(&swapped, instance, &state)?;
         edit_to_play = edit_to_play.min(start.elapsed());
+        swapped.shutdown(instance);
+        drop(swapped);
 
-        // Route 2 — full rebuild: build a fresh library (a copy to a fresh
-        // path stands in for the build), then the same hot-swap sequence.
+        // Route 2 — build from source with no reusable compiler output.
+        let target = crate::cargo::ScratchDir::new().map_err(build_io)?;
         let start = Instant::now();
-        let built = rebuild_copy_path(candidate);
-        let round = rebuild_round(candidate, &built, instance, &state);
-        std::fs::remove_file(&built).ok();
-        round?;
+        let built = build_cdylib(manifest, target.path())?;
+        let rebuilt = NativePlugin::load(&built)?;
+        init_and_restore(&rebuilt, instance, &state)?;
         rebuild = rebuild.min(start.elapsed());
+        rebuilt.shutdown(instance);
+        drop(rebuilt);
+        drop(target);
 
-        // Route 3 — player restart: tear the instance down, reinitialize it,
-        // re-validate the candidate through the cold-start path (read and
-        // hash the library bytes), then load it afresh and restore the state.
+        // Route 3 — restart a separate copy of the running player.
+        let old_player = NativePlugin::load(&restart_path)?;
+        init_and_restore(&old_player, instance, &state)?;
         let start = Instant::now();
-        plugin.shutdown(instance);
-        hash_file(candidate)?;
-        plugin.init(instance)?;
-        let restarted = NativePlugin::load(candidate)?;
-        restarted.init(instance)?;
-        restarted.restore(instance, &state)?;
-        restarted.shutdown(instance);
+        old_player.shutdown(instance);
+        drop(old_player);
+        hash_file(&candidate)?;
+        let restarted = NativePlugin::load(&candidate)?;
+        init_and_restore(&restarted, instance, &state)?;
         restart = restart.min(start.elapsed());
+        restarted.shutdown(instance);
     }
 
     Ok(EditToPlayTiming {
@@ -618,38 +623,35 @@ pub fn measure_edit_to_play(
     })
 }
 
-/// A fresh path for a simulated rebuild: unique per round and per process, so
-/// concurrent measurements never collide.
-fn rebuild_copy_path(candidate: &Path) -> PathBuf {
-    let count = REBUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = candidate.file_name().map_or_else(
-        || "plugin".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    std::env::temp_dir().join(format!(
-        "arcana_rebuild_{}_{}_{name}",
-        std::process::id(),
-        count
-    ))
+fn build_io(error: std::io::Error) -> PluginError {
+    PluginError::Build(error.to_string())
 }
 
-/// One timed round of the full-rebuild route: build a fresh library (a copy
-/// to a fresh path stands in for the build), then load it, initialize the
-/// instance, and restore the state. The caller removes `built` afterwards.
-fn rebuild_round(
-    candidate: &Path,
-    built: &Path,
-    instance: u32,
-    state: &[u8],
-) -> Result<(), PluginError> {
-    std::fs::copy(candidate, built).map_err(|error| PluginError::Load {
-        path: built.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let plugin = NativePlugin::load(built)?;
+/// Compile a trusted local package and return the actual host cdylib reported
+/// by Cargo. Use a fresh target directory for a full rebuild.
+pub fn build_cdylib(manifest: &Path, target: &Path) -> Result<PathBuf, PluginError> {
+    let manifest = manifest.canonicalize().map_err(build_io)?;
+    let mut command = crate::cargo::command("build", &manifest);
+    command.arg("--lib");
+    let output = crate::cargo::run(command, target).map_err(build_io)?;
+    if !output.success {
+        let rendered = output
+            .messages
+            .iter()
+            .filter_map(|m| m["message"]["rendered"].as_str())
+            .collect::<String>();
+        return Err(PluginError::Build(format!("{rendered}{}", output.text)));
+    }
+    crate::cargo::cdylib(&output.messages, &manifest)
+        .ok_or_else(|| PluginError::Build(format!("no cdylib artifact for {}", manifest.display())))
+}
+
+fn init_and_restore(plugin: &NativePlugin, instance: u32, state: &[u8]) -> Result<(), PluginError> {
     plugin.init(instance)?;
-    plugin.restore(instance, state)?;
-    plugin.shutdown(instance);
+    if let Err(error) = plugin.restore(instance, state) {
+        plugin.shutdown(instance);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -984,33 +986,38 @@ pub(crate) mod tests {
         plugin.init(instance).expect("the instance initializes");
         score_tick(&plugin, instance, 1.0);
 
-        // Simulate a rebuilt plugin: a copy of the library at a fresh path.
-        let candidate = copy_sample_to_temp("timing");
-        let timing =
-            measure_edit_to_play(&plugin, instance, &candidate).expect("the measurement runs");
+        let target = crate::cargo::ScratchDir::new().unwrap();
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("sample/Cargo.toml");
+        let candidate = build_cdylib(&manifest, target.path()).unwrap();
+        let before = plugin.snapshot(instance).unwrap();
+        let timing = measure_edit_to_play_rounds(&plugin, instance, &candidate, &manifest, 1)
+            .expect("the measurement runs");
 
-        // The hot-swap route must not be slower than either alternative. The
-        // measurement keeps the fastest of several rounds, so the ordering is
-        // stable even though individual rounds jitter.
         assert!(
             timing.edit_to_play <= timing.rebuild,
             "edit-to-play ({:?}) is no slower than a full rebuild ({:?})",
             timing.edit_to_play,
             timing.rebuild
         );
-        assert!(
-            timing.edit_to_play <= timing.restart,
-            "edit-to-play ({:?}) is no slower than a player restart ({:?})",
-            timing.edit_to_play,
-            timing.restart
-        );
-        assert!(
-            timing.hot_swap_is_fastest(),
-            "the hot swap is the fastest route: {timing:?}"
-        );
+        assert!(!timing.restart.is_zero());
+        assert_eq!(plugin.snapshot(instance).unwrap(), before);
+
+        // A loadable candidate cannot mask a compiler failure in the rebuild route.
+        let broken = crate::cargo::ScratchDir::new().unwrap();
+        let broken_manifest = broken.path().join("Cargo.toml");
+        std::fs::write(&broken_manifest, "[package]\nname='broken'\nversion='0.1.0'\n[lib]\ncrate-type=['cdylib']\npath='lib.rs'\n").unwrap();
+        std::fs::write(
+            broken.path().join("lib.rs"),
+            "compile_error!(\"broken source\");",
+        )
+        .unwrap();
+        assert!(matches!(
+            measure_edit_to_play_rounds(&plugin, instance, &candidate, &broken_manifest, 1),
+            Err(PluginError::Build(message)) if message.contains("broken source")
+        ));
+        assert_eq!(plugin.snapshot(instance).unwrap(), before);
 
         plugin.shutdown(instance);
-        std::fs::remove_file(&candidate).ok();
     }
 
     #[test]

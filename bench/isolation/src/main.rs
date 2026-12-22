@@ -932,7 +932,45 @@ fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_native_edit_timing() -> Result<(), Box<dyn std::error::Error>> {
+    use arcana_native_loader::cargo::ScratchDir;
+    use arcana_native_loader::loader::{build_cdylib, measure_edit_to_play, NativePlugin};
+
+    let mut args = std::env::args_os().skip(2);
+    let (Some(baseline), Some(manifest), None) = (args.next(), args.next(), args.next()) else {
+        return Err(
+            "usage: --native-edit-to-play BASELINE_CDYLIB TRUSTED_EDITED_CARGO_TOML".into(),
+        );
+    };
+    let baseline = NativePlugin::load(baseline)?;
+    let candidate_target = ScratchDir::new()?;
+    let candidate = build_cdylib(manifest.as_ref(), candidate_target.path())?;
+    const INSTANCE: u32 = 1;
+    baseline.init(INSTANCE)?;
+    let result = measure_edit_to_play(&baseline, INSTANCE, &candidate, manifest.as_ref());
+    baseline.shutdown(INSTANCE);
+    let timing = result?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "edit_to_play_ns": timing.edit_to_play.as_nanos(),
+            "full_rebuild_to_play_ns": timing.rebuild.as_nanos(),
+            "restart_to_play_ns": timing.restart.as_nanos(),
+            "summary": "fastest per route; full rebuild uses a fresh Cargo target tree"
+        })
+    );
+    Ok(())
+}
+
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-edit-to-play"))
+    {
+        if let Err(error) = run_native_edit_timing() {
+            eprintln!("isolation-bench: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = Args::from_env();
     let result = if args.worker {
         run_worker(&args)
