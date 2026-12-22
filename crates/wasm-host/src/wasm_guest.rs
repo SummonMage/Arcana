@@ -18,6 +18,8 @@ pub const INPUT_BASE: usize = 1024 * 1024; // 1 MiB
 
 /// Name of the required guest export: the step entry point.
 pub const STEP_EXPORT: &str = "arcana_step";
+/// Optional guest-managed storage for the next step's input.
+pub const ALLOC_INPUT_EXPORT: &str = "arcana_alloc_input";
 /// Name of the required guest export: the linear memory.
 pub const MEMORY_EXPORT: &str = "memory";
 /// Import module the guest uses for host-provided hooks.
@@ -65,7 +67,20 @@ pub struct WasmGuest {
     store: Store<GuestState>,
     memory: Memory,
     step: Func,
+    alloc_input: Option<wasmtime::TypedFunc<i64, i64>>,
     max_memory_bytes: u64,
+    fuel_per_call: u64,
+}
+
+/// Telemetry from a successful Wasm step, excluding guest compilation.
+#[derive(Debug, Clone, Copy)]
+pub struct WasmStepMetrics {
+    /// Bytes written to guest memory, including the JSON envelope.
+    pub input_bytes: usize,
+    /// Bytes read directly from the guest's result buffer.
+    pub output_bytes: usize,
+    /// Wall time inside `arcana_step`, excluding host setup and result parsing.
+    pub execution_wall: std::time::Duration,
 }
 
 /// A builder for [`WasmGuest`] that sets the per-guest memory budget.
@@ -78,6 +93,7 @@ pub struct WasmGuest {
 #[derive(Debug, Clone)]
 pub struct WasmGuestBuilder {
     max_memory_bytes: u64,
+    fuel_per_call: u64,
 }
 
 impl Default for WasmGuestBuilder {
@@ -91,6 +107,7 @@ impl WasmGuestBuilder {
     pub fn new() -> Self {
         Self {
             max_memory_bytes: 64 * 1024 * 1024,
+            fuel_per_call: FUEL_PER_CALL,
         }
     }
 
@@ -101,12 +118,18 @@ impl WasmGuestBuilder {
         self
     }
 
+    /// Set an explicit instruction budget per call for a known workload.
+    pub fn fuel_per_call(mut self, fuel: u64) -> Self {
+        self.fuel_per_call = fuel;
+        self
+    }
+
     /// Load and instantiate a guest from a `.wasm` file on disk.
     pub fn load(self, path: impl AsRef<Path>) -> Result<WasmGuest, GuestError> {
         let engine = engine()?;
         let module = Module::from_file(&engine, path.as_ref())
             .map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
-        WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
+        WasmGuest::from_module(&engine, &module, self.max_memory_bytes, self.fuel_per_call)
     }
 
     /// Load and instantiate a guest from in-memory wasm bytes.
@@ -114,7 +137,7 @@ impl WasmGuestBuilder {
         let engine = engine()?;
         let module =
             Module::new(&engine, bytes).map_err(|e| GuestError::ModuleLoad(e.to_string()))?;
-        WasmGuest::from_module(&engine, &module, self.max_memory_bytes)
+        WasmGuest::from_module(&engine, &module, self.max_memory_bytes, self.fuel_per_call)
     }
 }
 
@@ -133,6 +156,7 @@ impl WasmGuest {
         engine: &Engine,
         module: &Module,
         max_memory_bytes: u64,
+        fuel_per_call: u64,
     ) -> Result<Self, GuestError> {
         let mut linker: Linker<GuestState> = Linker::new(engine);
         linker
@@ -180,7 +204,7 @@ impl WasmGuest {
         );
         store.limiter(|state| &mut state.limits);
         store
-            .set_fuel(FUEL_PER_CALL)
+            .set_fuel(fuel_per_call)
             .map_err(|e| GuestError::Instantiation(e.to_string()))?;
         let instance = linker
             .instantiate(&mut store, module)
@@ -191,17 +215,37 @@ impl WasmGuest {
         let step = instance
             .get_func(&mut store, STEP_EXPORT)
             .ok_or(GuestError::MissingExport(STEP_EXPORT))?;
+        let alloc_input = if instance
+            .get_export(&mut store, ALLOC_INPUT_EXPORT)
+            .is_some()
+        {
+            Some(
+                instance
+                    .get_typed_func(&mut store, ALLOC_INPUT_EXPORT)
+                    .map_err(|e| GuestError::Instantiation(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             store,
             memory,
             step,
+            alloc_input,
             max_memory_bytes,
+            fuel_per_call,
         })
     }
 
     /// The configured linear-memory budget in bytes (`u64::MAX` = unbounded).
     pub fn max_memory_bytes(&self) -> u64 {
         self.max_memory_bytes
+    }
+
+    /// Current logical linear-memory size, not process RSS or resident pages.
+    /// Wasm memories never shrink, so this also gives their peak logical size.
+    pub fn linear_memory_bytes(&self) -> u64 {
+        self.memory.size(&self.store) * PAGE_SIZE
     }
 
     /// Ensure guest linear memory is at least `needed` bytes, growing it if
@@ -246,8 +290,13 @@ impl WasmGuest {
     }
 }
 
-impl Guest for WasmGuest {
-    fn step(&mut self, snapshot_json: &str, events_json: &str) -> Result<Vec<Command>, GuestError> {
+impl WasmGuest {
+    /// Execute a step and measure the actual ABI payload and guest wall time.
+    pub fn step_measured(
+        &mut self,
+        snapshot_json: &str,
+        events_json: &str,
+    ) -> Result<(Vec<Command>, WasmStepMetrics), GuestError> {
         // Build the step input wrapper the guest expects:
         //   {"snapshot": <Snapshot json>, "events": [<Event json>, ...]}
         // Both inputs are already serialized JSON, so splicing them in is
@@ -258,25 +307,42 @@ impl Guest for WasmGuest {
         );
         let input_bytes = input.as_bytes();
 
-        self.ensure_memory(INPUT_BASE + input_bytes.len())?;
+        self.store
+            .set_fuel(self.fuel_per_call)
+            .map_err(|e| GuestError::Trap(e.to_string()))?;
+        let input_ptr = if let Some(alloc) = &self.alloc_input {
+            let ptr = alloc
+                .call(&mut self.store, input_bytes.len() as i64)
+                .map_err(|e| GuestError::Trap(e.to_string()))?;
+            usize::try_from(ptr)
+                .ok()
+                .filter(|ptr| *ptr != 0)
+                .ok_or_else(|| GuestError::MemoryAccess("guest input allocation failed".into()))?
+        } else {
+            self.ensure_memory(INPUT_BASE + input_bytes.len())?;
+            INPUT_BASE
+        };
         self.memory
-            .write(&mut self.store, INPUT_BASE, input_bytes)
+            .write(&mut self.store, input_ptr, input_bytes)
             .map_err(|e| GuestError::MemoryAccess(e.to_string()))?;
 
         let mut results = [Val::I64(0)];
-        self.store
-            .set_fuel(FUEL_PER_CALL)
-            .map_err(|e| GuestError::Trap(e.to_string()))?;
+        let execution_start = std::time::Instant::now();
         self.step
             .call(
                 &mut self.store,
                 &[
-                    Val::I64(INPUT_BASE as i64),
+                    Val::I64(input_ptr as i64),
                     Val::I64(input_bytes.len() as i64),
                 ],
                 &mut results,
             )
             .map_err(|e| GuestError::Trap(e.to_string()))?;
+        let mut metrics = WasmStepMetrics {
+            input_bytes: input_bytes.len(),
+            output_bytes: 0,
+            execution_wall: execution_start.elapsed(),
+        };
 
         // The guest may have grown its own linear memory during the step; if
         // it grew past the budget, that is excessive allocation.
@@ -292,12 +358,12 @@ impl Guest for WasmGuest {
             }
         };
         if packed == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), metrics));
         }
         let ptr = (packed >> 32) as usize;
         let len = (packed & 0xFFFF_FFFF) as usize;
         if ptr == 0 || len == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), metrics));
         }
         if len > MAX_RESULT_BYTES {
             return Err(GuestError::BadOutput("oversized guest result".into()));
@@ -310,7 +376,15 @@ impl Guest for WasmGuest {
             .ok_or_else(|| GuestError::MemoryAccess("result outside guest memory".into()))?;
         let commands: Vec<Command> =
             serde_json::from_slice(buf).map_err(|e| GuestError::BadJson(e.to_string()))?;
-        Ok(commands)
+        metrics.output_bytes = buf.len();
+        Ok((commands, metrics))
+    }
+}
+
+impl Guest for WasmGuest {
+    fn step(&mut self, snapshot_json: &str, events_json: &str) -> Result<Vec<Command>, GuestError> {
+        self.step_measured(snapshot_json, events_json)
+            .map(|(commands, _)| commands)
     }
 
     fn drain_log(&mut self) -> Vec<String> {

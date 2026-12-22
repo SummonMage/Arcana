@@ -7,7 +7,9 @@ description = "Arcana native-vs-WASM gameplay measurement harness (Phase 4)"
 
 [dependencies]
 arcana-gameplay-sdk.workspace = true
-arcana-wasm-host.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arcana-wasm-host.workspace = true
