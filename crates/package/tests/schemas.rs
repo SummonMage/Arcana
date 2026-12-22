@@ -95,6 +95,7 @@ fn emit_schema_samples() {
         format_version: version(),
         entry_scene: "scenes/main.scene.json".into(),
         guest_profile: GuestProfile::Native,
+        project_files: vec![],
         assets: vec![IncludedAsset {
             id: "vehicles/car".into(),
             path: "objects/sha256/4a5e6b1c".into(),

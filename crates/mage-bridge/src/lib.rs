@@ -155,7 +155,8 @@ impl ToolResponse {
 /// One typed change inside a [`ChangeProposal`].
 ///
 /// Changes are serialized with an internally tagged `"type"` field using
-/// camelCase variant names (`"addEntity"`, `"setComponent"`, `"removeEntity"`).
+/// camelCase variant names (`"addEntity"`, `"setComponent"`,
+/// `"removeComponent"`, `"removeEntity"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Change {
@@ -173,6 +174,13 @@ pub enum Change {
         entity: EntityId,
         /// The component to set.
         component: Component,
+    },
+    /// Remove an existing component from an existing entity.
+    RemoveComponent {
+        /// The target entity's stable id. Must exist in the scene.
+        entity: EntityId,
+        /// The exact kind of an existing component on the entity.
+        kind: String,
     },
     /// Remove an entity from the scene. The entity id must exist.
     RemoveEntity {
@@ -234,6 +242,9 @@ pub struct ProposalPreview {
     pub removed_entities: Vec<String>,
     /// `"entityId.componentKind"` for components added to surviving entities.
     pub added_components: Vec<String>,
+    /// `"entityId.componentKind"` for components removed from surviving entities.
+    #[serde(default)]
+    pub removed_components: Vec<String>,
     /// `"entityId.componentKind"` for components whose data would change on
     /// surviving entities.
     pub modified_components: Vec<String>,
@@ -612,11 +623,13 @@ impl BridgeSession {
                 "changes": [
                     { "type": "addEntity", "entity": "entity" },
                     { "type": "setComponent", "entity": "entity id", "component": "component" },
+                    { "type": "removeComponent", "entity": "entity id", "kind": "component kind" },
                     { "type": "removeEntity", "entity": "entity id" },
                 ],
                 "rules": [
                     "addEntity: the entity id must not already exist in the scene",
                     "setComponent: the entity id must exist; an existing component of the same kind is replaced",
+                    "removeComponent: the entity id and a component of the given kind on it must exist",
                     "removeEntity: the entity id must exist",
                     "applying requires base_revision to equal the session revision, else the proposal is stale",
                 ],
@@ -731,7 +744,9 @@ impl BridgeSession {
     /// Apply `changes` to a clone of `scene`, returning the result without
     /// touching the caller's scene. Errors describe the first change that does
     /// not fit.
-    fn simulate_changes(scene: &Scene, changes: &[Change]) -> Result<Scene, BridgeError> {
+    /// Evaluate an ordered change batch against an immutable scene snapshot.
+    /// The caller is responsible for revision checks and project validation.
+    pub fn simulate_changes(scene: &Scene, changes: &[Change]) -> Result<Scene, BridgeError> {
         let mut working = scene.clone();
         for change in changes {
             match change {
@@ -759,6 +774,26 @@ impl BridgeSession {
                         Some(existing) => existing.data = component.data.clone(),
                         None => target.components.push(component.clone()),
                     }
+                }
+                Change::RemoveComponent { entity, kind } => {
+                    let target = working
+                        .entities
+                        .iter_mut()
+                        .find(|e| &e.id == entity)
+                        .ok_or_else(|| BridgeError::InvalidProposal {
+                            reason: format!("entity '{}' not found", entity.0),
+                        })?;
+                    let index = target
+                        .components
+                        .iter()
+                        .position(|c| &c.kind == kind)
+                        .ok_or_else(|| BridgeError::InvalidProposal {
+                            reason: format!(
+                                "component '{kind}' not found on entity '{}'",
+                                entity.0
+                            ),
+                        })?;
+                    target.components.remove(index);
                 }
                 Change::RemoveEntity { entity } => {
                     let index = working
@@ -795,11 +830,17 @@ impl BridgeSession {
             .map(|e| e.id.0.clone())
             .collect();
         let mut added_components: Vec<String> = Vec::new();
+        let mut removed_components: Vec<String> = Vec::new();
         let mut modified_components: Vec<String> = Vec::new();
         for entity in &after.entities {
             let Some(before_entity) = before.entities.iter().find(|b| b.id == entity.id) else {
                 continue;
             };
+            for component in &before_entity.components {
+                if !entity.components.iter().any(|c| c.kind == component.kind) {
+                    removed_components.push(format!("{}.{}", entity.id.0, component.kind));
+                }
+            }
             for component in &entity.components {
                 match before_entity
                     .components
@@ -825,6 +866,12 @@ impl BridgeSession {
         if !added_components.is_empty() {
             parts.push(format!("add component {}", added_components.join(", ")));
         }
+        if !removed_components.is_empty() {
+            parts.push(format!(
+                "remove component {}",
+                removed_components.join(", ")
+            ));
+        }
         if !modified_components.is_empty() {
             parts.push(format!(
                 "modify component {}",
@@ -845,6 +892,7 @@ impl BridgeSession {
             added_entities,
             removed_entities,
             added_components,
+            removed_components,
             modified_components,
             summary,
         }
@@ -1186,6 +1234,12 @@ mod tests {
         // The change-proposal format and its rules are described too.
         assert!(schema["change_proposal"]["changes"].is_array());
         assert!(schema["change_proposal"]["rules"].is_array());
+        assert!(schema["change_proposal"]["changes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({
+                "type": "removeComponent", "entity": "entity id", "kind": "component kind"
+            })));
 
         // The schema is also reachable through the tool dispatch surface.
         let response = session.apply(&ToolRequest::new(TOOL_SCHEMA, json!({})));
@@ -1256,6 +1310,73 @@ mod tests {
         let text = serde_json::to_string(&proposal).unwrap();
         let back: ChangeProposal = serde_json::from_str(&text).unwrap();
         assert_eq!(back, proposal);
+    }
+
+    #[test]
+    fn remove_component_previews_applies_and_undoes() {
+        let mut session = session_with_car();
+        let entity = EntityId("car-1".into());
+        let mesh = Component {
+            kind: "Mesh".into(),
+            data: json!({ "asset": "car.glb" }),
+        };
+        session
+            .apply_proposal(ChangeProposal::new(
+                "mesh",
+                session.revision(),
+                vec![Change::SetComponent {
+                    entity: entity.clone(),
+                    component: mesh.clone(),
+                }],
+            ))
+            .unwrap();
+        let scene_before = session.current_scene_json();
+        let revision = session.revision();
+        let wire = json!({ "type": "removeComponent", "entity": "car-1", "kind": "Transform" });
+        let remove: Change = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&remove).unwrap(), wire);
+        let proposal = ChangeProposal::new("remove-transform", revision, vec![remove]);
+
+        let preview = session.propose_change(proposal.clone()).unwrap();
+        assert_eq!(preview.removed_components, ["car-1.Transform"]);
+        assert_eq!(
+            preview.summary,
+            "proposal remove-transform: remove component car-1.Transform"
+        );
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.undo_depth(), 1);
+
+        assert_eq!(session.apply_proposal(proposal).unwrap(), preview);
+        let remaining = &session.scene().unwrap().entities[0];
+        assert_eq!(remaining.id, entity);
+        assert_eq!(remaining.components, [mesh]);
+        session.undo_last().unwrap();
+        assert_eq!(session.current_scene_json(), scene_before);
+    }
+
+    #[test]
+    fn removing_a_missing_component_does_not_commit_earlier_changes() {
+        let mut session = session_with_car();
+        let scene_before = session.current_scene_json();
+        let revision = session.revision();
+        let remove = Change::RemoveComponent {
+            entity: EntityId("car-1".into()),
+            kind: "Transform".into(),
+        };
+        let proposal = ChangeProposal::new("remove-twice", revision, vec![remove.clone(), remove]);
+        let check_error = |error| match error {
+            BridgeError::InvalidProposal { reason } => {
+                assert_eq!(reason, "component 'Transform' not found on entity 'car-1'");
+            }
+            other => panic!("expected invalid proposal, got {other:?}"),
+        };
+
+        check_error(session.propose_change(proposal.clone()).unwrap_err());
+        check_error(session.apply_proposal(proposal).unwrap_err());
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.undo_depth(), 0);
     }
 
     #[test]

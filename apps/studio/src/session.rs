@@ -12,8 +12,8 @@
 //! [`EditHistory`]. [`StudioSession::review`] computes affected objects,
 //! compilation needs and the export verdict *without* mutating the scene;
 //! [`StudioSession::apply`] reviews, then applies, then records the edit.
-//! Undo/redo drive the bridge's scene snapshots and the edit history together,
-//! and a redo re-applies the stored change at the current revision.
+//! Undo/redo drive the bridge's scene snapshots, optional race, and edit history
+//! together, and a redo re-applies the stored change at the current revision.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -25,9 +25,10 @@ use arcana_mage_bridge::{
     TOOL_SET_SCENE,
 };
 use arcana_project::{
-    load_project, project_file, validate_race, validate_scene, ProjectError, Race, Scene,
-    MAIN_SCENE,
+    load_project, project_file, validate_race, validate_scene, Manifest, ProjectError, Race, Scene,
+    MAIN_SCENE, PROJECT_MANIFEST, RACE_FILE,
 };
+use arcana_storage::{validate_asset_inventory, AssetRecord};
 use serde_json::{json, Value};
 
 use crate::edit_history::{Edit, EditHistory, EditSource};
@@ -46,26 +47,38 @@ pub enum StudioError {
     /// or [`StudioSession::set_scene`].
     #[error("no scene; set a scene before reviewing or applying proposals")]
     NoScene,
-    /// A candidate scene fails project validation.
-    #[error("invalid scene: {0}")]
+    /// A candidate scene and race fail project validation.
+    #[error("invalid project: {0}")]
     Validation(String),
+    /// Tracked asset metadata could not be safely read or validated.
+    #[error("invalid asset inventory: {0}")]
+    Assets(String),
     /// The session is not attached to a project on disk.
     #[error("no project path; open a project before saving")]
     NoProject,
-    /// The scene on disk no longer matches the one opened or last saved.
-    #[error("scene changed on disk; reopen the project before saving")]
+    /// The scene, race or entry-scene selection changed on disk.
+    #[error("project changed on disk; reopen it before saving")]
     DiskConflict,
     /// Writing the project reached an operating system error.
-    #[error("scene I/O failed: {0}")]
+    #[error("project I/O failed: {0}")]
     Io(#[from] io::Error),
+    /// Both a save and its rollback failed; the original scene backup is retained.
+    #[error("save failed ({write}); rollback failed ({rollback}); original scene: {backup}")]
+    Rollback {
+        write: io::Error,
+        rollback: io::Error,
+        backup: PathBuf,
+    },
 }
 
 #[derive(Debug)]
 struct ProjectScene {
     root: PathBuf,
+    name: String,
     relative_path: String,
-    disk_contents: String,
-    race: Option<Race>,
+    disk_scene: String,
+    disk_race: Option<String>,
+    assets: Vec<AssetRecord>,
 }
 
 /// A change recorded by [`StudioSession::apply`], kept so a redo can re-apply
@@ -73,8 +86,8 @@ struct ProjectScene {
 #[derive(Debug)]
 struct AppliedChange {
     proposal: ChangeProposal,
-    source: EditSource,
-    summary: String,
+    race_before: Option<Race>,
+    race_after: Option<Race>,
 }
 
 /// The outcome of [`StudioSession::apply`]: the pre-apply review (affected
@@ -98,6 +111,7 @@ pub struct ApplyReport {
 #[derive(Debug, Default)]
 pub struct StudioSession {
     bridge: BridgeSession,
+    race: Option<Race>,
     history: EditHistory,
     project: Option<ProjectScene>,
     /// Applied changes, in order. The bridge's undo stack restores scene
@@ -124,13 +138,41 @@ impl StudioSession {
     pub fn from_project(project_dir: &Path) -> Result<Self, StudioError> {
         let root = project_dir.canonicalize()?;
         let project = load_project(&root)?;
-        let disk_contents = fs::read_to_string(&project.scene_path)?;
-        if Scene::from_json(&disk_contents)? != project.scene {
+        if !project.errors.is_empty() {
+            return Err(StudioError::Validation(project.errors.join("; ")));
+        }
+        let disk_scene = fs::read_to_string(&project.scene_path)?;
+        let disk_race = read_optional_text(&project_file(&root, RACE_FILE)?)?;
+        if Scene::from_json(&disk_scene)? != project.scene
+            || disk_race.as_deref().map(Race::from_json).transpose()? != project.race
+        {
             return Err(StudioError::DiskConflict);
         }
+        let mut session = Self::from_scene(&project.scene)?;
+        let relative_path = if project.manifest.entry_scene.trim().is_empty() {
+            MAIN_SCENE.to_string()
+        } else {
+            project.manifest.entry_scene
+        };
+        let assets = read_asset_inventory(&root)?;
+        session.race = project.race;
+        session.project = Some(ProjectScene {
+            root,
+            name: project.manifest.project.0,
+            relative_path,
+            disk_scene,
+            disk_race,
+            assets,
+        });
+        Ok(session)
+    }
+
+    /// Seed an untitled session with a scene, without adding undo history.
+    pub fn from_scene(scene: &Scene) -> Result<Self, StudioError> {
+        validate_candidate(scene, None)?;
         let mut session = Self::new();
-        session.set_scene(&project.scene.name)?;
-        for entity in &project.scene.entities {
+        session.set_scene(&scene.name)?;
+        for entity in &scene.entities {
             let components: Vec<Value> = entity
                 .components
                 .iter()
@@ -145,25 +187,15 @@ impl StudioSession {
                 .bridge
                 .try_apply(&ToolRequest::new(TOOL_ADD_ENTITY, args))?;
         }
-        let relative_path = if project.manifest.entry_scene.trim().is_empty() {
-            MAIN_SCENE.to_string()
-        } else {
-            project.manifest.entry_scene
-        };
-        session.project = Some(ProjectScene {
-            root,
-            relative_path,
-            disk_contents,
-            race: project.race,
-        });
         Ok(session)
     }
 
     /// Create an empty scene with the given name (bridge tool, no undo
-    /// snapshot), replacing any current scene and discarding its edit history.
+    /// snapshot), replacing any current scene and clearing its race and history.
     pub fn set_scene(&mut self, name: &str) -> Result<u64, StudioError> {
         self.bridge
             .try_apply(&ToolRequest::new(TOOL_SET_SCENE, json!({ "name": name })))?;
+        self.race = None;
         self.history.clear();
         self.applied.clear();
         self.redoable.clear();
@@ -178,6 +210,40 @@ impl StudioSession {
     /// The current scene, if one has been set.
     pub fn scene(&self) -> Option<&Scene> {
         self.bridge.scene()
+    }
+
+    /// The manifest's project name, or no name for an untitled scene.
+    pub fn project_name(&self) -> Option<&str> {
+        self.project.as_ref().map(|project| project.name.as_str())
+    }
+
+    /// Absolute path of the open scene document, when backed by a project.
+    pub fn scene_path(&self) -> Option<std::path::PathBuf> {
+        self.project
+            .as_ref()
+            .map(|project| project.root.join(&project.relative_path))
+    }
+
+    /// The current race, including unsaved changes.
+    pub fn race(&self) -> Option<&Race> {
+        self.race.as_ref()
+    }
+
+    /// Read the scene a fresh proposal would produce, without applying it.
+    pub fn candidate_scene(&self, proposal: &ChangeProposal) -> Result<Scene, StudioError> {
+        Ok(self.bridge.candidate_scene(proposal)?)
+    }
+
+    /// Tracked asset metadata, ordered by stable asset ID.
+    pub fn assets(&self) -> &[AssetRecord] {
+        self.project.as_ref().map_or(&[], |project| &project.assets)
+    }
+
+    /// Refresh the browser after tracked records are imported or edited on disk.
+    pub fn refresh_assets(&mut self) -> Result<(), StudioError> {
+        let project = self.project.as_mut().ok_or(StudioError::NoProject)?;
+        project.assets = read_asset_inventory(&project.root)?;
+        Ok(())
     }
 
     /// The single edit history (manual and generated changes together).
@@ -200,34 +266,99 @@ impl StudioSession {
 
     /// Return the typed pre-commit diff and validate the resulting project scene.
     pub fn preview(&self, proposal: ChangeProposal) -> Result<ProposalPreview, StudioError> {
-        self.validate_candidate(&self.bridge.candidate_scene(&proposal)?)?;
-        Ok(self.bridge.propose_change(proposal)?)
+        self.preview_with_race(proposal, None)
     }
 
-    fn validate_candidate(&self, scene: &Scene) -> Result<(), StudioError> {
-        validate_candidate(scene, self.project.as_ref().and_then(|p| p.race.as_ref()))
+    /// Validate and preview both parts without changing memory or disk.
+    /// An empty scene proposal is valid for race-only edits. Dropping the
+    /// proposal and race update discards the preview without a session change.
+    pub fn preview_with_race(
+        &self,
+        proposal: ChangeProposal,
+        race_update: Option<Option<Race>>,
+    ) -> Result<ProposalPreview, StudioError> {
+        let scene = self.bridge.candidate_scene(&proposal)?;
+        let race = race_update.as_ref().unwrap_or(&self.race);
+        validate_candidate(&scene, race.as_ref())?;
+        let mut preview = self.bridge.propose_change(proposal)?;
+        describe_race_change(&mut preview, &self.race, race);
+        Ok(preview)
     }
 
-    /// Save the validated entry scene using a synced, same-directory replacement.
-    /// Refuse to overwrite an external edit to the entry scene.
+    /// Save the validated scene and race using synced, same-directory staging.
+    /// Refuse external edits to either file or a different manifest entry scene.
+    ///
+    /// Each replacement is atomic, but the pair isn't a filesystem transaction:
+    /// concurrent readers can see a mixed pair, and an interruption or crash
+    /// between updates can leave a mixed pair or staging files. Conflict checks
+    /// are optimistic; external writers aren't locked out after a check.
     pub fn save(&mut self) -> Result<(), StudioError> {
         let project = self.project.as_mut().ok_or(StudioError::NoProject)?;
         let scene = self.bridge.scene().ok_or(StudioError::NoScene)?;
-        let path = project_file(&project.root, &project.relative_path)?;
-        if fs::read_to_string(&path)? != project.disk_contents {
-            return Err(StudioError::DiskConflict);
+        let (scene_path, race_path) = project.check_disk()?;
+        validate_candidate(scene, self.race.as_ref())?;
+
+        let scene_contents = if &Scene::from_json(&project.disk_scene)? == scene {
+            None
+        } else {
+            Some(scene.to_json()? + "\n")
+        };
+        let disk_race = project
+            .disk_race
+            .as_deref()
+            .map(Race::from_json)
+            .transpose()?;
+        let race_contents = if disk_race == self.race {
+            None
+        } else {
+            Some(
+                self.race
+                    .as_ref()
+                    .map(|race| race.to_json().map(|json| json + "\n"))
+                    .transpose()?,
+            )
+        };
+
+        let mut scene_write = scene_contents
+            .as_deref()
+            .map(|contents| StagedFile::new(&scene_path, Some(&project.disk_scene), contents))
+            .transpose()?;
+        let mut race_write = race_contents
+            .as_ref()
+            .map(|contents| {
+                contents
+                    .as_deref()
+                    .map_or(Ok(RaceWrite::Remove), |contents| {
+                        StagedFile::new(&race_path, project.disk_race.as_deref(), contents)
+                            .map(RaceWrite::Replace)
+                    })
+            })
+            .transpose()?;
+        let mut scene_backup = if scene_write.is_some() && race_write.is_some() {
+            Some(StagedFile::new(
+                &scene_path,
+                Some(&project.disk_scene),
+                &project.disk_scene,
+            )?)
+        } else {
+            None
+        };
+
+        // Stage both serialized files (and rollback) before affecting either live path.
+        project.check_disk()?;
+        commit_files(
+            &scene_path,
+            &race_path,
+            scene_write.as_mut(),
+            race_write.as_mut(),
+            scene_backup.as_mut(),
+        )?;
+        if let Some(contents) = scene_contents {
+            project.disk_scene = contents;
         }
-        let latest = load_project(&project.root)?;
-        if latest.scene_path != path {
-            return Err(StudioError::DiskConflict);
+        if let Some(contents) = race_contents {
+            project.disk_race = contents;
         }
-        validate_candidate(scene, latest.race.as_ref())?;
-        let contents = scene.to_json()? + "\n";
-        if contents != project.disk_contents {
-            write_scene(&path, &project.disk_contents, &contents)?;
-            project.disk_contents = contents;
-        }
-        project.race = latest.race;
         Ok(())
     }
 
@@ -243,15 +374,33 @@ impl StudioSession {
         proposal: ChangeProposal,
         source: EditSource,
     ) -> Result<ApplyReport, StudioError> {
+        self.apply_with_race(proposal, source, None)
+    }
+
+    /// Apply a scene proposal and an optional race update as one edit.
+    /// `None` leaves the race unchanged, `Some(None)` removes it and
+    /// `Some(Some(race))` sets it.
+    pub fn apply_with_race(
+        &mut self,
+        proposal: ChangeProposal,
+        source: EditSource,
+        race_update: Option<Option<Race>>,
+    ) -> Result<ApplyReport, StudioError> {
         let scene = self.bridge.scene().ok_or(StudioError::NoScene)?;
-
-        // Review before applying (box 674): affected objects, compile
-        // requirements and export compatibility, all before the scene moves.
-        let review = ProposalReview::preview(&proposal, scene);
-
-        // Validate, mutate, bump the revision, push the undo snapshot.
-        self.validate_candidate(&self.bridge.candidate_scene(&proposal)?)?;
-        let preview = self.bridge.apply_proposal(proposal.clone())?;
+        let mut review = ProposalReview::preview(&proposal, scene);
+        let race_after = race_update.unwrap_or_else(|| self.race.clone());
+        validate_candidate(
+            &self.bridge.candidate_scene(&proposal)?,
+            race_after.as_ref(),
+        )?;
+        if race_after != self.race {
+            review.affected_objects.push(RACE_FILE.to_owned());
+            review.affected_objects.sort();
+            review.affected_objects.dedup();
+        }
+        let mut preview = self.bridge.apply_proposal(proposal.clone())?;
+        describe_race_change(&mut preview, &self.race, &race_after);
+        let race_before = std::mem::replace(&mut self.race, race_after.clone());
 
         // Record in the single edit history.
         let edit = self.history.push(
@@ -263,8 +412,8 @@ impl StudioSession {
         let revision = self.bridge.revision();
         self.applied.push(AppliedChange {
             proposal,
-            source,
-            summary: preview.summary,
+            race_before,
+            race_after,
         });
         self.redoable.clear();
 
@@ -275,9 +424,8 @@ impl StudioSession {
         })
     }
 
-    /// Undo the most recent applied change: restores the scene snapshot and
-    /// pops the edit history together. Returns `None` when nothing was
-    /// applied.
+    /// Undo the most recent applied change: restore the scene and race
+    /// together, and pop the edit history. Returns `None` when nothing was applied.
     pub fn undo(&mut self) -> Result<Option<Edit>, StudioError> {
         if self.applied.is_empty() {
             return Ok(None);
@@ -286,6 +434,7 @@ impl StudioSession {
         // are already empty, so this cannot desync them.
         self.bridge.undo_last()?;
         let change = self.applied.pop().expect("checked non-empty");
+        self.race = change.race_before.clone();
         let edit = self.history.undo();
         self.redoable.push(change);
         Ok(edit)
@@ -303,23 +452,93 @@ impl StudioSession {
             self.bridge.revision(),
             change.proposal.changes.clone(),
         );
-        self.validate_candidate(&self.bridge.candidate_scene(&proposal)?)?;
+        validate_candidate(
+            &self.bridge.candidate_scene(&proposal)?,
+            change.race_after.as_ref(),
+        )?;
         self.bridge.apply_proposal(proposal.clone())?;
         let change = self.redoable.pop().expect("checked non-empty");
+        self.race = change.race_after.clone();
         let edit = self.history.redo();
-        self.applied.push(AppliedChange {
-            proposal,
-            source: change.source,
-            summary: change.summary,
-        });
+        self.applied.push(AppliedChange { proposal, ..change });
         Ok(edit)
     }
 }
 
-fn validate_candidate(scene: &Scene, race: Option<&Race>) -> Result<(), StudioError> {
+fn describe_race_change(
+    preview: &mut ProposalPreview,
+    before: &Option<Race>,
+    after: &Option<Race>,
+) {
+    if before != after {
+        let action = match (before, after) {
+            (None, Some(_)) => "add",
+            (Some(_), Some(_)) => "update",
+            (Some(_), None) => "remove",
+            (None, None) => unreachable!("checked for a difference"),
+        };
+        preview.summary.push_str(&format!("; {action} {RACE_FILE}"));
+    }
+}
+
+fn read_asset_inventory(project_root: &Path) -> Result<Vec<AssetRecord>, StudioError> {
+    let asset_root = project_root.join("assets");
+    match fs::symlink_metadata(&asset_root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(StudioError::Assets(format!(
+                "{} is not an asset directory",
+                asset_root.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let mut directories = vec![asset_root];
+    let mut assets: Vec<AssetRecord> = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                directories.push(entry.path());
+            } else if entry.file_name().to_string_lossy().ends_with(".asset.json") {
+                let path = entry.path();
+                if !kind.is_file() {
+                    return Err(StudioError::Assets(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                }
+                let contents = fs::read_to_string(&path)?;
+                assets
+                    .push(serde_json::from_str(&contents).map_err(|err| {
+                        StudioError::Assets(format!("{}: {err}", path.display()))
+                    })?);
+            }
+        }
+    }
+    assets.sort_by(|a, b| a.id.cmp(&b.id));
+    validate_asset_inventory(&assets).map_err(|err| StudioError::Assets(err.to_string()))?;
+    Ok(assets)
+}
+
+/// Validate an in-memory scene and race without modifying the project.
+pub fn validate_candidate(scene: &Scene, race: Option<&Race>) -> Result<(), StudioError> {
     let mut issues = validate_scene(scene).issues;
     if let Some(race) = race {
         issues.extend(validate_race(race, scene).issues);
+        if scene
+            .entities
+            .iter()
+            .any(|entity| arcana_project::PlayerController::from_entity(entity).is_some())
+            && arcana_runtime::race::resolve_checkpoint_positions(race, scene).len()
+                != race.checkpoints.len()
+        {
+            return Err(StudioError::Validation(
+                "Each walking race checkpoint needs a valid Transform".into(),
+            ));
+        }
     }
     if issues.is_empty() {
         Ok(())
@@ -337,34 +556,117 @@ fn validate_candidate(scene: &Scene, race: Option<&Race>) -> Result<(), StudioEr
     }
 }
 
-fn write_scene(path: &Path, original: &str, contents: &str) -> Result<(), StudioError> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().expect("project_file returned a child path");
-    let permissions = fs::metadata(path)?.permissions();
-    let (mut file, temp) = loop {
-        let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(".arcana-scene-{}-{nonce}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => break (file, temp),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let result = (|| {
-        file.set_permissions(permissions)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        if fs::symlink_metadata(path)?.is_symlink() || fs::read_to_string(path)? != original {
+fn read_optional_text(path: &Path) -> Result<Option<String>, StudioError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(Some(fs::read_to_string(path)?)),
+        Ok(_) => Err(StudioError::DiskConflict),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl ProjectScene {
+    fn check_disk(&self) -> Result<(PathBuf, PathBuf), StudioError> {
+        let manifest = project_file(&self.root, PROJECT_MANIFEST)?;
+        let manifest = Manifest::from_toml(&fs::read_to_string(manifest)?)?;
+        let relative = if manifest.entry_scene.trim().is_empty() {
+            MAIN_SCENE
+        } else {
+            &manifest.entry_scene
+        };
+        if relative != self.relative_path {
             return Err(StudioError::DiskConflict);
         }
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
+        let scene = project_file(&self.root, relative)?;
+        let race = project_file(&self.root, RACE_FILE)?;
+        if scene == race
+            || read_optional_text(&scene)?.as_deref() != Some(&self.disk_scene)
+            || read_optional_text(&race)? != self.disk_race
+        {
+            return Err(StudioError::DiskConflict);
+        }
+        Ok((scene, race))
     }
-    result
+}
+
+struct StagedFile(Option<PathBuf>);
+
+impl StagedFile {
+    fn new(path: &Path, original: Option<&str>, contents: &str) -> Result<Self, StudioError> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        let parent = path.parent().expect("project_file returned a child path");
+        let (mut file, staged) = loop {
+            let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".arcana-edit-{}-{nonce}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (file, Self(Some(temp))),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let result = (|| -> io::Result<()> {
+            if original.is_some() {
+                file.set_permissions(fs::metadata(path)?.permissions())?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })();
+        drop(file);
+        result?;
+        Ok(staged)
+    }
+
+    fn replace(&mut self, destination: &Path) -> io::Result<()> {
+        fs::rename(
+            self.0.as_ref().expect("staged file already used"),
+            destination,
+        )?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+enum RaceWrite {
+    Remove,
+    Replace(StagedFile),
+}
+
+fn commit_files(
+    scene_path: &Path,
+    race_path: &Path,
+    scene: Option<&mut StagedFile>,
+    race: Option<&mut RaceWrite>,
+    backup: Option<&mut StagedFile>,
+) -> Result<(), StudioError> {
+    if let Some(scene) = scene {
+        scene.replace(scene_path)?;
+    }
+    let outcome = match race {
+        Some(RaceWrite::Remove) => fs::remove_file(race_path),
+        Some(RaceWrite::Replace(staged)) => staged.replace(race_path),
+        None => Ok(()),
+    };
+    if let Err(write) = outcome {
+        if let Some(backup) = backup {
+            if let Err(rollback) = backup.replace(scene_path) {
+                return Err(StudioError::Rollback {
+                    write,
+                    rollback,
+                    backup: backup.0.take().expect("failed replacement retains backup"),
+                });
+            }
+        }
+        return Err(write.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -606,6 +908,73 @@ mod tests {
         ));
         assert_eq!(session.revision(), revision);
         assert!(session.history().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scene_and_race_share_review_undo_redo_and_disk_conflict_checks() {
+        let dir = std::env::temp_dir().join(format!(
+            "studio-session-race-transaction-{}",
+            std::process::id()
+        ));
+        write_minimal_project(&dir);
+        let mut session = StudioSession::from_project(&dir).unwrap();
+        let scene_path = dir.join(MAIN_SCENE);
+        let race_path = dir.join(RACE_FILE);
+        let original = fs::read_to_string(&scene_path).unwrap();
+        let checkpoint = EntityId("finish".into());
+        let draft = ChangeProposal::new(
+            "new-race",
+            session.revision(),
+            vec![Change::AddEntity {
+                entity: arcana_project::Entity {
+                    id: checkpoint.clone(),
+                    prefab: None,
+                    components: vec![arcana_project::Component {
+                        kind: "Transform".into(),
+                        data: serde_json::json!({"translation": [0, 0, 0]}),
+                    }],
+                },
+            }],
+        );
+        let race = Race {
+            checkpoints: vec![checkpoint],
+            time_limit_ms: Some(4000),
+            behaviors: vec!["lap-timing".into()],
+        };
+        let update = Some(Some(race.clone()));
+        session
+            .preview_with_race(draft.clone(), update.clone())
+            .unwrap();
+        assert!(session.race().is_none() && !race_path.exists());
+        assert_eq!(fs::read_to_string(&scene_path).unwrap(), original);
+        session
+            .apply_with_race(draft.clone(), EditSource::Generated, update.clone())
+            .unwrap();
+        assert_eq!(session.race(), Some(&race));
+        assert!(session
+            .apply_with_race(draft, EditSource::Generated, update)
+            .is_err());
+        session.undo().unwrap().unwrap();
+        assert!(session.race().is_none());
+        assert!(session.scene().unwrap().entities.is_empty());
+        session.redo().unwrap().unwrap();
+        assert_eq!(session.race(), Some(&race));
+        assert_eq!(session.scene().unwrap().entities.len(), 1);
+        fs::write(&race_path, "{\"checkpoints\":[\"external\"]}").unwrap();
+        assert!(matches!(session.save(), Err(StudioError::DiskConflict)));
+        assert_eq!(fs::read_to_string(&scene_path).unwrap(), original);
+        fs::remove_file(&race_path).unwrap();
+        session.save().unwrap();
+        let reopened = StudioSession::from_project(&dir).unwrap();
+        assert_eq!(reopened.race(), Some(&race));
+        assert_eq!(reopened.scene(), session.scene());
+        let clear = ChangeProposal::new("clear-race", session.revision(), vec![]);
+        session
+            .apply_with_race(clear, EditSource::Generated, Some(None))
+            .unwrap();
+        session.save().unwrap();
+        assert!(!race_path.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

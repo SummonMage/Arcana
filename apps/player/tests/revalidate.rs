@@ -93,6 +93,60 @@ fn clean_project_revalidates_cleanly() {
 }
 
 #[test]
+fn cosmos_export_is_admitted_and_playable_until_project_files_change() {
+    let project = TempDir::new("cosmos-source");
+    let scratch = TempDir::new("cosmos-output");
+    let output = scratch.path().join("release");
+    let scene = "scenes/main.scene.json";
+    let release = arcana_export::export_cosmos(project.path(), &output).unwrap();
+    assert_eq!(release.guest_profile, GuestProfile::MeteredWasm);
+    let request = || arcana_publish::PublishRequest {
+        package_dir: output.clone(),
+        permissions: vec![arcana_publish::PermissionRecord {
+            kind: arcana_publish::PermissionKind::ProviderTerms,
+            source: "test-provider/terms".into(),
+        }],
+        compatible_range: None,
+    };
+    arcana_publish::PublishingService::new()
+        .publish_cosmos(request())
+        .unwrap();
+    assert!(revalidate_package(&output).unwrap().is_valid());
+
+    let player = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_arcana-player"))
+            .arg(&output)
+            .args(["--ticks", "1"])
+            .output()
+            .unwrap()
+    };
+    let run = player();
+    assert!(run.status.success(), "{run:?}");
+
+    for path in ["arcana.toml", scene] {
+        let path = output.join(path);
+        let original = std::fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        changed.push(b'\n');
+        std::fs::write(&path, changed).unwrap();
+        assert!(!revalidate_package(&output).unwrap().is_valid());
+        assert!(arcana_publish::PublishingService::new()
+            .publish_cosmos(request())
+            .is_err());
+        assert!(!player().status.success());
+        std::fs::write(path, original).unwrap();
+    }
+
+    // The player shouldn't consume a file added after export, either.
+    std::fs::write(output.join("race.json"), r#"{"checkpoints":[]}"#).unwrap();
+    assert!(!revalidate_package(&output).unwrap().is_valid());
+    assert!(arcana_publish::PublishingService::new()
+        .publish_cosmos(request())
+        .is_err());
+    assert!(!player().status.success());
+}
+
+#[test]
 fn driving_example_revalidates_cleanly() {
     let project_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/driving/project");
     let report = revalidate_package(&project_dir).expect("driving example should revalidate");
@@ -234,6 +288,7 @@ fn built_package_is_revalidated() {
         },
         entry_scene: "scenes/main.scene.json".into(),
         guest_profile: GuestProfile::Native,
+        project_files: vec![],
         assets: vec![IncludedAsset {
             id: "entry-scene".into(),
             path: "scenes/main.scene.json".into(),

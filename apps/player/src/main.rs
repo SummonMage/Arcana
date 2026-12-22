@@ -13,17 +13,21 @@
 //! printed. The process exits with a non-zero status if revalidation found
 //! issues or the project failed to load.
 //!
-//! Pass `--window` to open a Bevy window instead. (Phase 1 scenes carry no
-//! renderable components, so the window will be empty — it exists to prove the
-//! windowed path boots.)
+//! Pass `--window` to open a Bevy window instead. A scene-authored controller
+//! drives a visible cube; platform-only scenes use a first-person camera.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod walking;
+
+use arcana::runtime::{ControlledCube, PlatformCollider};
 use arcana::{HeadlessRunner, ProjectPlugin};
 use arcana_input::camera::SceneCameraPlugin;
 use arcana_player::revalidate_package;
-use bevy::prelude::{App, DefaultPlugins};
+use arcana_project::SkyEnvironment;
+use arcana_runtime::sky::{self, ActiveSky};
+use bevy::prelude::{App, DefaultPlugins, PostUpdate};
 
 /// Default number of fixed simulation steps for a headless run.
 const DEFAULT_TICKS: usize = 300;
@@ -107,8 +111,7 @@ fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
         Ok(_) => {
             println!("package revalidation: ok");
             if window {
-                run_windowed(project_dir);
-                return ExitCode::SUCCESS;
+                return run_windowed(project_dir);
             }
             let report = HeadlessRunner::run(project_dir, ticks);
             println!("{}", report.render());
@@ -122,16 +125,70 @@ fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
 }
 
 /// Open a Bevy window with the project's scene spawned into it.
-fn run_windowed(project_dir: &Path) {
+fn run_windowed(project_dir: &Path) -> ExitCode {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins);
+    use arcana_runtime::{fog, materials, sun_shafts};
+    app.add_plugins(DefaultPlugins).add_plugins((
+        sky::SkyRenderPlugin,
+        materials::SceneMaterialPlugin,
+        sun_shafts::SunShaftsRenderPlugin,
+        fog::FogPlugin,
+    ));
     app.add_plugins(ProjectPlugin {
         project_dir: project_dir.to_path_buf(),
     });
-    // Shared scene camera + keyboard/mouse/gamepad input, the same logic the
-    // Studio editor viewport uses (PLAN.md boxes 677/680).
-    app.add_plugins(SceneCameraPlugin);
+    let loaded = app.world().resource::<arcana_project::LoadedProject>();
+    if !loaded.errors.is_empty() {
+        eprintln!("could not load project: {}", loaded.errors.join("; "));
+        return ExitCode::FAILURE;
+    }
+    let race = loaded
+        .race
+        .as_ref()
+        .and_then(|race| walking::WalkingRace::from_scene(race, &loaded.scene));
+    let active_sky = ActiveSky(SkyEnvironment::from_scene(&loaded.scene));
+    let active_materials = materials::ActiveSceneMaterials::from_scene(&loaded.scene);
+    let active_sun_shafts =
+        sun_shafts::ActiveSunShafts(arcana_project::SunShafts::from_scene(&loaded.scene));
+    let active_fog = fog::ActiveFog(arcana_project::Fog::from_scene(&loaded.scene));
+    app.insert_resource(active_sky)
+        .insert_resource(active_materials)
+        .insert_resource(active_sun_shafts)
+        .insert_resource(active_fog)
+        .add_systems(PostUpdate, materials::sync)
+        .add_systems(PostUpdate, sky::sync);
+    if app
+        .world_mut()
+        .query::<&PlatformCollider>()
+        .iter(app.world())
+        .next()
+        .is_some()
+        || app
+            .world_mut()
+            .query::<&ControlledCube>()
+            .iter(app.world())
+            .next()
+            .is_some()
+    {
+        if let Some(race) = race {
+            app.insert_resource(race);
+        }
+        use bevy::prelude::IntoSystemConfigs;
+        app.add_systems(bevy::prelude::Startup, walking::setup);
+        app.add_systems(
+            bevy::prelude::Update,
+            (
+                walking::walk,
+                walking::draw_grid,
+                walking::update_race_hud.after(walking::walk),
+                walking::draw_route.after(walking::walk),
+            ),
+        );
+    } else {
+        app.add_plugins(SceneCameraPlugin);
+    }
     app.run();
+    ExitCode::SUCCESS
 }
 
 fn print_usage() {

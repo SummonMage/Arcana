@@ -233,9 +233,26 @@ impl PublishingService {
     /// published release becomes the active version; later publishes do not
     /// change it (use [`Self::rollback`] to move the active version).
     pub fn publish(&mut self, request: PublishRequest) -> Result<&ReleaseRecord, PublishError> {
-        // Re-validate the package before accepting it.
         let manifest = ReleaseManifest::load(&request.package_dir)?;
-        let report = arcana_package::verify_manifest(&request.package_dir, &manifest);
+        self.publish_checked(request, manifest, arcana_package::verify_manifest)
+    }
+
+    /// Admit a release to the Cosmos publishing path, which does not run native guests.
+    pub fn publish_cosmos(
+        &mut self,
+        request: PublishRequest,
+    ) -> Result<&ReleaseRecord, PublishError> {
+        let manifest = ReleaseManifest::load(&request.package_dir)?;
+        self.publish_checked(request, manifest, arcana_package::verify_cosmos_manifest)
+    }
+
+    fn publish_checked(
+        &mut self,
+        request: PublishRequest,
+        manifest: ReleaseManifest,
+        verify: fn(&std::path::Path, &ReleaseManifest) -> arcana_project::Report,
+    ) -> Result<&ReleaseRecord, PublishError> {
+        let report = verify(&request.package_dir, &manifest);
         if !report.is_valid() {
             let details = report
                 .issues
@@ -527,6 +544,7 @@ mod tests {
             format_version: version(0, 1, 0),
             entry_scene: "scenes/main.scene.json".to_string(),
             guest_profile: GuestProfile::Native,
+            project_files: vec![],
             assets: records,
         };
         let scene = dir.join(&manifest.entry_scene);
@@ -552,6 +570,20 @@ mod tests {
                 max: version(2, 0, 0),
             }),
         }
+    }
+
+    #[test]
+    fn cosmos_admission_rejects_native_packages_without_creating_a_release() {
+        let dir = unique_dir("cosmos-native");
+        let v = version(1, 0, 0);
+        write_package(&dir, v.clone(), &[]);
+        let mut service = PublishingService::new();
+        assert!(matches!(
+            service.publish_cosmos(request(&dir, v)),
+            Err(PublishError::InvalidPackage(ref details)) if details.contains("metered WASM")
+        ));
+        assert_eq!(service.list().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -928,6 +960,7 @@ mod tests {
             format_version: version(0, 1, 0),
             entry_scene: "scenes/main.scene.json".to_string(),
             guest_profile: GuestProfile::Native,
+            project_files: vec![],
             assets: vec![],
         };
         manifest.write_to(&no_scene).expect("write manifest");

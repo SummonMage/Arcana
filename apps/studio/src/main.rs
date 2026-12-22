@@ -4,32 +4,39 @@
 //!
 //! ```text
 //! arcana-studio <PROJECT_DIR> [--window]
+//! arcana-studio --export-cosmos <PROJECT_DIR> <OUTPUT_DIR>
 //! ```
 //!
 //! By default the project is loaded **headlessly** into a [`StudioSession`]:
-//! the scene is seeded from the project, the session's revision / scene /
-//! edit-history state is reported, and a review-before-apply round trip
-//! (apply → undo) is exercised so the integration layer is proven outside a
-//! window. The process exits non-zero if the project fails to load.
+//! the project is validated and its scene and revision are reported without
+//! editing it. The process exits non-zero if the project fails to load.
 //!
-//! Pass `--window` to open a Bevy window with the editor panels (chat,
-//! viewport, inspector, asset browser) wired through [`StudioPlugin`]. The
-//! panels are placeholders here — they prove the windowed path boots and that
-//! the session is available as a resource; the full editor UI is a later step.
+//! Pass `--window` to open the editor on the loaded project. Export reads the
+//! saved project on disk, not any unsaved edits in a running window.
 
-use std::path::PathBuf;
+mod windowed;
+
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use arcana_mage_bridge::{Change, ChangeProposal};
-use arcana_project::{Component, Entity, EntityId};
-use arcana_studio::edit_history::EditSource;
-use arcana_studio::input::camera::SceneCameraPlugin;
-use arcana_studio::plugin::StudioPlugin;
 use arcana_studio::session::StudioSession;
-use bevy::prelude::*;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some([command, source, destination]) = args.get(..3) {
+        if command == "--export-cosmos" && args.len() == 3 {
+            return match arcana_export::export_cosmos(Path::new(source), Path::new(destination)) {
+                Ok(release) => {
+                    println!("Exported {} {}", release.name, release.version);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let mut project_dir: Option<PathBuf> = None;
     let mut window = false;
 
@@ -58,8 +65,13 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let project_dir = match project_dir {
-        Some(dir) => dir,
+    let session = match project_dir {
+        Some(dir) => StudioSession::from_project(&dir).map_err(|err| err.to_string()),
+        None if window => arcana_project::Scene::from_json(include_str!(
+            "../../../examples/scene-plugin/project/scenes/main.scene.json"
+        ))
+        .map_err(|err| err.to_string())
+        .and_then(|scene| StudioSession::from_scene(&scene).map_err(|err| err.to_string())),
         None => {
             eprintln!("error: missing <PROJECT_DIR>");
             print_usage();
@@ -67,7 +79,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let session = match StudioSession::from_project(&project_dir) {
+    let session = match session {
         Ok(session) => session,
         Err(err) => {
             eprintln!("studio: project load failed: {err}");
@@ -76,15 +88,14 @@ fn main() -> ExitCode {
     };
 
     if window {
-        run_windowed(session);
-        ExitCode::SUCCESS
+        windowed::run(session)
     } else {
         run_headless(session)
     }
 }
 
-/// Report the project state and exercise the review-before-apply / undo flow.
-fn run_headless(mut session: StudioSession) -> ExitCode {
+/// Report the validated project state without proposing or applying edits.
+fn run_headless(session: StudioSession) -> ExitCode {
     let scene_name = session
         .scene()
         .map(|scene| scene.name.clone())
@@ -99,118 +110,11 @@ fn run_headless(mut session: StudioSession) -> ExitCode {
     println!("  revision: {}", session.revision());
     println!("  edit history: {} entries", session.history().len());
 
-    // Review-before-apply round trip (PLAN.md box 674): review a proposal,
-    // apply it, then undo it — all through the one session.
-    let proposal = ChangeProposal::new(
-        "studio-shell-demo",
-        session.revision(),
-        vec![Change::AddEntity {
-            entity: Entity {
-                id: EntityId("studio-shell-demo".to_string()),
-                prefab: None,
-                components: vec![Component {
-                    kind: "Transform".to_string(),
-                    data: serde_json::json!({}),
-                }],
-            },
-        }],
-    );
-
-    match session.review(&proposal) {
-        Ok(review) => {
-            println!("  review affected objects: {:?}", review.affected_objects);
-        }
-        Err(err) => {
-            eprintln!("  review failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    match session.apply(proposal, EditSource::Generated) {
-        Ok(report) => {
-            println!("  applied at revision {}", report.revision);
-            println!("  edit history: {} entries", session.history().len());
-        }
-        Err(err) => {
-            eprintln!("  apply failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    match session.undo() {
-        Ok(Some(_)) => {
-            println!(
-                "  undone; edit history: {} entries",
-                session.history().len()
-            );
-        }
-        Ok(None) => {
-            eprintln!("  nothing to undo");
-            return ExitCode::FAILURE;
-        }
-        Err(err) => {
-            eprintln!("  undo failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-
     ExitCode::SUCCESS
-}
-
-/// Open a Bevy window with the editor panels wired through [`StudioPlugin`].
-fn run_windowed(session: StudioSession) {
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins);
-    app.add_plugins(StudioPlugin);
-    app.insert_resource(session);
-    // Shared scene camera + keyboard/mouse/gamepad input, the same logic the
-    // exported game uses (PLAN.md boxes 677/680).
-    app.add_plugins(SceneCameraPlugin);
-    app.add_systems(Startup, build_ui);
-    app.run();
-}
-
-/// Spawn the placeholder editor panels.
-fn build_ui(mut commands: Commands) {
-    let panels = [
-        ("Chat", Color::srgb(0.20, 0.25, 0.35)),
-        ("Viewport", Color::srgb(0.15, 0.20, 0.15)),
-        ("Inspector", Color::srgb(0.30, 0.25, 0.20)),
-        ("Assets", Color::srgb(0.25, 0.20, 0.30)),
-    ];
-    for (index, (label, color)) in panels.into_iter().enumerate() {
-        let left = Val::Px(10.0 + index as f32 * 210.0);
-        // Panel background.
-        commands.spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left,
-                top: Val::Px(10.0),
-                width: Val::Px(200.0),
-                height: Val::Px(80.0),
-                ..default()
-            },
-            BackgroundColor(color),
-        ));
-        // Overlapping text label (no hierarchy needed).
-        commands.spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left,
-                top: Val::Px(38.0),
-                width: Val::Px(200.0),
-                ..default()
-            },
-            Text::new(label),
-            TextFont {
-                font_size: 20.0,
-                ..default()
-            },
-            TextColor(Color::WHITE),
-        ));
-    }
 }
 
 fn print_usage() {
     eprintln!("usage: arcana-studio <PROJECT_DIR> [--window]");
+    eprintln!("       arcana-studio --window  # open the untitled starter scene");
+    eprintln!("       arcana-studio --export-cosmos <PROJECT_DIR> <OUTPUT_DIR>");
 }

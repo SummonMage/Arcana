@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Arcana release manifest (release.json)",
-  "description": "Matches arcana_package::ReleaseManifest with its IncludedAsset entries: exactly what shipped in a release package, with SHA-256 digests of the packaged bytes.",
+  "description": "Arcana release manifest, with SHA-256 digests of packaged assets and of playable project data in metered releases.",
   "type": "object",
   "required": [
     "name",
@@ -40,10 +40,23 @@
       "description": "Guest execution profile the release targets.",
       "$ref": "#/definitions/guest_profile"
     },
+    "project_files": {
+      "description": "The project manifest, entry scene and optional race data; required for metered releases.",
+      "type": "array",
+      "items": { "$ref": "#/definitions/project_file" }
+    },
     "assets": {
       "type": "array",
       "items": { "$ref": "#/definitions/included_asset" }
     }
+  },
+  "if": {
+    "required": ["guest_profile"],
+    "properties": { "guest_profile": { "const": "metered-wasm" } }
+  },
+  "then": {
+    "required": ["project_files"],
+    "properties": { "project_files": { "minItems": 2, "maxItems": 3 } }
   },
   "definitions": {
     "version": {
@@ -61,6 +74,16 @@
       "description": "arcana_package::GuestProfile: native plugins/trusted builds, or untrusted metered WASM guests.",
       "type": "string",
       "enum": ["native", "metered-wasm"]
+    },
+    "project_file": {
+      "type": "object",
+      "required": ["path", "digest", "byte_count"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "pattern": "^[^/\\\\].*", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "byte_count": { "type": "integer", "minimum": 0 }
+      }
     },
     "included_asset": {
       "description": "arcana_package::IncludedAsset: one asset shipped in the release.",

@@ -411,6 +411,29 @@ mod bridge {
     #[derive(Component, Debug)]
     pub struct SceneCameraEntity;
 
+    /// Physical movement bindings and optional host routing for viewport focus
+    /// and mouse motion. The default bridge reads raw Bevy window events.
+    #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SceneCameraInput {
+        pub forward: KeyCode,
+        pub backward: KeyCode,
+        pub left: KeyCode,
+        pub right: KeyCode,
+        pub external_pointer: bool,
+    }
+
+    impl Default for SceneCameraInput {
+        fn default() -> Self {
+            Self {
+                forward: KeyCode::KeyW,
+                backward: KeyCode::KeyS,
+                left: KeyCode::KeyA,
+                right: KeyCode::KeyD,
+                external_pointer: false,
+            }
+        }
+    }
+
     /// Held Q/E keys, tracked separately because the [`Key`] enum has no
     /// vertical movement variants. Gated like WASD (viewport focus).
     #[derive(Resource, Default)]
@@ -443,6 +466,7 @@ mod bridge {
             app.init_resource::<InputRouter>();
             app.init_resource::<GamepadRouter>();
             app.init_resource::<VerticalKeys>();
+            app.init_resource::<SceneCameraInput>();
             app.init_resource::<GamepadBridgeState>();
             app.add_event::<KeyboardInput>();
             app.add_event::<MouseMotion>();
@@ -475,31 +499,47 @@ mod bridge {
         mut focus: EventReader<WindowFocused>,
         mut router: ResMut<InputRouter>,
         mut vertical: ResMut<VerticalKeys>,
+        bindings: Res<SceneCameraInput>,
     ) {
+        if bindings.is_changed() {
+            for key in [Key::W, Key::A, Key::S, Key::D] {
+                router.apply(InputEvent::Key {
+                    key,
+                    pressed: false,
+                });
+            }
+            *vertical = VerticalKeys::default();
+        }
         for event in keyboard.read() {
             let pressed = event.state.is_pressed();
-            match event.key_code {
-                KeyCode::KeyQ => vertical.up = pressed && router.viewport_focused(),
-                KeyCode::KeyE => vertical.down = pressed && router.viewport_focused(),
-                _ => {}
+            let key = bindings.movement_key(event.key_code);
+            if key.is_none() {
+                match event.key_code {
+                    KeyCode::KeyQ => vertical.up = pressed && router.viewport_focused(),
+                    KeyCode::KeyE => vertical.down = pressed && router.viewport_focused(),
+                    _ => {}
+                }
             }
-            if let Some(key) = map_bevy_key(event) {
+            if let Some(key) = key.or_else(|| map_bevy_key(event)) {
                 router.apply(InputEvent::Key { key, pressed });
             }
         }
         for event in mouse.read() {
-            router.apply(InputEvent::MouseLook {
-                dx: event.delta.x,
-                dy: event.delta.y,
-            });
+            if !bindings.external_pointer {
+                router.apply(InputEvent::MouseLook {
+                    dx: event.delta.x,
+                    dy: event.delta.y,
+                });
+            }
         }
         for event in focus.read() {
-            router.apply(InputEvent::FocusChanged {
-                focused: event.focused,
-            });
-            if !event.focused {
-                vertical.up = false;
-                vertical.down = false;
+            if !bindings.external_pointer {
+                router.apply(InputEvent::FocusChanged {
+                    focused: event.focused,
+                });
+                if !event.focused {
+                    *vertical = VerticalKeys::default();
+                }
             }
         }
     }
@@ -636,13 +676,22 @@ mod bridge {
         }
     }
 
-    /// Map a Bevy key event onto the crate's [`Key`].
+    impl SceneCameraInput {
+        fn movement_key(&self, code: KeyCode) -> Option<Key> {
+            [
+                (self.forward, Key::W),
+                (self.backward, Key::S),
+                (self.left, Key::A),
+                (self.right, Key::D),
+            ]
+            .into_iter()
+            .find_map(|(binding, direction)| (binding == code).then_some(direction))
+        }
+    }
+
+    /// Map non-movement Bevy key events onto the crate's [`Key`].
     fn map_bevy_key(event: &KeyboardInput) -> Option<Key> {
         match event.key_code {
-            KeyCode::KeyW => Some(Key::W),
-            KeyCode::KeyA => Some(Key::A),
-            KeyCode::KeyS => Some(Key::S),
-            KeyCode::KeyD => Some(Key::D),
             KeyCode::Escape => Some(Key::Escape),
             KeyCode::Enter => Some(Key::Enter),
             _ => match &event.logical_key {
@@ -654,7 +703,7 @@ mod bridge {
 }
 
 #[cfg(feature = "bevy")]
-pub use bridge::{spawn_scene_camera, SceneCameraEntity, SceneCameraPlugin};
+pub use bridge::{spawn_scene_camera, SceneCameraEntity, SceneCameraInput, SceneCameraPlugin};
 
 #[cfg(test)]
 mod tests {

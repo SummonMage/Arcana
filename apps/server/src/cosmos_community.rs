@@ -298,6 +298,7 @@ mod tests {
                 format_version: version(0, 1, 0),
                 entry_scene: "scenes/main.scene.json".into(),
                 guest_profile: guest,
+                project_files: vec![],
                 assets: vec![],
             },
             tags: tags.into_iter().map(Into::into).collect(),

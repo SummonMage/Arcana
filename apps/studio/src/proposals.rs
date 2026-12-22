@@ -16,14 +16,14 @@
 //! * **Is it export-compatible?** [`ExportCompat`] carries a
 //!   [`CompatVerdict`] (compatible / deprecated / uncompatible) with a reason:
 //!   the standard change kinds are compatible; a proposal that would not apply
-//!   as-is against the scene (duplicate add, missing target entity) is
+//!   as-is against the scene (duplicate add, missing entity or component) is
 //!   uncompatible; edits to component kinds the current export profile marks
 //!   deprecated are deprecated.
 //!
 //! This module is Bevy-free: previewing is pure logic over the bridge's
 //! `ChangeProposal` and the project's `Scene`.
 
-use std::collections::HashSet;
+use std::collections::{hash_map::Entry, HashMap};
 
 use arcana_mage_bridge::Change;
 use arcana_project::{Component, Scene};
@@ -78,7 +78,7 @@ pub enum CompatVerdict {
     /// profile marks deprecated.
     Deprecated,
     /// The proposal would not apply as-is against the scene (duplicate entity
-    /// add, or a change targeting a missing entity).
+    /// add, or a change targeting a missing entity or component).
     Uncompatible,
 }
 
@@ -129,7 +129,14 @@ impl ProposalReview {
         let mut reasons: Vec<String> = Vec::new();
 
         // The bridge applies changes in order, including within a single batch.
-        let mut ids: HashSet<_> = scene.entities.iter().map(|e| e.id.0.as_str()).collect();
+        fn kinds(components: &[Component]) -> Vec<&str> {
+            components.iter().map(|c| c.kind.as_str()).collect()
+        }
+        let mut entities: HashMap<_, _> = scene
+            .entities
+            .iter()
+            .map(|e| (e.id.0.as_str(), kinds(&e.components)))
+            .collect();
         let track = |key: String, affected: &mut Vec<String>| {
             if !affected.contains(&key) {
                 affected.push(key);
@@ -146,14 +153,19 @@ impl ProposalReview {
                             prefab_assets.push(prefab.clone());
                         }
                     }
-                    if !ids.insert(entity.id.0.as_str()) {
-                        verdict = CompatVerdict::Uncompatible;
-                        reasons.push(format!("entity {:?} already exists", entity.id.0));
+                    match entities.entry(entity.id.0.as_str()) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(kinds(&entity.components));
+                        }
+                        Entry::Occupied(_) => {
+                            verdict = CompatVerdict::Uncompatible;
+                            reasons.push(format!("entity {:?} already exists", entity.id.0));
+                        }
                     }
                 }
                 Change::RemoveEntity { entity } => {
                     track(entity.0.clone(), &mut affected_objects);
-                    if !ids.remove(entity.0.as_str()) {
+                    if entities.remove(entity.0.as_str()).is_none() {
                         verdict = CompatVerdict::Uncompatible;
                         reasons.push(format!("entity {:?} not found", entity.0));
                     }
@@ -163,16 +175,38 @@ impl ProposalReview {
                         format!("{}.{}", entity.0, component.kind),
                         &mut affected_objects,
                     );
-                    if !ids.contains(entity.0.as_str()) {
+                    let Some(kinds) = entities.get_mut(entity.0.as_str()) else {
                         verdict = CompatVerdict::Uncompatible;
                         reasons.push(format!("entity {:?} not found", entity.0));
-                    } else if DEPRECATED_COMPONENT_KINDS.contains(&component.kind.as_str()) {
+                        continue;
+                    };
+                    if !kinds.contains(&component.kind.as_str()) {
+                        kinds.push(component.kind.as_str());
+                    }
+                    if DEPRECATED_COMPONENT_KINDS.contains(&component.kind.as_str()) {
                         if verdict < CompatVerdict::Deprecated {
                             verdict = CompatVerdict::Deprecated;
                         }
                         reasons.push(format!(
                             "component {:?} is deprecated in the current export profile",
                             component.kind
+                        ));
+                    }
+                }
+                Change::RemoveComponent { entity, kind } => {
+                    track(format!("{}.{kind}", entity.0), &mut affected_objects);
+                    let Some(kinds) = entities.get_mut(entity.0.as_str()) else {
+                        verdict = CompatVerdict::Uncompatible;
+                        reasons.push(format!("entity {:?} not found", entity.0));
+                        continue;
+                    };
+                    if let Some(index) = kinds.iter().position(|candidate| *candidate == kind) {
+                        kinds.remove(index);
+                    } else {
+                        verdict = CompatVerdict::Uncompatible;
+                        reasons.push(format!(
+                            "component {kind:?} not found on entity {:?}",
+                            entity.0
                         ));
                     }
                 }
@@ -291,6 +325,35 @@ mod tests {
             CompatVerdict::Compatible
         );
         assert_eq!(verdict(vec![remove, edit]), CompatVerdict::Uncompatible);
+    }
+
+    #[test]
+    fn preview_tracks_component_removal_within_a_batch() {
+        let scene = sample_scene();
+        let remove = Change::RemoveComponent {
+            entity: EntityId("player".into()),
+            kind: "Transform".into(),
+        };
+        let set = Change::SetComponent {
+            entity: EntityId("player".into()),
+            component: component("Transform", serde_json::json!({})),
+        };
+        let review = |changes| {
+            let proposal = ChangeProposal::new("batch", 0, changes);
+            ProposalReview::preview(&proposal, &scene)
+        };
+
+        let valid = review(vec![remove.clone(), set, remove.clone()]);
+        assert_eq!(valid.affected_objects, ["player.Transform"]);
+        assert_eq!(valid.export_compat.verdict, CompatVerdict::Compatible);
+        assert_eq!(valid.compilation, CompilationNeeds::none());
+
+        let invalid = review(vec![remove.clone(), remove]);
+        assert_eq!(invalid.export_compat.verdict, CompatVerdict::Uncompatible);
+        assert!(invalid
+            .export_compat
+            .reason
+            .contains("component \"Transform\" not found on entity \"player\""));
     }
 
     #[test]

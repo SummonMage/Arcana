@@ -1,0 +1,14 @@
+project = "scene-plugin"
+entry_scene = "scenes/main.scene.json"
+bevy = "0.15"
+license = "Apache-2.0"
+
+[format]
+major = 0
+minor = 1
+patch = 0
+
+[engine]
+major = 0
+minor = 1
+patch = 0

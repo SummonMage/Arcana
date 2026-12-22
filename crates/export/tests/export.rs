@@ -385,6 +385,7 @@ fn native_only_import_flag_blocks_cosmos_export() {
         byte_count: bytes.len() as u64,
         rights: "original".into(),
         source_scope: Default::default(),
+        dependencies: Vec::new(),
         import,
     };
     let record_file = project_dir.join("assets/tools/baked-navmesh.asset.json");
@@ -630,6 +631,37 @@ fn both_builds_package_identical_content_for_trace_replay() {
     cleanup(&project_dir);
     cleanup(&independent_out);
     cleanup(&cosmos_out);
+}
+
+#[test]
+fn production_cosmos_export_loads_the_same_project_and_race() {
+    use arcana_export::export_cosmos;
+    use arcana_project::load_project;
+
+    let project = project_fixture();
+    fs::write(project.join("race.json"), r#"{"checkpoints":[]}"#).unwrap();
+    let original = load_project(&project).unwrap();
+    assert!(original.errors.is_empty(), "{:?}", original.errors);
+    let output = temp_dir("portable-cosmos");
+    let release = export_cosmos(&project, &output).unwrap();
+    assert_eq!(
+        release.guest_profile,
+        arcana_package::GuestProfile::MeteredWasm
+    );
+    let verified = arcana_package::verify_manifest(&output, &release);
+    assert!(verified.is_valid(), "{verified:?}");
+    let installed = load_project(&output).unwrap();
+    assert!(installed.errors.is_empty());
+    assert_eq!(installed.scene, original.scene);
+    assert_eq!(installed.race, original.race);
+
+    fs::write(project.join("race.json"), r#"{"checkpoints":["missing"]}"#).unwrap();
+    assert!(matches!(
+        export_cosmos(&project, &output),
+        Err(ExportError::InvalidManifest(_))
+    ));
+    cleanup(&project);
+    cleanup(&output);
 }
 
 #[test]

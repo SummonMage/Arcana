@@ -7,6 +7,369 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// A data-only scene plugin that replaces its host entity's marker with a
+/// horizontal platform. `top` is the walkable surface, not the mesh center.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkablePlatform {
+    pub top: [f32; 3],
+    pub size: [f32; 2],
+}
+
+impl WalkablePlatform {
+    pub const KIND: &'static str = "WalkablePlatform";
+    pub const THICKNESS: f32 = 0.2;
+    pub const GRID_SIZE: f32 = 40.0;
+
+    pub fn from_data(data: &serde_json::Value) -> Option<Self> {
+        let platform: Self = serde_json::from_value(data.clone()).ok()?;
+        platform.is_valid().then_some(platform)
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.top
+            .iter()
+            .all(|coordinate| coordinate.abs() <= 10_000.0)
+            && self.size.iter().all(|size| (0.1..=1_000.0).contains(size))
+    }
+
+    pub fn from_entity(entity: &Entity) -> Option<Self> {
+        Self::from_data(
+            &entity
+                .components
+                .iter()
+                .find(|c| c.kind == Self::KIND)?
+                .data,
+        )
+    }
+
+    pub fn center(self) -> [f32; 3] {
+        [
+            self.top[0],
+            self.top[1] - Self::THICKNESS / 2.0,
+            self.top[2],
+        ]
+    }
+
+    pub fn dimensions(self) -> [f32; 3] {
+        [self.size[0], Self::THICKNESS, self.size[1]]
+    }
+
+    pub fn contains(self, x: f32, z: f32) -> bool {
+        (x - self.top[0]).abs() <= self.size[0] / 2.0
+            && (z - self.top[2]).abs() <= self.size[1] / 2.0
+    }
+}
+
+/// Data-only WASD cube controller. `spawn` is the bottom center of the cube.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerController {
+    pub spawn: [f32; 3],
+    pub size: f32,
+    pub speed: f32,
+}
+
+impl PlayerController {
+    pub const KIND: &str = "PlayerController";
+
+    pub fn from_data(data: &serde_json::Value) -> Option<Self> {
+        let player: Self = serde_json::from_value(data.clone()).ok()?;
+        player.is_valid().then_some(player)
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.spawn.iter().all(|value| value.abs() <= 10_000.0)
+            && (0.1..=10.0).contains(&self.size)
+            && (0.1..=30.0).contains(&self.speed)
+    }
+
+    pub fn from_entity(entity: &Entity) -> Option<Self> {
+        Self::from_data(
+            &entity
+                .components
+                .iter()
+                .find(|c| c.kind == Self::KIND)?
+                .data,
+        )
+    }
+
+    pub fn center(self) -> [f32; 3] {
+        let [x, y, z] = self.spawn;
+        [x, y + self.size / 2.0, z]
+    }
+}
+
+/// A scene-wide procedural sky, independent of the entity's transform.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkyEnvironment {
+    /// sRGB sky color, with each channel in the range 0–1.
+    pub color: [f32; 3],
+    #[serde(default)]
+    pub clouds: SkyClouds,
+}
+
+/// Legacy scenes can use a boolean; new scenes can store authored parameters
+/// (even while clouds are disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SkyClouds {
+    Legacy(bool),
+    Settings(CloudSettings),
+}
+
+impl Default for SkyClouds {
+    fn default() -> Self {
+        Self::Legacy(false)
+    }
+}
+
+impl SkyClouds {
+    pub fn settings(self) -> Option<CloudSettings> {
+        match self {
+            Self::Legacy(false) => None,
+            Self::Legacy(true) => Some(CloudSettings::default()),
+            Self::Settings(settings) => settings.enabled.then_some(settings),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudMode {
+    #[default]
+    Layered,
+    Volumetric,
+}
+
+/// Named starting shapes; every parameter can be overridden independently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudPreset {
+    #[default]
+    Classic,
+    Cumulus,
+    Stratus,
+    Cirrus,
+    Storm,
+}
+
+/// Controls for the procedural cloud layer. All parameters are optional in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CloudOverrides")]
+pub struct CloudSettings {
+    pub enabled: bool,
+    pub mode: CloudMode,
+    pub preset: CloudPreset,
+    /// Fraction of sky covered, with 0 removing clouds and 1 overcasting it.
+    pub coverage: f32,
+    /// Opacity at the densest points, in 0–1.
+    pub density: f32,
+    /// Relative cloud feature size, in 0.25–8.
+    pub scale: f32,
+    /// Relative cloud-layer height, in 0.25–4.
+    pub altitude: f32,
+    /// Edge softness in 0–1.
+    pub softness: f32,
+    /// Volumetric layer depth, in 0.1–4.
+    pub thickness: f32,
+    /// Horizontal elongation along either shape axis, in −1–1, with 0 isotropic.
+    pub stretch: f32,
+    /// Horizontal shape rotation in degrees, in −180–180.
+    pub rotation: f32,
+    /// Strength of smaller-scale structure, in 0–1.
+    pub detail: f32,
+    /// Rounded, broken-up cloud structure versus smoother sheets, in 0–1.
+    pub billow: f32,
+    /// Volumetric interior shading, in 0–1.
+    pub shadow: f32,
+    /// Alternate deterministic noise layout, in 0–255.
+    pub seed: u8,
+    /// sRGB cloud tint, with each channel in 0–1.
+    pub color: [f32; 3],
+    pub animated: bool,
+    /// Signed horizontal wind along world X and Z, in −1–1.
+    pub wind: [f32; 2],
+    /// Rate of shape changes independent of wind, in 0–1.
+    pub evolution: f32,
+}
+
+impl Default for CloudSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: CloudMode::Layered,
+            preset: CloudPreset::Classic,
+            coverage: 0.52,
+            density: 0.82,
+            scale: 1.0,
+            altitude: 1.0,
+            softness: 0.45,
+            thickness: 0.8,
+            stretch: 0.0,
+            rotation: 0.0,
+            detail: 0.5,
+            billow: 0.5,
+            shadow: 0.55,
+            seed: 0,
+            color: [1.0, 0.98, 0.95],
+            animated: true,
+            wind: [0.24, 0.09],
+            evolution: 0.2,
+        }
+    }
+}
+
+// Deserialize explicit values over the chosen starting shape. The defaulted wrapper
+// also accepts old settings objects, while unknown fields still fail validation.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CloudOverrides {
+    preset: CloudPreset,
+    enabled: CloudOverride<bool>,
+    mode: CloudOverride<CloudMode>,
+    coverage: CloudOverride<f32>,
+    density: CloudOverride<f32>,
+    scale: CloudOverride<f32>,
+    altitude: CloudOverride<f32>,
+    softness: CloudOverride<f32>,
+    thickness: CloudOverride<f32>,
+    stretch: CloudOverride<f32>,
+    rotation: CloudOverride<f32>,
+    detail: CloudOverride<f32>,
+    billow: CloudOverride<f32>,
+    shadow: CloudOverride<f32>,
+    seed: CloudOverride<u8>,
+    color: CloudOverride<[f32; 3]>,
+    animated: CloudOverride<bool>,
+    wind: CloudOverride<[f32; 2]>,
+    evolution: CloudOverride<f32>,
+}
+
+// Missing fields select preset defaults; explicit null is still a type error.
+struct CloudOverride<T>(Option<T>);
+
+impl<T> Default for CloudOverride<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CloudOverride<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+impl From<CloudOverrides> for CloudSettings {
+    fn from(overrides: CloudOverrides) -> Self {
+        let mut settings = Self::default();
+        settings.apply_preset(overrides.preset);
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(value) = overrides.$field.0 {
+                    settings.$field = value;
+                })+
+            };
+        }
+        apply!(
+            enabled, mode, coverage, density, scale, altitude, softness, thickness, stretch,
+            rotation, detail, billow, shadow, seed, color, animated, wind, evolution,
+        );
+        settings
+    }
+}
+
+impl CloudSettings {
+    /// The authored 3D cloud look used for first-time cloud creation in Studio.
+    pub fn studio_volumetric_baseline() -> Self {
+        Self {
+            mode: CloudMode::Volumetric,
+            preset: CloudPreset::Cumulus,
+            coverage: 0.12,
+            density: 0.82,
+            scale: 2.2,
+            softness: 0.7,
+            thickness: 0.8,
+            detail: 0.5,
+            billow: 0.85,
+            shadow: 0.12,
+            wind: [0.12, 0.04],
+            ..Self::default()
+        }
+    }
+
+    /// Replace only the shape controls, preserving render mode, lighting, tint and motion.
+    pub fn apply_preset(&mut self, preset: CloudPreset) {
+        let (coverage, scale, altitude, softness, thickness, stretch, rotation, detail, billow) =
+            match preset {
+                CloudPreset::Classic => (0.52, 1.0, 1.0, 0.45, 0.8, 0.0, 0.0, 0.5, 0.5),
+                CloudPreset::Cumulus => (0.51, 1.1, 1.0, 0.25, 1.4, 0.0, 0.0, 0.76, 0.88),
+                CloudPreset::Stratus => (0.73, 1.7, 0.65, 0.76, 0.25, 0.28, 0.0, 0.25, 0.12),
+                CloudPreset::Cirrus => (0.46, 0.95, 2.8, 0.64, 0.22, 0.92, 24.0, 0.65, 0.32),
+                CloudPreset::Storm => (0.69, 1.8, 0.85, 0.30, 3.4, 0.10, 0.0, 0.84, 0.93),
+            };
+        self.preset = preset;
+        self.coverage = coverage;
+        self.scale = scale;
+        self.altitude = altitude;
+        self.softness = softness;
+        self.thickness = thickness;
+        self.stretch = stretch;
+        self.rotation = rotation;
+        self.detail = detail;
+        self.billow = billow;
+    }
+
+    pub fn is_valid(self) -> bool {
+        [
+            self.coverage,
+            self.density,
+            self.softness,
+            self.evolution,
+            self.detail,
+            self.billow,
+            self.shadow,
+        ]
+        .iter()
+        .chain(&self.color)
+        .all(|value| (0.0..=1.0).contains(value))
+            && (0.25..=8.0).contains(&self.scale)
+            && (0.25..=4.0).contains(&self.altitude)
+            && (0.1..=4.0).contains(&self.thickness)
+            && (-1.0..=1.0).contains(&self.stretch)
+            && (-180.0..=180.0).contains(&self.rotation)
+            && self.wind.iter().all(|value| (-1.0..=1.0).contains(value))
+    }
+}
+
+impl SkyEnvironment {
+    pub const KIND: &str = "SkyEnvironment";
+
+    pub fn from_data(data: &serde_json::Value) -> Option<Self> {
+        let sky: Self = serde_json::from_value(data.clone()).ok()?;
+        let valid_color = sky
+            .color
+            .iter()
+            .all(|channel| (0.0..=1.0).contains(channel));
+        let valid_clouds = match sky.clouds {
+            SkyClouds::Legacy(_) => true,
+            SkyClouds::Settings(settings) => settings.is_valid(),
+        };
+        (valid_color && valid_clouds).then_some(sky)
+    }
+
+    pub fn from_scene(scene: &Scene) -> Option<Self> {
+        scene
+            .entities
+            .iter()
+            .flat_map(|entity| &entity.components)
+            .find(|component| component.kind == Self::KIND)
+            .and_then(|component| Self::from_data(&component.data))
+    }
+}
+
 /// A project identifier: a stable, human-usable slug.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProjectId(pub String);
@@ -108,6 +471,15 @@ pub struct Entity {
     pub prefab: Option<String>,
     pub components: Vec<Component>,
 }
+
+mod materials;
+pub use materials::{MaterialId, MaterialKind, ParticleEffect, ParticleEmitter, WaterSurface};
+
+mod fog;
+pub use fog::Fog;
+
+mod sun_shafts;
+pub use sun_shafts::SunShafts;
 
 /// A scene: a collection of entities referencing stable asset IDs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -218,6 +590,9 @@ pub fn validate_scene(scene: &Scene) -> Report {
         report.push(None, "scene name must not be empty");
     }
     let mut seen = std::collections::HashSet::new();
+    let mut player_seen = false;
+    let mut sky_seen = false;
+    let mut sun_shafts_seen = false;
     for (i, e) in scene.entities.iter().enumerate() {
         if e.id.0.trim().is_empty() {
             report.push(Some(&format!("entities[{i}].id")), "entity id is empty");
@@ -225,12 +600,64 @@ pub fn validate_scene(scene: &Scene) -> Report {
         if e.prefab.as_ref().is_some_and(|id| id.trim().is_empty()) {
             report.push(Some(&format!("entities[{i}].prefab")), "prefab id is empty");
         }
+        let mut water_seen = false;
+        let mut particles_seen = false;
         for (j, component) in e.components.iter().enumerate() {
             if component.kind.trim().is_empty() {
                 report.push(
                     Some(&format!("entities[{i}].components[{j}].kind")),
                     "component kind is empty",
                 );
+            }
+            if component.kind == PlayerController::KIND {
+                if player_seen || PlayerController::from_data(&component.data).is_none() {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        "invalid player controller or more than one player controller in the scene",
+                    );
+                }
+                if e.components
+                    .iter()
+                    .any(|c| c.kind == WalkablePlatform::KIND)
+                {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        "a player controller cannot also be a walkable platform",
+                    );
+                }
+                player_seen = true;
+            }
+            if component.kind == SkyEnvironment::KIND {
+                if sky_seen || SkyEnvironment::from_data(&component.data).is_none() {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        "expected one sky environment with sRGB color channels in 0–1 and valid optional cloud settings",
+                    );
+                }
+                sky_seen = true;
+            }
+            let material_error = match component.kind.as_str() {
+                WaterSurface::KIND => {
+                    let invalid = water_seen || WaterSurface::from_data(&component.data).is_none();
+                    water_seen = true;
+                    invalid.then_some("invalid or duplicate water surface on this entity")
+                }
+                ParticleEmitter::KIND => {
+                    let invalid =
+                        particles_seen || ParticleEmitter::from_data(&component.data).is_none();
+                    particles_seen = true;
+                    invalid.then_some("invalid or duplicate particle emitter on this entity")
+                }
+                SunShafts::KIND => {
+                    let invalid =
+                        sun_shafts_seen || SunShafts::from_data(&component.data).is_none();
+                    sun_shafts_seen = true;
+                    invalid.then_some("invalid or duplicate sun shafts component in the scene")
+                }
+                _ => None,
+            };
+            if let Some(error) = material_error {
+                report.push(Some(&format!("entities[{i}].components[{j}]")), error);
             }
         }
         if !seen.insert(e.id.0.clone()) {
@@ -243,6 +670,21 @@ pub fn validate_scene(scene: &Scene) -> Report {
             report.push(
                 Some(&format!("entities[{}]", i)),
                 format!("entity {:?} has no components", e.id.0),
+            );
+        }
+        let platforms: Vec<_> = e
+            .components
+            .iter()
+            .filter(|component| component.kind == WalkablePlatform::KIND)
+            .collect();
+        if platforms.len() > 1
+            || platforms
+                .first()
+                .is_some_and(|component| WalkablePlatform::from_data(&component.data).is_none())
+        {
+            report.push(
+                Some(&format!("entities[{i}].components")),
+                "invalid or duplicate walkable platform plugin",
             );
         }
     }
@@ -649,6 +1091,127 @@ mod tests {
         let report = validate_scene(&scene);
         assert!(!report.is_valid());
         assert_eq!(report.issues.len(), 2);
+    }
+
+    #[test]
+    fn sky_environment_validates_and_round_trips() {
+        let mut scene = Scene::from_json(
+            r#"{"name":"main","entities":[{"id":"sky","components":[
+                {"kind":"SkyEnvironment","data":{"color":[0.2,0.5,1.0]}}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert!(validate_scene(&scene).is_valid());
+        assert_eq!(
+            SkyEnvironment::from_scene(&scene),
+            Some(SkyEnvironment {
+                color: [0.2, 0.5, 1.0],
+                clouds: SkyClouds::Legacy(false),
+            })
+        );
+        scene.entities[0].components[0].data["clouds"] = true.into();
+        let saved = serde_json::to_string(&scene).unwrap();
+        let mut scene = Scene::from_json(&saved).unwrap();
+        let sky = SkyEnvironment::from_scene(&scene).unwrap();
+        assert_eq!(sky.clouds, SkyClouds::Legacy(true));
+        assert_eq!(sky.clouds.settings(), Some(CloudSettings::default()));
+        let mut duplicate = scene.entities[0].clone();
+        duplicate.id = EntityId("another-sky".into());
+        scene.entities.push(duplicate);
+        assert_eq!(validate_scene(&scene).issues.len(), 1);
+        scene.entities.pop();
+        scene.entities[0].components[0].data["color"][1] = 1.1.into();
+        assert!(!validate_scene(&scene).is_valid());
+        assert!(SkyEnvironment::from_scene(&scene).is_none());
+    }
+
+    #[test]
+    fn cloud_objects_default_and_round_trip_when_disabled() {
+        let sky = SkyEnvironment::from_data(&serde_json::json!({
+            "color": [0.2, 0.5, 1.0],
+            "clouds": { "enabled": false, "animated": false, "wind": [-1, 0.5] },
+        }))
+        .unwrap();
+        assert_eq!(
+            sky.clouds,
+            SkyClouds::Settings(CloudSettings {
+                enabled: false,
+                animated: false,
+                wind: [-1.0, 0.5],
+                ..CloudSettings::default()
+            })
+        );
+        assert_eq!(sky.clouds.settings(), None);
+        assert_eq!(
+            SkyEnvironment::from_data(&serde_json::to_value(sky).unwrap()),
+            Some(sky)
+        );
+        let defaults = SkyEnvironment::from_data(&serde_json::json!({
+            "color": [0.2, 0.5, 1.0], "clouds": {},
+        }))
+        .unwrap();
+        assert_eq!(defaults.clouds.settings(), Some(CloudSettings::default()));
+    }
+
+    #[test]
+    fn cloud_validation_rejects_unknown_and_out_of_range_values_even_when_disabled() {
+        for (key, value) in [
+            ("coverage", serde_json::json!(1.1)),
+            ("density", serde_json::json!(-0.1)),
+            ("scale", serde_json::json!(0.0)),
+            ("altitude", serde_json::json!(4.1)),
+            ("softness", serde_json::json!(1.1)),
+            ("color", serde_json::json!([-0.1, 0.5, 1])),
+            ("wind", serde_json::json!([0, 1.1])),
+            ("evolution", serde_json::json!(-0.1)),
+            ("density", serde_json::Value::Null),
+            ("mode", serde_json::json!("unknown")),
+            ("preset", serde_json::json!("unknown")),
+            ("thickness", serde_json::json!(0.0)),
+            ("stretch", serde_json::json!(-1.1)),
+            ("rotation", serde_json::json!(181)),
+            ("detail", serde_json::json!(1.1)),
+            ("billow", serde_json::json!(-0.1)),
+            ("shadow", serde_json::json!(1.1)),
+            ("seed", serde_json::json!(256)),
+            ("unknown", serde_json::json!(0.5)),
+        ] {
+            let mut data = serde_json::json!({
+                "color": [0.2, 0.5, 1.0], "clouds": { "enabled": false },
+            });
+            data["clouds"][key] = value;
+            assert!(SkyEnvironment::from_data(&data).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn cloud_presets_supply_defaults_without_losing_authored_overrides() {
+        let value = serde_json::json!({
+            "color": [0.2, 0.5, 1.0],
+            "clouds": {
+                "mode": "volumetric", "preset": "cirrus", "thickness": 0.35,
+                "seed": 42, "rotation": -20, "density": 0.2, "animated": false,
+            },
+        });
+        let sky = SkyEnvironment::from_data(&value).unwrap();
+        let clouds = sky.clouds.settings().unwrap();
+        assert_eq!(clouds.mode, CloudMode::Volumetric);
+        assert_eq!(clouds.preset, CloudPreset::Cirrus);
+        assert_eq!(clouds.stretch, 0.92);
+        assert_eq!(clouds.thickness, 0.35);
+        assert_eq!(clouds.rotation, -20.0);
+        assert_eq!(clouds.seed, 42);
+        assert_eq!(
+            SkyEnvironment::from_data(&serde_json::to_value(sky).unwrap()),
+            Some(sky)
+        );
+        let mut clouds = clouds;
+        clouds.apply_preset(CloudPreset::Storm);
+        assert_eq!(clouds.thickness, 3.4);
+        assert_eq!(clouds.mode, CloudMode::Volumetric);
+        assert_eq!(clouds.density, 0.2);
+        assert_eq!(clouds.seed, 42);
+        assert!(!clouds.animated);
     }
 
     /// A scene with two checkpoint entities, for the race tests.

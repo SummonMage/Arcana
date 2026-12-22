@@ -29,10 +29,21 @@
 //! ```
 
 pub mod components;
+#[cfg(feature = "sky")]
+mod depth_effect;
+#[cfg(feature = "sky")]
+pub mod fog;
+#[cfg(feature = "sky")]
+pub mod materials;
 pub mod plugin;
 pub mod race;
 pub mod runner;
 pub mod scene;
+#[cfg(feature = "sky")]
+pub mod sky;
+#[cfg(feature = "sky")]
+pub mod sun_shafts;
+pub mod walking;
 
 pub use arcana_project::{
     default_scene_path, load_project, AssetId, Component, Entity, EntityId, LoadedProject,
@@ -49,5 +60,6 @@ pub use race::{
 };
 pub use runner::{HeadlessRunner, SimulationReport};
 pub use scene::{
-    parse_transform, parse_velocity, spawn_loaded_project, spawn_scene, SceneSpawnStats,
+    parse_transform, parse_velocity, spawn_loaded_project, spawn_scene, ControlledCube,
+    PlatformCollider, SceneSpawnStats,
 };

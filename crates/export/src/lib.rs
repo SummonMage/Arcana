@@ -100,10 +100,7 @@ pub const NATIVE_ONLY_IMPORT_FLAG: &str = "native_only";
 /// (internal-only) code. Private records belong to the repository but are
 /// withheld from the commercial-sample export (see [`export_commercial_sample`]).
 pub const PRIVATE_IMPORT_FLAG: &str = "private";
-/// Content types whose assets are native-only artifacts (a `.so`-style
-/// native plugin / shared library): Cosmos cannot run them.
-pub const NATIVE_ONLY_CONTENT_TYPES: &[&str] =
-    &["application/x-native-plugin", "application/x-sharedlib"];
+pub use arcana_package::NATIVE_ONLY_CONTENT_TYPES;
 /// Current save schema version written by [`export_cosmos_stub`] and
 /// stamped by [`upgrade_save`].
 pub const SAVE_SCHEMA_VERSION: u32 = 1;
@@ -176,8 +173,33 @@ pub fn export_independent(
     project_dir: &Path,
     out_dir: &Path,
 ) -> Result<ReleaseManifest, ExportError> {
+    export_release(project_dir, out_dir, GuestProfile::Native)
+}
+
+/// Export a local, data-only Cosmos release with a metered profile and an
+/// integrity index. This neither uploads the package nor runs guest code.
+pub fn export_cosmos(project_dir: &Path, out_dir: &Path) -> Result<ReleaseManifest, ExportError> {
+    export_release(project_dir, out_dir, GuestProfile::MeteredWasm)
+}
+
+fn export_release(
+    project_dir: &Path,
+    out_dir: &Path,
+    profile: GuestProfile,
+) -> Result<ReleaseManifest, ExportError> {
     let project = read_project_manifest(project_dir)?;
     let records = scan_asset_records(project_dir)?;
+    if profile == GuestProfile::MeteredWasm {
+        let items = native_only_items(project_dir, &records);
+        if !items.is_empty() {
+            return Err(ExportError::NativeOnlyContent { items });
+        }
+        let loaded = arcana_project::load_project(project_dir)
+            .map_err(|error| ExportError::InvalidManifest(error.to_string()))?;
+        if !loaded.errors.is_empty() {
+            return Err(ExportError::InvalidManifest(loaded.errors.join("; ")));
+        }
+    }
     copy_player_files(project_dir, out_dir, &project)?;
 
     // Assets: copy original bytes into the package, content-addressed.
@@ -198,7 +220,7 @@ pub fn export_independent(
         engine: project.engine.clone(),
         format_version: project.format.clone(),
         entry_scene: project.entry_scene.clone(),
-        guest_profile: GuestProfile::Native,
+        guest_profile: profile,
         assets,
     };
     let toml_text = toml::to_string_pretty(&input)
@@ -803,6 +825,9 @@ fn scan_asset_records(project_dir: &Path) -> Result<Vec<AssetRecord>, ExportErro
             return Err(ExportError::DuplicateAsset(pair[0].id.clone()));
         }
     }
+    arcana_storage::validate_asset_inventory(&records).map_err(|error| {
+        ExportError::InvalidRecord(root.display().to_string(), error.to_string())
+    })?;
     Ok(records)
 }
 

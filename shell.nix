@@ -9,6 +9,19 @@
 #   nix-shell --run 'cargo build --workspace'
 { pkgs ? import <nixpkgs> { } }:
 
+let
+  # winit and wgpu load these at runtime rather than linking them at build time.
+  desktopRuntime = with pkgs; [
+    libx11
+    libxcursor
+    libxi
+    libxrandr
+    libxkbcommon
+    wayland
+    libGL
+    vulkan-loader
+  ];
+in
 pkgs.mkShell {
   name = "arcana-dev";
 
@@ -28,10 +41,6 @@ pkgs.mkShell {
     # Bevy / winit audio + input + graphics on Linux
     alsa-lib
     udev
-    libxkbcommon
-    wayland
-    libGL
-    vulkan-loader
 
     # wasm host / tooling
     wasm-tools
@@ -42,7 +51,7 @@ pkgs.mkShell {
     git
     curl
     jq
-  ];
+  ] ++ desktopRuntime;
 
   env = {
     GIT_TERMINAL_PROMPT = "0";
@@ -54,6 +63,9 @@ pkgs.mkShell {
     # (Must be exported here, not in `env`: nix sets env values literally,
     # so "$PWD/target" would create a directory named "$PWD".)
     export CARGO_TARGET_DIR="$PWD/target"
+    ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath desktopRuntime}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ''}
     echo "arcana dev shell: $(rustc --version), $(cargo --version)"
   '';
 }

@@ -38,7 +38,10 @@ use arcana_storage::{AssetRecord, Digest};
 /// and asset records are revalidated, as described in the [crate
 /// docs](crate).
 pub fn revalidate_package(project_dir: &Path) -> Result<Report, PackageError> {
-    if project_dir.join(RELEASE_FILE).is_file() {
+    if !matches!(
+        project_dir.join(RELEASE_FILE).symlink_metadata(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
         let release = match arcana_package::ReleaseManifest::load(project_dir) {
             Ok(release) => release,
             Err(err) => {
@@ -48,7 +51,7 @@ pub fn revalidate_package(project_dir: &Path) -> Result<Report, PackageError> {
             }
         };
         let mut report = arcana_package::verify_manifest(project_dir, &release);
-        if report.is_valid() {
+        if release.guest_profile == arcana_package::GuestProfile::Native && report.is_valid() {
             // Runtime loads arcana.toml, not release.json. Don't validate one
             // scene and then launch another.
             let loaded =

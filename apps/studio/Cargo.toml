@@ -12,15 +12,26 @@ path = "src/main.rs"
 [dependencies]
 arcana-native-loader.workspace = true
 sha2.workspace = true
-bevy.workspace = true
+bevy = { workspace = true, features = ["serialize"] }
 arcana-project.workspace = true
+arcana-runtime = { workspace = true, features = ["sky"] }
 arcana-export = { path = "../../crates/export" }
 arcana-input = { workspace = true, features = ["bevy"] }
 arcana-mage-bridge.workspace = true
+mage-core = { workspace = true, features = ["cloud", "china"] }
 arcana-inference-local.workspace = true
 arcana-package.workspace = true
 arcana-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 toml.workspace = true
+dirs = "5"
+cosmic-text = "0.12"
+fontdb = "0.16"
+pulldown-cmark = { version = "0.13", default-features = false }
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "net", "time"] }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+unicode-segmentation = "1"

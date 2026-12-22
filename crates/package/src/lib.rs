@@ -26,10 +26,12 @@
 //! `release.json` claims and reports mismatches, missing files and manifest
 //! problems as issues ([`Report`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use arcana_project::{Report, Version};
+use arcana_project::{
+    Manifest, Race, Report, Scene, Version, MAIN_SCENE, PROJECT_MANIFEST, RACE_FILE,
+};
 use arcana_storage::{AssetRecord, Digest};
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +41,11 @@ pub const RELEASE_FILE: &str = "release.json";
 pub const RELEASE_INPUT_FILE: &str = "release.toml";
 /// File suffix identifying asset record JSON files in an objects root.
 pub const ASSET_RECORD_SUFFIX: &str = ".asset.json";
+/// Notice file allowed alongside release metadata (not consumed by the player).
+pub const THIRD_PARTY_NOTICES_FILE: &str = "THIRD-PARTY-NOTICES";
+/// Asset content types that explicitly describe a native executable artifact.
+pub const NATIVE_ONLY_CONTENT_TYPES: &[&str] =
+    &["application/x-native-plugin", "application/x-sharedlib"];
 
 /// Guest execution profile a release is built for.
 ///
@@ -159,8 +166,24 @@ pub struct ReleaseManifest {
     pub entry_scene: String,
     /// Guest execution profile the release targets.
     pub guest_profile: GuestProfile,
+    /// Integrity index for the playable data files in a metered package.
+    /// Legacy and Native releases need not include this index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_files: Vec<ProjectFile>,
     /// Included assets, with digests of the packaged bytes.
     pub assets: Vec<IncludedAsset>,
+}
+
+/// A package-relative project file and the integrity of its packaged bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFile {
+    /// Path relative to the package root.
+    pub path: String,
+    /// SHA-256 digest of the packaged bytes.
+    pub digest: Digest,
+    /// Byte length of the packaged file.
+    pub byte_count: u64,
 }
 
 impl ReleaseManifest {
@@ -469,10 +492,56 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
         format_version: input.format_version.clone(),
         entry_scene: input.entry_scene.clone(),
         guest_profile: input.guest_profile,
+        project_files: if input.guest_profile == GuestProfile::MeteredWasm {
+            index_project_files(package_dir, &input.entry_scene)?
+        } else {
+            Vec::new()
+        },
         assets,
     };
+    if manifest.guest_profile == GuestProfile::MeteredWasm {
+        let report = verify_cosmos_manifest(package_dir, &manifest);
+        if !report.is_valid() {
+            return Err(PackageError::Invalid {
+                file: RELEASE_FILE.into(),
+                message: report
+                    .issues
+                    .iter()
+                    .map(|issue| match &issue.path {
+                        Some(path) => format!("{path}: {}", issue.message),
+                        None => issue.message.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            });
+        }
+    }
     manifest.write_to(package_dir)?;
     Ok(manifest)
+}
+
+fn index_project_files(
+    package_dir: &Path,
+    entry_scene: &str,
+) -> Result<Vec<ProjectFile>, PackageError> {
+    let mut paths = vec![PROJECT_MANIFEST, entry_scene];
+    check_file_path(package_dir, RACE_FILE)?;
+    if package_dir.join(RACE_FILE).is_file() {
+        paths.push(RACE_FILE);
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            validate_rel_path(path)?;
+            check_file_path(package_dir, path)?;
+            let (digest, byte_count) = hash_file(&package_dir.join(path))?;
+            Ok(ProjectFile {
+                path: path.into(),
+                digest,
+                byte_count,
+            })
+        })
+        .collect()
 }
 
 /// Verify a built package: re-hash every included file and check the entry
@@ -480,8 +549,8 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
 /// issues ([`Report`]). A valid report means the package on disk still
 /// matches its `release.json`.
 ///
-/// Files in the package that the manifest does not mention (such as
-/// `release.toml` itself) are not flagged.
+/// Native verification ignores unlisted files. Metered packages must also
+/// pass the closed-set, data-only Cosmos verification.
 pub fn verify(package_dir: &Path) -> Report {
     let mut report = Report::default();
     match ReleaseManifest::load(package_dir) {
@@ -493,6 +562,13 @@ pub fn verify(package_dir: &Path) -> Report {
 
 /// Verify the exact manifest a caller loaded, without reopening release.json.
 pub fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest) -> Report {
+    match manifest.guest_profile {
+        GuestProfile::Native => verify_assets(package_dir, manifest),
+        GuestProfile::MeteredWasm => verify_cosmos_manifest(package_dir, manifest),
+    }
+}
+
+fn verify_assets(package_dir: &Path, manifest: &ReleaseManifest) -> Report {
     let mut report = Report::default();
     if manifest.name.trim().is_empty() {
         report.push(Some("name"), "name must not be empty");
@@ -550,6 +626,185 @@ pub fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest) -> Report
         }
     }
     report
+}
+
+/// Verify a data-only Cosmos package before it is admitted or played. Release
+/// metadata itself is not an authenticity proof: this verifies the indexed
+/// contents against the supplied manifest, not who produced the manifest.
+pub fn verify_cosmos_manifest(package_dir: &Path, manifest: &ReleaseManifest) -> Report {
+    if manifest.guest_profile != GuestProfile::MeteredWasm {
+        let mut report = Report::default();
+        report.push(
+            Some("guest_profile"),
+            "Cosmos requires the metered WASM guest profile",
+        );
+        return report;
+    }
+
+    let mut report = verify_assets(package_dir, manifest);
+    // The build input and notice are metadata, never loaded into the game.
+    let mut allowed = BTreeSet::from([RELEASE_FILE, RELEASE_INPUT_FILE, THIRD_PARTY_NOTICES_FILE]);
+    for asset in &manifest.assets {
+        let media_type = asset
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let native_extension = asset.path.rsplit_once('.').is_some_and(|(_, suffix)| {
+            matches!(
+                suffix.to_ascii_lowercase().as_str(),
+                "dll" | "dylib" | "so" | "exe"
+            )
+        });
+        if native_extension
+            || NATIVE_ONLY_CONTENT_TYPES
+                .iter()
+                .any(|ty| ty.eq_ignore_ascii_case(media_type))
+        {
+            report.push(Some(&asset.path), "Cosmos does not accept native assets");
+        }
+        if asset.path != format!("objects/sha256/{}", asset.digest.0) {
+            report.push(
+                Some(&asset.path),
+                "Cosmos asset path must be content-addressed",
+            );
+        } else {
+            allowed.insert(asset.path.as_str());
+        }
+    }
+
+    let mut verified = BTreeMap::new();
+    for file in &manifest.project_files {
+        let path = file.path.as_str();
+        if !matches!(path, PROJECT_MANIFEST | RACE_FILE) && path != manifest.entry_scene {
+            report.push(Some(path), "unexpected project file in Cosmos index");
+            continue;
+        }
+        if !allowed.insert(path) {
+            report.push(Some(path), "duplicate Cosmos file path");
+            continue;
+        }
+        if let Err(err) = validate_rel_path(path).and_then(|()| check_file_path(package_dir, path))
+        {
+            report.push(Some(path), err.to_string());
+            continue;
+        }
+        match std::fs::read(package_dir.join(path)) {
+            Ok(bytes)
+                if Digest::of(&bytes) == file.digest && bytes.len() as u64 == file.byte_count =>
+            {
+                verified.insert(path, bytes);
+            }
+            Ok(_) => report.push(Some(path), "project file digest or byte count mismatch"),
+            Err(err) => report.push(Some(path), err.to_string()),
+        }
+    }
+    for path in [PROJECT_MANIFEST, manifest.entry_scene.as_str()] {
+        if !manifest.project_files.iter().any(|file| file.path == path) {
+            report.push(
+                Some(path),
+                "required project file missing from Cosmos index",
+            );
+        }
+    }
+    if matches!(manifest.entry_scene.as_str(), PROJECT_MANIFEST | RACE_FILE) {
+        report.push(
+            Some("entry_scene"),
+            "entry scene overlaps other project data",
+        );
+    }
+    verify_cosmos_layout(package_dir, &allowed, &mut report);
+    if !report.is_valid() {
+        return report;
+    }
+
+    let manifest_bytes = &verified[PROJECT_MANIFEST];
+    let project = std::str::from_utf8(manifest_bytes)
+        .map_err(|err| err.to_string())
+        .and_then(|text| Manifest::from_toml(text).map_err(|err| err.to_string()));
+    match project {
+        Ok(project) => {
+            let entry_scene = if project.entry_scene.trim().is_empty() {
+                MAIN_SCENE
+            } else {
+                &project.entry_scene
+            };
+            if entry_scene != manifest.entry_scene {
+                report.push(Some(PROJECT_MANIFEST), "entry scene differs from release");
+            }
+            if project.engine != manifest.engine || project.format != manifest.format_version {
+                report.push(
+                    Some(PROJECT_MANIFEST),
+                    "engine or format version differs from release",
+                );
+            }
+        }
+        Err(err) => report.push(Some(PROJECT_MANIFEST), err),
+    }
+    let scene_path = manifest.entry_scene.as_str();
+    let scene = std::str::from_utf8(&verified[scene_path])
+        .map_err(|err| err.to_string())
+        .and_then(|text| Scene::from_json(text).map_err(|err| err.to_string()));
+    match scene {
+        Ok(scene) => {
+            for issue in arcana_project::validate_scene(&scene).issues {
+                report.push(Some(scene_path), issue.message);
+            }
+            if let Some(bytes) = verified.get(RACE_FILE) {
+                let race = std::str::from_utf8(bytes)
+                    .map_err(|err| err.to_string())
+                    .and_then(|text| Race::from_json(text).map_err(|err| err.to_string()));
+                match race {
+                    Ok(race) => {
+                        for issue in arcana_project::validate_race(&race, &scene).issues {
+                            report.push(Some(RACE_FILE), issue.message);
+                        }
+                    }
+                    Err(err) => report.push(Some(RACE_FILE), err),
+                }
+            }
+        }
+        Err(err) => report.push(Some(scene_path), err),
+    }
+    report
+}
+
+fn verify_cosmos_layout(package_dir: &Path, allowed: &BTreeSet<&str>, report: &mut Report) {
+    let mut directories = BTreeSet::new();
+    for path in allowed {
+        let mut path = *path;
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            directories.insert(parent);
+            path = parent;
+        }
+    }
+    let mut pending = vec![(package_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        let result = std::fs::read_dir(&dir).and_then(|entries| {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let path = format!("{prefix}{}", name.to_string_lossy());
+                let ty = entry.file_type()?;
+                if ty.is_dir() && directories.contains(path.as_str()) {
+                    pending.push((entry.path(), format!("{path}/")));
+                } else if !ty.is_file()
+                    || name.to_str().is_none()
+                    || !allowed.contains(path.as_str())
+                {
+                    report.push(
+                        Some(&path),
+                        "unexpected file or directory in Cosmos package",
+                    );
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            report.push(Some(&prefix), err.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
