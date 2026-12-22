@@ -1,17 +1,370 @@
 //! Mage's streaming conversation, overlaid on the scene.
 
 use super::{
-    author, preferences::InteractionPreferences, viewport::PointerOverlay, Action, Editor, Readout,
+    author, composer, preferences::InteractionPreferences, viewport::PointerOverlay, Action,
+    Editor, Readout,
 };
+use arcana_studio::session::StudioSession;
 use bevy::{
     input::mouse::{MouseScrollUnit, MouseWheel},
     prelude::*,
-    ui::{FocusPolicy, RelativeCursorPosition, ScrollPosition},
-    window::{PrimaryWindow, SystemCursorIcon},
-    winit::cursor::CursorIcon,
+    ui::{
+        DeprecatedInteraction as Interaction, FocusPolicy, RelativeCursorPosition, ScrollPosition,
+    },
+    window::{CursorIcon, PrimaryWindow, SystemCursorIcon},
 };
 use pulldown_cmark::{Event as MarkdownEvent, Parser, Tag, TagEnd};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+fn history_path(root: &Path) -> Result<PathBuf, String> {
+    let home = dirs::data_local_dir().ok_or("No user data directory for chat history.")?;
+    arcana_studio::project_git::private_project_path(root, &home, "scene-chat")
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Conversation {
+    id: u64,
+    turns: Vec<author::Turn>,
+    #[serde(skip)]
+    draft: composer::Composer,
+}
+
+impl Conversation {
+    fn title(&self) -> String {
+        self.turns
+            .first()
+            .map(|turn| {
+                let title = turn.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut short: String = title.chars().take(36).collect();
+                if short.len() < title.len() {
+                    short.push('…');
+                }
+                short
+            })
+            .unwrap_or_else(|| "New conversation".into())
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        query.split_whitespace().all(|word| {
+            self.title().to_lowercase().contains(word)
+                || self.turns.iter().any(|turn| {
+                    turn.prompt.to_lowercase().contains(word)
+                        || author::visible_reply(&turn.reply, true)
+                            .to_lowercase()
+                            .contains(word)
+                })
+        })
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Archive {
+    active: u64,
+    tabs: Vec<u64>,
+    conversations: Vec<Conversation>,
+}
+
+pub(super) struct History {
+    archive: Archive,
+    root: Option<PathBuf>,
+    picker: bool,
+    query: String,
+    revision: u64,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        let mut history = Self {
+            archive: Archive::default(),
+            root: None,
+            picker: false,
+            query: String::new(),
+            revision: 0,
+        };
+        history.create();
+        history
+    }
+}
+
+impl History {
+    fn load(root: &Path) -> Result<Self, String> {
+        let path = history_path(root)?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    root: Some(root.into()),
+                    ..Self::default()
+                });
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut archive: Archive =
+            serde_json::from_reader(io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        let mut ids = std::collections::HashSet::new();
+        let mut tabs = std::collections::HashSet::new();
+        if archive
+            .conversations
+            .iter()
+            .any(|item| !ids.insert(item.id))
+            || !archive.tabs.contains(&archive.active)
+            || archive
+                .tabs
+                .iter()
+                .any(|id| !ids.contains(id) || !tabs.insert(id))
+            || ids.contains(&u64::MAX)
+        {
+            return Err("the file contains invalid conversation IDs or tabs".into());
+        }
+        for item in &mut archive.conversations {
+            for turn in &mut item.turns {
+                if turn.streaming {
+                    turn.streaming = false;
+                    turn.error = Some("This reply was interrupted when Studio closed.".into());
+                }
+            }
+        }
+        Ok(Self {
+            archive,
+            root: Some(root.into()),
+            picker: false,
+            query: String::new(),
+            revision: 1,
+        })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let path = history_path(root)?;
+        std::fs::create_dir_all(path.parent().expect("archive has a directory"))
+            .map_err(|error| error.to_string())?;
+        let json = serde_json::to_vec(&self.archive).map_err(|e| e.to_string())?;
+        // Stage beside the archive for atomic replacement, with private permissions.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let (temp, mut file) = loop {
+            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
+            match options.open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let result = file.write_all(&json).and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| std::fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    fn create(&mut self) {
+        let id = self
+            .archive
+            .conversations
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.archive
+            .conversations
+            .push(Conversation { id, ..default() });
+        self.open(id);
+    }
+
+    fn open(&mut self, id: u64) {
+        if !self.archive.tabs.contains(&id) {
+            self.archive.tabs.push(id);
+        }
+        self.archive.active = id;
+        self.picker = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn active_id(&self) -> u64 {
+        self.archive.active
+    }
+
+    fn item(&self, id: u64) -> Option<&Conversation> {
+        self.archive.conversations.iter().find(|item| item.id == id)
+    }
+
+    fn item_mut(&mut self, id: u64) -> &mut Conversation {
+        self.archive
+            .conversations
+            .iter_mut()
+            .find(|item| item.id == id)
+            .unwrap()
+    }
+
+    pub(super) fn turns(&self) -> &[author::Turn] {
+        &self.item(self.active_id()).unwrap().turns
+    }
+
+    pub(super) fn turns_mut(&mut self, id: u64) -> &mut Vec<author::Turn> {
+        &mut self.item_mut(id).turns
+    }
+
+    fn matches(&self) -> impl Iterator<Item = &Conversation> {
+        let query = self.query.to_lowercase();
+        self.archive
+            .conversations
+            .iter()
+            .rev()
+            .filter(move |item| item.matches(&query))
+    }
+}
+
+pub(super) fn persist(editor: &mut Editor) {
+    editor.chat_history.revision = editor.chat_history.revision.wrapping_add(1);
+    if let Err(error) = editor.chat_history.save() {
+        editor.status = format!("Could not save chat history: {error}");
+    }
+}
+
+pub(super) fn reset_project(editor: &mut Editor, session: &StudioSession) {
+    editor.author_job = None;
+    editor.pending_chat = None;
+    editor.chat_focus = false;
+    editor.command = default();
+    let revision = editor.chat_history.revision.wrapping_add(1);
+    editor.chat_history = session
+        .project_root()
+        .map(History::load)
+        .transpose()
+        .unwrap_or_else(|error| {
+            editor.status =
+                format!("Could not load chat history (original left untouched): {error}");
+            None
+        })
+        .unwrap_or_default();
+    editor.chat_history.revision = revision;
+    editor.chat_epoch = editor.chat_epoch.wrapping_add(1);
+}
+
+pub(super) fn adopt_project(editor: &mut Editor, session: &StudioSession) {
+    if let Some(root) = session.project_root() {
+        // Keep an archive already at a chosen destination intact.
+        match history_path(root) {
+            Ok(path) if path.exists() => {
+                editor.status =
+                    "Chat history not moved: the destination already has an archive.".into();
+                return;
+            }
+            Err(error) => {
+                editor.status = error;
+                return;
+            }
+            _ => {}
+        }
+        editor.chat_history.root = Some(root.into());
+        persist(editor);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TabAction {
+    New,
+    Open(u64),
+    Close(u64),
+    History,
+    Search,
+}
+
+pub(super) fn tab_action(editor: &mut Editor, action: TabAction) {
+    let history = &mut editor.chat_history;
+    let previous = history.active_id();
+    match action {
+        TabAction::New => history.create(),
+        TabAction::Open(id) if history.item(id).is_some() => history.open(id),
+        TabAction::Close(id) => {
+            history.archive.tabs.retain(|tab| *tab != id);
+            if previous == id {
+                if let Some(next) = history.archive.tabs.last().copied() {
+                    history.open(next);
+                } else {
+                    history.create();
+                }
+            }
+        }
+        TabAction::History | TabAction::Search => {
+            history.picker = matches!(action, TabAction::Search) || !history.picker;
+            history.revision = history.revision.wrapping_add(1);
+            editor.chat_focus = false;
+            return;
+        }
+        _ => return,
+    }
+    let next = history.active_id();
+    if previous != next {
+        history.item_mut(previous).draft = std::mem::take(&mut editor.command);
+        editor.command = std::mem::take(&mut history.item_mut(next).draft);
+        editor.chat_focus = false;
+        editor.chat_epoch = editor.chat_epoch.wrapping_add(1);
+    }
+    persist(editor);
+}
+
+pub(super) fn history_input(
+    editor: &mut Editor,
+    event: &bevy::input::keyboard::KeyboardInput,
+    shortcut: bool,
+    paste: Option<String>,
+) -> bool {
+    use bevy::input::keyboard::Key;
+    let history = &mut editor.chat_history;
+    if !history.picker {
+        return false;
+    }
+    match &event.logical_key {
+        Key::Escape => history.picker = false,
+        Key::Enter => {
+            let id = history.matches().next().map(|item| item.id);
+            if let Some(id) = id {
+                tab_action(editor, TabAction::Open(id));
+            }
+            return true;
+        }
+        Key::Backspace => {
+            if shortcut {
+                history.query.clear();
+            } else {
+                history.query.pop();
+            }
+        }
+        _ => {
+            if let Some(text) = paste.as_deref().or_else(|| match &event.logical_key {
+                Key::Character(text) if !shortcut => Some(text.as_str()),
+                Key::Space if !shortcut => Some(" "),
+                _ => None,
+            }) {
+                history
+                    .query
+                    .extend(text.chars().filter(|c| !c.is_control()));
+            }
+        }
+    }
+    history.revision = history.revision.wrapping_add(1);
+    true
+}
+
+pub(super) fn history_open(editor: &Editor) -> bool {
+    editor.chat_history.picker
+}
 
 #[derive(Resource)]
 pub(super) struct Style {
@@ -144,36 +497,31 @@ pub(super) fn load_style(mut commands: Commands, mut fonts: ResMut<Assets<Font>>
         _ => Palette::DARK,
     };
     let preferred = std::env::var("MAGE_FONT").ok();
-    let font = mage_font(preferred.as_deref().or_else(|| state["font"].as_str()))
+    let font = studio_font(preferred.as_deref().or_else(|| state["font"].as_str()))
         .map(|font| fonts.add(font))
         .unwrap_or_default();
     commands.insert_resource(Style { palette, font });
 }
 
-fn mage_font(preferred: Option<&str>) -> Option<Font> {
+fn studio_font(preferred: Option<&str>) -> Option<Font> {
     use fontdb::{Database, Family, Query};
 
     let mut db = Database::new();
     db.load_system_fonts();
     let candidates = [
-        "JetBrains Mono",
-        "Berkeley Mono",
-        "Iosevka",
-        "Fira Code",
-        "Fira Mono",
-        "Cascadia Code",
-        "Source Code Pro",
-        "Hack",
-        "DejaVu Sans Mono",
-        "Menlo",
-        "Consolas",
-        "Liberation Mono",
+        "Inter",
+        "Segoe UI",
+        "Fira Sans",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Arial",
+        "Liberation Sans",
     ];
     for family in preferred
         .into_iter()
         .chain(candidates)
         .map(Family::Name)
-        .chain([Family::Monospace])
+        .chain([Family::SansSerif])
     {
         if let Some(id) = db.query(&Query {
             families: &[family],
@@ -182,9 +530,7 @@ fn mage_font(preferred: Option<&str>) -> Option<Font> {
             if let Some(font) = db
                 .with_face_data(id, |bytes, index| {
                     // Bevy's Font uses the first face in a collection.
-                    (index == 0)
-                        .then(|| Font::try_from_bytes(bytes.to_vec()).ok())
-                        .flatten()
+                    (index == 0).then(|| Font::from_bytes(bytes.to_vec()))
                 })
                 .flatten()
             {
@@ -200,6 +546,8 @@ pub(super) enum ButtonStyle {
     Composer,
     Accent,
     Secondary,
+    Tab,
+    ActiveTab,
 }
 
 impl Style {
@@ -236,6 +584,8 @@ impl Style {
             (ButtonStyle::Composer, Interaction::None) => p.prompt_bg,
             (ButtonStyle::Accent, Interaction::None) => p.chip,
             (ButtonStyle::Secondary, Interaction::None) => p.raised,
+            (ButtonStyle::Tab, Interaction::None) => p.bg,
+            (ButtonStyle::ActiveTab, Interaction::None) => p.selected_bg,
         })
     }
 
@@ -248,8 +598,8 @@ impl Style {
         (
             Text::new(value),
             TextFont {
-                font: self.font.clone(),
-                font_size: size,
+                font: self.font.clone().into(),
+                font_size: size.into(),
                 ..default()
             },
             TextColor(color(rgb)),
@@ -257,6 +607,21 @@ impl Style {
                 max_width: Val::Percent(100.0),
                 ..default()
             },
+        )
+    }
+
+    fn label(
+        &self,
+        value: impl Into<String>,
+        size: f32,
+        rgb: u32,
+    ) -> (Text, TextFont, TextColor, Node) {
+        let (text, font, color, node) = self.text(value, size, rgb);
+        (
+            text,
+            font.with_font_weight(FontWeight::SEMIBOLD),
+            color,
+            node,
         )
     }
 
@@ -270,29 +635,46 @@ impl Style {
 
     pub(super) fn button(
         &self,
-        parent: &mut ChildBuilder,
+        parent: &mut ChildSpawnerCommands,
         label: &str,
         action: Action,
         kind: ButtonStyle,
     ) {
+        let tab = matches!(kind, ButtonStyle::Tab | ButtonStyle::ActiveTab);
+        let active = matches!(kind, ButtonStyle::ActiveTab);
         parent
             .spawn((
-                Button,
+                Interaction::None,
+                FocusPolicy::Block,
                 action,
                 kind,
                 Node {
                     padding: UiRect::axes(Val::Px(9.0), Val::Px(5.0)),
+                    min_height: Val::Px(28.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    border: if tab {
+                        UiRect::bottom(Val::Px(2.0))
+                    } else {
+                        UiRect::all(Val::Px(1.0))
+                    },
+                    border_radius: BorderRadius::all(Val::Px(if tab { 2.0 } else { 6.0 })),
                     ..default()
                 },
                 BackgroundColor(self.button_color(kind, Interaction::None)),
-                BorderRadius::all(Val::Px(5.0)),
+                BorderColor::all(color(if active {
+                    self.palette.primary
+                } else {
+                    self.palette.border
+                })),
             ))
             .with_children(|parent| {
                 let rgb = match kind {
                     ButtonStyle::Accent => self.palette.on_chip,
+                    ButtonStyle::Tab => self.palette.muted,
                     _ => self.palette.text,
                 };
-                parent.spawn(self.text(label, 13.0, rgb));
+                parent.spawn(self.label(label, 13.0, rgb));
             });
     }
 }
@@ -301,9 +683,13 @@ impl Style {
 pub(super) struct Transcript;
 
 #[derive(Component)]
+pub(super) struct TabBar;
+
+#[derive(Component)]
 pub(super) struct Scrollback {
     follows_tail: bool,
     drag_anchor: Option<f32>,
+    chat_epoch: u64,
 }
 
 impl Scrollback {
@@ -311,7 +697,7 @@ impl Scrollback {
         self.follows_tail = to_end;
         self.drag_anchor = None;
         if !to_end {
-            position.offset_y = 0.0;
+            position.0.y = 0.0;
         }
     }
 }
@@ -347,20 +733,31 @@ fn chat_height(height: f32, available: f32) -> f32 {
     height.clamp(164.0_f32.min(max), max)
 }
 
+fn over_resize_border(relative: &RelativeCursorPosition, height: f32) -> bool {
+    // Bevy's normalized coordinates start at -0.5 at the top edge.
+    relative.cursor_over()
+        && relative
+            .normalized
+            .is_some_and(|point| (0.0..=6.0).contains(&((point.y + 0.5) * height)))
+}
+
 pub(super) fn resize_panel(
     mut commands: Commands,
     editor: Res<Editor>,
     settings: Res<super::settings::SettingsView>,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<(Entity, &Window, Option<&CursorIcon>), With<PrimaryWindow>>,
-    mut panel: Single<(&Parent, &mut Node, &RelativeCursorPosition), With<ChatOverlay>>,
+    mut panel: Single<
+        (&ChildOf, &mut Node, &RelativeCursorPosition, &ComputedNode),
+        With<ChatOverlay>,
+    >,
     bounds: Query<&ComputedNode>,
     mut state: Local<(Option<f32>, Option<(f32, f32)>)>,
 ) {
     let (entity, window, icon) = *window;
-    let (parent, node, relative) = &mut *panel;
+    let (parent, node, relative, computed) = &mut *panel;
     let available = bounds
-        .get(parent.get())
+        .get(parent.parent())
         .map(|n| (n.size().y - 24.0 / n.inverse_scale_factor()) * n.inverse_scale_factor())
         .unwrap_or(window.height());
     let current = state.0.unwrap_or(CHAT_INITIAL_HEIGHT);
@@ -368,10 +765,10 @@ pub(super) fn resize_panel(
     let cursor = window.cursor_position();
     let hovered = enabled
         && cursor.is_some()
-        && relative.mouse_over()
-        && relative
-            .normalized
-            .is_some_and(|point| point.y * chat_height(current, available) <= 15.0);
+        && over_resize_border(
+            relative,
+            computed.size().y * computed.inverse_scale_factor(),
+        );
     if !enabled || !mouse.pressed(MouseButton::Left) {
         state.1 = None;
     } else if let Some(cursor) = cursor {
@@ -389,13 +786,12 @@ pub(super) fn resize_panel(
     if node.height != height {
         node.height = height;
     }
-    let active = hovered || state.1.is_some();
     let has_cursor = matches!(icon, Some(CursorIcon::System(SystemCursorIcon::NsResize)));
-    if active && !has_cursor {
+    if hovered && !has_cursor {
         commands
             .entity(entity)
             .insert(CursorIcon::System(SystemCursorIcon::NsResize));
-    } else if !active && has_cursor {
+    } else if !hovered && has_cursor {
         commands.entity(entity).insert(CursorIcon::default());
     }
 }
@@ -403,7 +799,7 @@ pub(super) fn resize_panel(
 #[derive(Component)]
 pub(super) struct ChatLauncher;
 
-pub(super) fn build(root: &mut ChildBuilder, style: &Style, open: bool) {
+pub(super) fn build(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
     root.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -427,7 +823,8 @@ pub(super) fn build(root: &mut ChildBuilder, style: &Style, open: bool) {
                 RelativeCursorPosition::default(),
                 visibility(!open),
                 Name::new("Open chat"),
-                Button,
+                Interaction::None,
+                FocusPolicy::Block,
                 Action::OpenChat,
                 ButtonStyle::Secondary,
                 Node {
@@ -439,11 +836,11 @@ pub(super) fn build(root: &mut ChildBuilder, style: &Style, open: bool) {
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::Center,
                     border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
                     ..default()
                 },
                 BackgroundColor(style.raised()),
-                BorderColor(color(style.palette.border)),
-                BorderRadius::all(Val::Px(6.0)),
+                BorderColor::all(color(style.palette.border)),
             ))
             .with_children(|icon| {
                 let ink = color(style.palette.primary);
@@ -456,10 +853,10 @@ pub(super) fn build(root: &mut ChildBuilder, style: &Style, open: bool) {
                         align_items: AlignItems::Center,
                         justify_content: JustifyContent::Center,
                         column_gap: Val::Px(2.0),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
                         ..default()
                     },
                     BackgroundColor(ink),
-                    BorderRadius::all(Val::Px(4.0)),
                 ))
                 .with_children(|bubble| {
                     for _ in 0..3 {
@@ -467,10 +864,10 @@ pub(super) fn build(root: &mut ChildBuilder, style: &Style, open: bool) {
                             Node {
                                 width: Val::Px(2.0),
                                 height: Val::Px(2.0),
+                                border_radius: BorderRadius::MAX,
                                 ..default()
                             },
                             BackgroundColor(style.raised()),
-                            BorderRadius::MAX,
                         ));
                     }
                     bubble.spawn((
@@ -506,7 +903,7 @@ pub(super) fn dismiss_on_click_away(
     if editor.chat_open
         && preferences.dismiss_chat_on_click_away
         && clicks.just_pressed(MouseButton::Left)
-        && chat.get_single().is_ok_and(|cursor| !cursor.mouse_over())
+        && chat.single().is_ok_and(|cursor| !cursor.cursor_over())
     {
         // Observe the click without consuming it from buttons or viewport picking.
         dismiss(&mut editor);
@@ -531,7 +928,7 @@ pub(super) fn sync_visibility(
     }
 }
 
-fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
+fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
     let p = &style.palette;
     root.spawn((
         ChatOverlay,
@@ -539,27 +936,73 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
         RelativeCursorPosition::default(),
         visibility(open),
         FocusPolicy::Block,
-        BackgroundColor(style.raised().with_alpha(0.68)),
-        BorderColor(color(p.border)),
-        BorderRadius::all(Val::Px(8.0)),
+        BackgroundColor(style.raised().with_alpha(0.96)),
+        BorderColor::all(color(p.border)),
         Node {
             width: Val::Percent(100.0),
             max_width: Val::Px(700.0),
             height: Val::Px(CHAT_INITIAL_HEIGHT),
             max_height: Val::Percent(100.0),
             flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(4.0),
-            padding: UiRect::all(Val::Px(6.0)),
+            row_gap: Val::Px(10.0),
+            padding: UiRect::all(Val::Px(12.0)),
             border: UiRect::all(Val::Px(1.0)),
+            border_radius: BorderRadius::all(Val::Px(12.0)),
             overflow: Overflow::clip(),
             ..default()
         },
     ))
     .with_children(|panel| {
-        panel.spawn(super::row()).with_children(|heading| {
-            heading.spawn(style.text("MAGE", 13.0, p.primary));
-            heading.spawn(style.text("SCENE CHAT", 12.0, p.muted));
-        });
+        panel
+            .spawn(Node {
+                min_height: Val::Px(36.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|heading| {
+                heading
+                    .spawn(Node {
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    })
+                    .with_children(|title| {
+                        title.spawn(style.label("MAGE", 14.0, p.primary));
+                        title.spawn(style.text("SCENE CHAT", 11.0, p.muted));
+                    });
+                heading
+                    .spawn(Node {
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::FlexEnd,
+                        column_gap: Val::Px(5.0),
+                        flex_wrap: FlexWrap::Wrap,
+                        ..default()
+                    })
+                    .with_children(|actions| {
+                        for (label, action) in [
+                            ("+ New", TabAction::New),
+                            ("History", TabAction::History),
+                            ("Search", TabAction::Search),
+                        ] {
+                            style.button(
+                                actions,
+                                label,
+                                Action::ChatTab(action),
+                                ButtonStyle::Secondary,
+                            );
+                        }
+                    });
+            });
+        panel.spawn((
+            TabBar,
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+        ));
         panel
             .spawn(Node {
                 flex_grow: 1.0,
@@ -584,6 +1027,7 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                     Scrollback {
                         follows_tail: true,
                         drag_anchor: None,
+                        chat_epoch: 0,
                     },
                 ))
                 .with_children(|scroll| {
@@ -617,10 +1061,10 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                         right: Val::ZERO,
                         bottom: Val::ZERO,
                         width: Val::Px(6.0),
+                        border_radius: BorderRadius::all(Val::Px(3.0)),
                         ..default()
                     },
                     BackgroundColor(color(p.raised)),
-                    BorderRadius::all(Val::Px(3.0)),
                 ))
                 .with_children(|track| {
                     track.spawn((
@@ -628,10 +1072,10 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                         Node {
                             position_type: PositionType::Absolute,
                             width: Val::Percent(100.0),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             ..default()
                         },
                         BackgroundColor(color(p.muted)),
-                        BorderRadius::all(Val::Px(3.0)),
                     ));
                 });
             });
@@ -645,11 +1089,11 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                     row_gap: Val::Px(6.0),
                     border: UiRect::all(Val::Px(1.0)),
                     max_height: Val::Percent(40.0),
+                    border_radius: BorderRadius::all(Val::Px(6.0)),
                     ..default()
                 },
                 BackgroundColor(color(p.raised)),
-                BorderColor(color(p.border)),
-                BorderRadius::all(Val::Px(6.0)),
+                BorderColor::all(color(p.border)),
             ))
             .with_children(|review| {
                 review.spawn(style.text("Proposal", 14.0, p.primary));
@@ -683,7 +1127,7 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                 },
             ))
             .with_children(|footer| {
-                footer.spawn((style.text("", 13.0, p.muted), Readout::Status));
+                footer.spawn(style.text("Working on it", 12.0, p.muted));
                 footer
                     .spawn((
                         ActivityIndicator,
@@ -700,9 +1144,9 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                                 Node {
                                     width: Val::Px(5.0),
                                     height: Val::Px(5.0),
+                                    border_radius: BorderRadius::MAX,
                                     ..default()
                                 },
-                                BorderRadius::MAX,
                                 BackgroundColor(color(p.primary)),
                             ));
                         }
@@ -712,33 +1156,34 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
             .spawn((
                 Node {
                     flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(Val::Px(4.0)),
-                    // Match the bottom padding plus the one-pixel border.
-                    row_gap: Val::Px(5.0),
+                    padding: UiRect::all(Val::Px(7.0)),
+                    row_gap: Val::Px(6.0),
                     border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(8.0)),
                     ..default()
                 },
                 BackgroundColor(color(p.bg).with_alpha(0.72)),
-                BorderColor(color(p.border)),
-                BorderRadius::all(Val::Px(8.0)),
+                BorderColor::all(color(p.border)),
             ))
             .with_children(|composer| {
                 composer.spawn(super::row()).with_children(|row| {
                     row.spawn((
-                        Button,
+                        Interaction::None,
+                        FocusPolicy::Block,
                         Action::Compose,
                         ButtonStyle::Composer,
                         Node {
                             flex_grow: 1.0,
                             min_width: Val::ZERO,
-                            min_height: Val::Px(32.0),
+                            min_height: Val::Px(38.0),
                             max_height: Val::Px(120.0),
+                            align_items: AlignItems::Center,
                             overflow: Overflow::clip(),
-                            padding: UiRect::all(Val::Px(4.0)),
+                            padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(6.0)),
                             ..default()
                         },
                         BackgroundColor(color(p.prompt_bg)),
-                        BorderRadius::all(Val::Px(6.0)),
                     ))
                     .with_children(|field| {
                         // Bevy only measures text on leaf nodes. Put the
@@ -758,7 +1203,14 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
                                 ));
                             });
                     });
-                    style.button(row, "Send", Action::Author, ButtonStyle::Accent);
+                    row.spawn(Node {
+                        align_self: AlignSelf::Center,
+                        flex_shrink: 0.0,
+                        ..default()
+                    })
+                    .with_children(|send| {
+                        style.button(send, "Send", Action::Author, ButtonStyle::Accent);
+                    });
                 });
                 composer.spawn(style.text(
                     "Enter to send  ·  Shift+Enter for a new line",
@@ -771,6 +1223,7 @@ fn build_panel(root: &mut ChildBuilder, style: &Style, open: bool) {
 
 #[derive(Default)]
 pub(super) struct Rendered {
+    identity: Option<(Entity, u64)>,
     count: usize,
     reply: Option<Entity>,
     reply_visible: bool,
@@ -781,6 +1234,114 @@ pub(super) struct Rendered {
     error: Option<String>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct TabReadout {
+    active: u64,
+    tabs: Vec<(u64, String)>,
+    picker: Option<(String, Vec<(u64, String)>)>,
+}
+
+pub(super) fn refresh_tabs(
+    mut commands: Commands,
+    editor: Res<Editor>,
+    style: Res<Style>,
+    bar: Single<Entity, With<TabBar>>,
+    mut previous: Local<Option<(Entity, TabReadout)>>,
+) {
+    let history = &editor.chat_history;
+    if !editor.is_changed() && previous.as_ref().is_some_and(|(entity, _)| *entity == *bar) {
+        return;
+    }
+    let readout = TabReadout {
+        active: history.active_id(),
+        tabs: history
+            .archive
+            .tabs
+            .iter()
+            .filter_map(|id| history.item(*id).map(|item| (*id, item.title())))
+            .collect(),
+        picker: history.picker.then(|| {
+            (
+                history.query.clone(),
+                history
+                    .matches()
+                    .map(|item| (item.id, item.title()))
+                    .collect(),
+            )
+        }),
+    };
+    if previous
+        .as_ref()
+        .is_some_and(|(entity, old)| *entity == *bar && *old == readout)
+    {
+        return;
+    }
+    commands
+        .entity(*bar)
+        .despawn_children()
+        .with_children(|bar| {
+            bar.spawn(Node {
+                flex_wrap: FlexWrap::Wrap,
+                ..super::row()
+            })
+            .with_children(|row| {
+                for (id, title) in &readout.tabs {
+                    row.spawn(super::row()).with_children(|tab| {
+                        style.button(
+                            tab,
+                            title,
+                            Action::ChatTab(TabAction::Open(*id)),
+                            if *id == readout.active {
+                                ButtonStyle::ActiveTab
+                            } else {
+                                ButtonStyle::Tab
+                            },
+                        );
+                        style.button(
+                            tab,
+                            "×",
+                            Action::ChatTab(TabAction::Close(*id)),
+                            if *id == readout.active {
+                                ButtonStyle::ActiveTab
+                            } else {
+                                ButtonStyle::Tab
+                            },
+                        );
+                    });
+                }
+            });
+            if let Some((query, matches)) = &readout.picker {
+                bar.spawn(style.text(
+                    &if query.is_empty() {
+                        "Chat history · Type to search".into()
+                    } else {
+                        format!("Search: {query}")
+                    },
+                    12.0,
+                    style.palette.text,
+                ));
+                if matches.is_empty() {
+                    bar.spawn(style.text("No matching conversations", 12.0, style.palette.muted));
+                }
+                bar.spawn(Node {
+                    flex_wrap: FlexWrap::Wrap,
+                    ..super::row()
+                })
+                .with_children(|row| {
+                    for (id, title) in matches {
+                        style.button(
+                            row,
+                            title,
+                            Action::ChatTab(TabAction::Open(*id)),
+                            ButtonStyle::Secondary,
+                        );
+                    }
+                });
+            }
+        });
+    *previous = Some((*bar, readout));
+}
+
 pub(super) fn animate_activity(
     editor: Res<Editor>,
     style: Res<Style>,
@@ -789,12 +1350,13 @@ pub(super) fn animate_activity(
     mut footer: Single<&mut Node, (With<StatusFooter>, Without<ActivityIndicator>)>,
     mut dots: Query<(&ActivityDot, &mut BackgroundColor)>,
 ) {
-    let active = editor.author_job.is_some();
-    let footer_display = if active || !editor.status.is_empty() {
-        Display::Flex
-    } else {
-        Display::None
-    };
+    let active = editor.author_job.is_some()
+        || editor
+            .chat_history
+            .turns()
+            .last()
+            .is_some_and(|turn| turn.streaming);
+    let footer_display = if active { Display::Flex } else { Display::None };
     if footer.display != footer_display {
         footer.display = footer_display;
     }
@@ -826,7 +1388,7 @@ pub(super) fn refresh(
     mut review: Single<&mut Node, With<Review>>,
     mut rendered: Local<Rendered>,
 ) {
-    let display = if editor.pending.is_some() {
+    let display = if editor.has_visible_proposal() {
         Display::Flex
     } else {
         Display::None
@@ -834,20 +1396,57 @@ pub(super) fn refresh(
     if review.display != display {
         review.display = display;
     }
-    let Some(turn) = editor.turns.last() else {
-        return;
-    };
-    let streaming = editor.author_job.is_some();
-    let text = reply_text(turn, streaming);
+    let identity = Some((*transcript, editor.chat_epoch));
+    if rendered.identity != identity {
+        commands.entity(*transcript).despawn_children();
+        *rendered = Rendered {
+            identity,
+            ..default()
+        };
+    }
+    let turns = editor.chat_history.turns();
+    for (index, turn) in turns
+        .iter()
+        .enumerate()
+        .skip(rendered.count.min(turns.len().saturating_sub(1)))
+    {
+        let new_turn = index >= rendered.count;
+        render_turn(
+            &mut commands,
+            *transcript,
+            &style,
+            &mut rendered,
+            turn,
+            new_turn,
+        );
+    }
+}
+
+fn render_turn(
+    commands: &mut Commands,
+    transcript: Entity,
+    style: &Style,
+    rendered: &mut Rendered,
+    turn: &author::Turn,
+    new_turn: bool,
+) {
+    let text = reply_text(turn, turn.streaming);
     let reply_visible = !text.is_empty() || turn.error.is_some() || !turn.screenshots.is_empty();
     let p = &style.palette;
-    let new_turn = rendered.count < editor.turns.len();
     if new_turn {
-        commands.entity(*transcript).with_children(|log| {
-            bubble(log, &style, "You", p.secondary, p.prompt_bg, |parent| {
-                parent.spawn(style.text(&turn.prompt, 14.0, p.text));
-            });
-            let reply = bubble(log, &style, "MAGE", p.primary, p.bg, |parent| {
+        commands.entity(transcript).with_children(|log| {
+            bubble(
+                log,
+                &style,
+                "You",
+                p.secondary,
+                p.prompt_bg,
+                true,
+                |parent| {
+                    parent.spawn(style.text(&turn.prompt, 14.0, p.text));
+                },
+            );
+            let reply = bubble(log, &style, "MAGE", p.primary, p.bg, false, |parent| {
                 rendered.captures = Some(
                     parent
                         .spawn(Node {
@@ -866,23 +1465,26 @@ pub(super) fn refresh(
             });
             rendered.reply = Some(reply);
         });
-        rendered.count = editor.turns.len();
+        rendered.count += 1;
         rendered.capture_count = 0;
     } else if text != rendered.text || turn.error != rendered.error {
         if let Some(entity) = rendered.latest {
             commands
                 .entity(entity)
-                .despawn_descendants()
+                .despawn_children()
                 .with_children(|spans| reply_spans(spans, &style, &text, turn.error.as_deref()));
         }
     }
     if new_turn || reply_visible != rendered.reply_visible {
         if let Some(reply) = rendered.reply {
-            commands.entity(reply).insert(bubble_node(if reply_visible {
-                Display::Flex
-            } else {
-                Display::None
-            }));
+            commands.entity(reply).insert(bubble_node(
+                if reply_visible {
+                    Display::Flex
+                } else {
+                    Display::None
+                },
+                false,
+            ));
         }
         rendered.reply_visible = reply_visible;
     }
@@ -927,26 +1529,19 @@ pub(super) fn refresh(
 }
 
 fn reply_text(turn: &author::Turn, streaming: bool) -> String {
-    let mut text = author::visible_reply(&turn.reply, !streaming).trim();
-    if !streaming && turn.error.is_none() && text.is_empty() && turn.screenshots.is_empty() {
-        text = "See the proposal below.";
-    }
-    let mut tools = turn.tools.join("\n");
-    if !tools.is_empty() && !text.is_empty() {
-        tools.push_str("\n\n");
-    }
-    tools.push_str(text);
-    tools
+    author::visible_reply(&turn.reply, !streaming)
+        .trim()
+        .to_owned()
 }
 
-fn reply_spans(parent: &mut ChildBuilder, style: &Style, text: &str, error: Option<&str>) {
+fn reply_spans(parent: &mut ChildSpawnerCommands, style: &Style, text: &str, error: Option<&str>) {
     let p = &style.palette;
     let mut span = |text: &str, rgb| {
         parent.spawn((
             TextSpan::new(text),
             TextFont {
-                font: style.font.clone(),
-                font_size: 14.0,
+                font: style.font.clone().into(),
+                font_size: 14.0.into(),
                 ..default()
             },
             TextColor(color(rgb)),
@@ -1026,37 +1621,46 @@ fn reply_spans(parent: &mut ChildBuilder, style: &Style, text: &str, error: Opti
 }
 
 fn bubble(
-    log: &mut ChildBuilder,
+    log: &mut ChildSpawnerCommands,
     style: &Style,
     title: &str,
     title_color: u32,
     background: u32,
-    body: impl FnOnce(&mut ChildBuilder),
+    outgoing: bool,
+    body: impl FnOnce(&mut ChildSpawnerCommands),
 ) -> Entity {
     log.spawn((
-        bubble_node(Display::Flex),
+        bubble_node(Display::Flex, outgoing),
         BackgroundColor(color(background)),
-        BorderRadius::all(Val::Px(6.0)),
+        BorderColor::all(color(style.palette.border)),
     ))
     .with_children(|parent| {
-        parent.spawn(style.text(title, 13.0, title_color));
+        parent.spawn(style.label(title, 13.0, title_color));
         body(parent);
     })
     .id()
 }
 
-fn bubble_node(display: Display) -> Node {
+fn bubble_node(display: Display, outgoing: bool) -> Node {
     Node {
         display,
         flex_direction: FlexDirection::Column,
         row_gap: Val::Px(5.0),
-        padding: UiRect::all(Val::Px(4.0)),
+        align_self: if outgoing {
+            AlignSelf::FlexEnd
+        } else {
+            AlignSelf::FlexStart
+        },
+        max_width: Val::Percent(if outgoing { 82.0 } else { 94.0 }),
+        padding: UiRect::axes(Val::Px(12.0), Val::Px(9.0)),
+        border: UiRect::all(Val::Px(1.0)),
+        border_radius: BorderRadius::all(Val::Px(12.0)),
         ..default()
     }
 }
 
 pub(super) fn scroll(
-    mut wheel: EventReader<MouseWheel>,
+    mut wheel: MessageReader<MouseWheel>,
     primary: Single<Entity, With<bevy::window::PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut scrollback: Single<
@@ -1084,6 +1688,11 @@ pub(super) fn scroll(
     editor: Res<Editor>,
 ) {
     let (position, viewport, cursor, state) = &mut *scrollback;
+    if state.chat_epoch != editor.chat_epoch {
+        **position = default();
+        state.jump(position, true);
+        state.chat_epoch = editor.chat_epoch;
+    }
     if !editor.chat_open {
         wheel.clear();
         state.drag_anchor = None;
@@ -1107,10 +1716,10 @@ pub(super) fn scroll(
     if let Ok(content) = nodes.get(children[0]) {
         let max =
             ((content.size().y - viewport.size().y) * viewport.inverse_scale_factor()).max(0.0);
-        let delta = if pointer.mouse_over() { movement } else { 0.0 };
-        let next = (proposal_position.offset_y - delta).clamp(0.0, max);
-        if next != proposal_position.offset_y {
-            proposal_position.offset_y = next;
+        let delta = if pointer.cursor_over() { movement } else { 0.0 };
+        let next = (proposal_position.0.y - delta).clamp(0.0, max);
+        if next != proposal_position.0.y {
+            proposal_position.0.y = next;
         }
     }
     let (track_node, pointer, visibility) = &mut *track;
@@ -1124,14 +1733,14 @@ pub(super) fn scroll(
     let handle = scroll_handle(track_height, max);
     let travel = (track_height - handle).max(0.0);
     let top = if max > 0.0 {
-        travel * (position.offset_y / max).clamp(0.0, 1.0)
+        travel * (position.0.y / max).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let pointer_y = pointer.normalized.map(|point| point.y * track_height);
     if !mouse.pressed(MouseButton::Left) || travel == 0.0 {
         state.drag_anchor = None;
-    } else if mouse.just_pressed(MouseButton::Left) && pointer.mouse_over() {
+    } else if mouse.just_pressed(MouseButton::Left) && pointer.cursor_over() {
         if let Some(y) = pointer_y {
             let hit = y - top;
             state.drag_anchor = Some(if (0.0..=handle).contains(&hit) {
@@ -1141,7 +1750,7 @@ pub(super) fn scroll(
             });
         }
     }
-    let delta = if cursor.mouse_over() || (overflowing && pointer.mouse_over()) {
+    let delta = if cursor.cursor_over() || (overflowing && pointer.cursor_over()) {
         movement
     } else {
         0.0
@@ -1151,16 +1760,16 @@ pub(super) fn scroll(
         state.follows_tail = next >= max - 1.0;
         next
     } else if delta != 0.0 && max > 0.0 {
-        let next = (position.offset_y - delta).clamp(0.0, max);
+        let next = (position.0.y - delta).clamp(0.0, max);
         state.follows_tail = next >= max - 1.0;
         next
     } else if state.follows_tail {
         max
     } else {
-        position.offset_y.min(max)
+        position.0.y.min(max)
     };
-    if next != position.offset_y {
-        position.offset_y = next;
+    if next != position.0.y {
+        position.0.y = next;
     }
     let height = Val::Px(handle);
     let top = Val::Px(if max > 0.0 { travel * next / max } else { 0.0 });
@@ -1181,7 +1790,27 @@ fn scroll_handle(track_height: f32, overflow: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Mutex, time::Duration};
+
+    #[test]
+    fn tool_activity_is_not_inserted_in_the_conversation() {
+        let turn = author::Turn {
+            prompt: "Look at the sky".into(),
+            reply: "The sky is clear.".into(),
+            tools: vec!["Inspecting scene".into(), "Screenshot complete".into()],
+            screenshots: Vec::new(),
+            error: None,
+            streaming: false,
+        };
+        assert_eq!(reply_text(&turn, false), "The sky is clear.");
+    }
+    use std::time::Duration;
+
+    fn with_turn(turn: author::Turn) -> Editor {
+        let mut editor = Editor::default();
+        let active = editor.chat_history.active_id();
+        editor.chat_history.turns_mut(active).push(turn);
+        editor
+    }
 
     #[test]
     fn resize_stays_within_the_available_height() {
@@ -1192,18 +1821,35 @@ mod tests {
     }
 
     #[test]
+    fn resize_hover_is_limited_to_the_top_border() {
+        for height in [164.0, 320.0, 700.0] {
+            let hit = |y: f32, cursor_over| {
+                over_resize_border(
+                    &RelativeCursorPosition {
+                        cursor_over,
+                        normalized: Some(Vec2::new(0.0, y / height - 0.5)),
+                    },
+                    height,
+                )
+            };
+            assert!(hit(0.0, true));
+            assert!(hit(5.0, true));
+            assert!(!hit(7.0, true));
+            assert!(!hit(height / 2.0, true));
+            assert!(!hit(height - 1.0, true));
+            assert!(!hit(0.0, false));
+        }
+    }
+
+    #[test]
     fn screenshots_are_above_the_assistant_response() {
         let mut app = App::new();
-        app.insert_resource(Editor {
-            turns: vec![author::Turn {
-                prompt: "Show me the scene".into(),
-                reply: "Here it is".into(),
-                screenshots: vec![(Handle::default(), UVec2::new(640, 480))],
-                tools: vec![],
-                error: None,
-            }],
+        app.insert_resource(with_turn(author::Turn {
+            prompt: "Show me the scene".into(),
+            reply: "Here it is".into(),
+            screenshots: vec![(Handle::default(), UVec2::new(640, 480))],
             ..default()
-        })
+        }))
         .insert_resource(Style {
             palette: Palette::DARK,
             font: Handle::default(),
@@ -1222,19 +1868,13 @@ mod tests {
 
     #[test]
     fn waiting_stays_in_the_footer_until_reply_content_arrives() {
-        let (_sender, receiver) = std::sync::mpsc::channel();
         let mut app = App::new();
-        app.insert_resource(Editor {
-            turns: vec![author::Turn {
-                prompt: "Hello".into(),
-                reply: " \n".into(),
-                tools: vec![],
-                screenshots: vec![],
-                error: None,
-            }],
-            author_job: Some(Mutex::new(receiver)),
+        app.insert_resource(with_turn(author::Turn {
+            prompt: "Hello".into(),
+            reply: " \n".into(),
+            streaming: true,
             ..default()
-        })
+        }))
         .insert_resource(Style {
             palette: Palette::DARK,
             font: Handle::default(),
@@ -1266,13 +1906,20 @@ mod tests {
         world
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(160));
-        world.resource_mut::<Editor>().turns[0].reply = "Hi there!".into();
+        let mut editor = world.resource_mut::<Editor>();
+        let active = editor.chat_history.active_id();
+        editor.chat_history.turns_mut(active)[0].reply = "Hi there!".into();
 
         app.update();
         let world = app.world_mut();
         assert_eq!(world.get::<Node>(reply).unwrap().display, Display::Flex);
         assert_ne!(*world.get::<BackgroundColor>(dot).unwrap(), bright);
-        world.resource_mut::<Editor>().author_job = None;
+        world
+            .resource_mut::<Editor>()
+            .chat_history
+            .turns_mut(active)[0]
+            .streaming = false;
+        world.resource_mut::<Editor>().status = "Project saved to disk".into();
 
         app.update();
         let world = app.world();

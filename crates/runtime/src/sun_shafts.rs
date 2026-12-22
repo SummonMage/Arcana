@@ -5,22 +5,22 @@ use std::{
     time::Instant,
 };
 
-use crate::depth_effect::{self, build_variants, Variants};
+use crate::{
+    depth_effect::{self, build_variants, Variants},
+    fog::FogPass,
+};
 use arcana_project::{EntityId, SunShafts};
 use bevy::{
-    core_pipeline::core_3d::{
-        graph::{Core3d, Node3d},
-        CORE_3D_DEPTH_FORMAT,
+    core_pipeline::{
+        core_3d::CORE_3D_DEPTH_FORMAT,
+        schedule::{Core3d, Core3dSystems},
     },
     prelude::*,
     render::{
-        render_graph::{
-            NodeRunError, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode, ViewNodeRunner,
-        },
         render_resource::{BindGroupLayout, ShaderType, TextureUsages, UniformBuffer},
-        renderer::{RenderContext, RenderDevice, RenderQueue},
-        view::{ExtractedView, ViewDepthTexture, ViewTarget},
-        Extract, ExtractSchedule, Render, RenderApp, RenderSet,
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
 
@@ -114,11 +114,13 @@ impl Plugin for SunShaftsRenderPlugin {
         render_app
             .init_resource::<LivePipelines>()
             .add_systems(ExtractSchedule, extract)
-            .add_systems(Render, apply_live_shader.in_set(RenderSet::Prepare))
-            .add_render_graph_node::<ViewNodeRunner<SunShaftsNode>>(Core3d, SunShaftsLabel)
-            .add_render_graph_edges(
+            .add_systems(Render, apply_live_shader.in_set(RenderSystems::Prepare))
+            .add_systems(
                 Core3d,
-                (Node3d::EndMainPass, SunShaftsLabel, Node3d::Tonemapping),
+                draw_sun_shafts
+                    .after(Core3dSystems::MainPass)
+                    .after(FogPass)
+                    .before(Core3dSystems::EarlyPostProcess),
             );
         app.add_systems(PostUpdate, enable_depth_sampling);
     }
@@ -240,108 +242,94 @@ fn apply_live_shader(
     let _ = request.reply.send(result);
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-pub(crate) struct SunShaftsLabel;
-
-#[derive(Default)]
-struct SunShaftsNode;
-
-impl ViewNode for SunShaftsNode {
-    type ViewQuery = (
-        &'static ExtractedView,
-        &'static ViewDepthTexture,
-        &'static ViewTarget,
-    );
-
-    fn run<'w>(
-        &self,
-        _graph: &mut RenderGraphContext,
-        context: &mut RenderContext<'w>,
-        (view, depth, target): bevy::ecs::query::QueryItem<'w, Self::ViewQuery>,
-        world: &'w World,
-    ) -> Result<(), NodeRunError> {
-        let Some((id, settings)) = &world.resource::<ActiveSunShafts>().0 else {
-            return Ok(());
-        };
-        if !settings.enabled
-            || settings.intensity <= 0.0
-            || depth.texture.format() != CORE_3D_DEPTH_FORMAT
-            || !depth
-                .texture
-                .usage()
-                .contains(TextureUsages::TEXTURE_BINDING)
-        {
-            return Ok(());
-        }
-
-        // The sun is infinitely distant: only the view rotation matters, not camera position.
-        let direction = Vec3::from(settings.direction).normalize_or_zero();
-        let view_from_world = view.world_from_view.compute_matrix().inverse();
-        let clip = view.clip_from_view * (view_from_world * direction.extend(0.0));
-        // Behind the camera, orthographic, or a degenerate projection.
-        if clip.w <= 1e-4 || !clip.is_finite() {
-            return Ok(());
-        }
-        let sun_uv = clip.truncate().truncate() / clip.w * Vec2::new(0.5, -0.5) + Vec2::splat(0.5);
-        let viewport = view.viewport.as_vec4();
-        let dimensions = viewport.zw();
-        if dimensions.min_element() <= 0.0 {
-            return Ok(());
-        }
-        let nearest = sun_uv.clamp(Vec2::ZERO, Vec2::ONE);
-        if ((sun_uv - nearest) * Vec2::new(dimensions.x / dimensions.y, 1.0)).length()
-            >= settings.radius
-        {
-            return Ok(());
-        }
-        let hdr = usize::from(target.is_hdr());
-        let msaa = usize::from(depth.texture.sample_count() > 1);
-        let pipelines = world.resource::<Pipelines>();
-        let custom = world.resource::<LivePipelines>();
-        let revision = world
-            .resource::<LiveSunShaftsShader>()
-            .0
-            .lock()
-            .ok()
-            .map(|state| state.revision);
-        let variants = custom
-            .0
-            .as_ref()
-            .filter(|(stamp, entity, _)| Some(*stamp) == revision && entity == id)
-            .map_or(&pipelines.bundled, |(_, _, variants)| variants);
-
-        let device = world.resource::<RenderDevice>();
-        let mut uniform = UniformBuffer::from(Params {
-            viewport,
-            sun: sun_uv.extend(settings.radius).extend(settings.intensity),
-            tint: Vec3::from(settings.color).extend(0.0),
-        });
-        uniform.write_buffer(device, world.resource::<RenderQueue>());
-        let group = device.create_bind_group(
-            "arcana_sun_shafts",
-            &pipelines.layouts[msaa],
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.binding().unwrap(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth.view()),
-                },
-            ],
-        );
-        let mut pass = context.begin_tracked_render_pass(wgpu::RenderPassDescriptor {
-            label: Some("arcana_sun_shafts"),
-            color_attachments: &[Some(target.get_unsampled_color_attachment())],
-            ..Default::default()
-        });
-        pass.set_viewport(viewport.x, viewport.y, viewport.z, viewport.w, 0.0, 1.0);
-        pass.set_render_pipeline(&variants[msaa][hdr]);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-        Ok(())
+fn draw_sun_shafts(
+    mut context: RenderContext,
+    view: ViewQuery<(&ExtractedView, &ViewDepthStencilTexture, &ViewTarget)>,
+    active: Res<ActiveSunShafts>,
+    pipelines: Res<Pipelines>,
+    custom: Res<LivePipelines>,
+    live_shader: Res<LiveSunShaftsShader>,
+    queue: Res<RenderQueue>,
+) {
+    let (view, depth, target) = view.into_inner();
+    let Some((id, settings)) = &active.0 else {
+        return;
+    };
+    if !settings.enabled
+        || settings.intensity <= 0.0
+        || depth.texture().format() != CORE_3D_DEPTH_FORMAT
+        || !depth
+            .texture()
+            .usage()
+            .contains(TextureUsages::TEXTURE_BINDING)
+    {
+        return;
     }
+
+    // The sun is infinitely distant: only the view rotation matters, not camera position.
+    let direction = Vec3::from(settings.direction).normalize_or_zero();
+    let view_from_world = view.world_from_view.to_matrix().inverse();
+    let clip = view.clip_from_view * (view_from_world * direction.extend(0.0));
+    // Behind the camera, orthographic, or a degenerate projection.
+    if clip.w <= 1e-4 || !clip.is_finite() {
+        return;
+    }
+    let sun_uv = clip.truncate().truncate() / clip.w * Vec2::new(0.5, -0.5) + Vec2::splat(0.5);
+    let viewport = view.viewport.as_vec4();
+    let dimensions = viewport.zw();
+    if dimensions.min_element() <= 0.0 {
+        return;
+    }
+    let nearest = sun_uv.clamp(Vec2::ZERO, Vec2::ONE);
+    if ((sun_uv - nearest) * Vec2::new(dimensions.x / dimensions.y, 1.0)).length()
+        >= settings.radius
+    {
+        return;
+    }
+    let msaa = usize::from(depth.texture().sample_count() > 1);
+    let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
+        return;
+    };
+    let revision = live_shader.0.lock().ok().map(|state| state.revision);
+    let variants = custom
+        .0
+        .as_ref()
+        .filter(|(stamp, entity, _)| Some(*stamp) == revision && entity == id)
+        .map_or(&pipelines.bundled, |(_, _, variants)| variants);
+    let Some(pipeline) = depth_effect::variant(variants, depth, target) else {
+        return;
+    };
+
+    let device = context.render_device();
+    let mut uniform = UniformBuffer::from(Params {
+        viewport,
+        sun: sun_uv.extend(settings.radius).extend(settings.intensity),
+        tint: Vec3::from(settings.color).extend(0.0),
+    });
+    uniform.write_buffer(device, &queue);
+    let group = device.create_bind_group(
+        "arcana_sun_shafts",
+        &pipelines.layouts[msaa],
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.binding().unwrap(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+        ],
+    );
+    let mut pass = context.begin_tracked_render_pass(wgpu::RenderPassDescriptor {
+        label: Some("arcana_sun_shafts"),
+        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        ..Default::default()
+    });
+    pass.set_viewport(viewport.x, viewport.y, viewport.z, viewport.w, 0.0, 1.0);
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -349,12 +337,12 @@ mod tests {
     use super::*;
     use bevy::{
         app::PluginsState,
+        camera::{Hdr, RenderTarget},
         core_pipeline::tonemapping::Tonemapping,
         render::{
-            camera::RenderTarget,
             gpu_readback::{Readback, ReadbackComplete},
             pipelined_rendering::PipelinedRenderingPlugin,
-            render_resource::{Extent3d, Maintain, TextureDimension, TextureFormat},
+            render_resource::{Extent3d, PollType, TextureDimension, TextureFormat},
             RenderPlugin,
         },
         window::ExitCondition,
@@ -371,7 +359,8 @@ mod tests {
             app.sub_app(RenderApp)
                 .world()
                 .resource::<RenderDevice>()
-                .poll(Maintain::Wait);
+                .poll(PollType::wait_indefinitely())
+                .expect("wait for sun-shaft readback");
         }
         assert_eq!(app.world().resource::<Frame>().0.len(), 64 * 64 * 4);
         app.world().resource::<Frame>().0.clone()
@@ -442,8 +431,8 @@ mod tests {
             .world_mut()
             .spawn((
                 Camera3d::default(),
+                RenderTarget::from(output.clone()),
                 Camera {
-                    target: RenderTarget::Image(output.clone()),
                     clear_color: Color::BLACK.into(),
                     ..default()
                 },
@@ -452,8 +441,8 @@ mod tests {
             ))
             .id();
         app.world_mut().spawn(Readback::texture(output)).observe(
-            |event: Trigger<ReadbackComplete>, mut frame: ResMut<Frame>| {
-                frame.0.clone_from(&event.event().0);
+            |event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+                frame.0.clone_from(&event.event().data);
             },
         );
         let baseline = capture(&mut app);
@@ -509,8 +498,7 @@ mod tests {
         assert!(edit(&mut app, &id, None, deadline()).is_ok());
         assert_eq!(capture(&mut app), occluded);
 
-        app.world_mut().get_mut::<Camera>(camera).unwrap().hdr = true;
-        app.world_mut().entity_mut(camera).insert(Msaa::Off);
+        app.world_mut().entity_mut(camera).insert((Hdr, Msaa::Off));
         let hdr = capture(&mut app);
         assert!(red(&hdr, 32, 32) < red(&hdr, 43, 32));
         assert!(red(&hdr, 43, 32) > red(&baseline, 43, 32) + 10);

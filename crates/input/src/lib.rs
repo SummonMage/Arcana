@@ -154,6 +154,7 @@ impl InputState {
 /// The router keeps the held-key set, the viewport and chat focus flags, the
 /// chat text buffer and the pending (unconsumed) mouse-look delta.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "bevy", derive(bevy::prelude::Resource))]
 pub struct InputRouter {
     pressed: HashSet<Key>,
     viewport_focused: bool,
@@ -347,6 +348,7 @@ pub struct GamepadState {
 /// the UI has focus, a follow-mode toggle, and consistent state across device
 /// connect / disconnect / switch.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "bevy", derive(bevy::prelude::Resource))]
 pub struct GamepadRouter {
     device_id: Option<u32>,
     left_stick: (f32, f32),
@@ -459,15 +461,6 @@ impl GamepadRouter {
         self.device_id
     }
 }
-
-// Bevy `Resource` markers, opt-in via the `bevy` feature. The routing logic
-// itself stays Bevy-free; the app shells (Studio, the exported game) enable
-// the feature so the routers can live in a Bevy `World`/`App` as resources.
-#[cfg(feature = "bevy")]
-impl bevy::ecs::system::Resource for InputRouter {}
-
-#[cfg(feature = "bevy")]
-impl bevy::ecs::system::Resource for GamepadRouter {}
 
 /// Input-driven scene camera and the Bevy input bridge, opt-in via the `bevy`
 /// feature. Shared by the Studio editor viewport and the exported game so both

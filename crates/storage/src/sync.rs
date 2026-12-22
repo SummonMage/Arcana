@@ -271,7 +271,7 @@ fn sync<'a>(
                     pending = Some(size.unwrap_or(bytes.len() as u64));
                     check_bytes(&bytes, digest, size)?;
                     if remote.probe(digest)? {
-                        check_bytes(&remote.get(digest)?, digest, size)?;
+                        check_bytes(&remote.get_sized(digest, bytes.len() as u64)?, digest, size)?;
                         report.verified.push(digest.clone());
                     } else {
                         remote.put(digest, &bytes)?;

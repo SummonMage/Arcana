@@ -61,7 +61,12 @@ impl WalkablePlatform {
     }
 }
 
-/// Data-only WASD cube controller. `spawn` is the bottom center of the cube.
+mod player_customization;
+pub use player_customization::{PlayerCustomization, PlayerCustomizationPreset};
+mod player_visual;
+pub use player_visual::{PlayerVisual, PlayerVisualPart, PlayerVisualPreset, PlayerVisualShape};
+
+/// WASD walking controller. `spawn` is the bottom center of the player.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerController {
@@ -602,6 +607,8 @@ pub fn validate_scene(scene: &Scene) -> Report {
         }
         let mut water_seen = false;
         let mut particles_seen = false;
+        let mut player_visual_seen = false;
+        let mut player_customization_seen = false;
         for (j, component) in e.components.iter().enumerate() {
             if component.kind.trim().is_empty() {
                 report.push(
@@ -626,6 +633,30 @@ pub fn validate_scene(scene: &Scene) -> Report {
                     );
                 }
                 player_seen = true;
+            }
+            if component.kind == PlayerVisual::KIND {
+                if player_visual_seen
+                    || PlayerVisual::from_data(&component.data).is_none()
+                    || PlayerController::from_entity(e).is_none()
+                {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        "expected one valid player visual on the player controller entity",
+                    );
+                }
+                player_visual_seen = true;
+            }
+            if component.kind == PlayerCustomization::KIND {
+                if player_customization_seen
+                    || PlayerCustomization::from_data(&component.data).is_none()
+                    || PlayerController::from_entity(e).is_none()
+                {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        "expected one valid player customization on the player controller entity",
+                    );
+                }
+                player_customization_seen = true;
             }
             if component.kind == SkyEnvironment::KIND {
                 if sky_seen || SkyEnvironment::from_data(&component.data).is_none() {
@@ -903,6 +934,7 @@ pub fn default_scene_path(project_dir: &Path) -> PathBuf {
 /// implements [`Default`], yielding an empty project: that is what a tolerant
 /// loader falls back to when the files cannot be read.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "bevy", derive(bevy_ecs::prelude::Resource))]
 pub struct LoadedProject {
     /// The project root this was loaded from.
     pub project_dir: PathBuf,
@@ -918,13 +950,6 @@ pub struct LoadedProject {
     /// Schema validation issues (empty on a clean project).
     pub errors: Vec<String>,
 }
-
-/// `LoadedProject` doubles as a Bevy `Resource` when the `bevy` feature is on,
-/// so the runtime can insert it into a `World` and read it back with
-/// `World::get_resource`. The impl is manual rather than `#[derive(Resource)]`
-/// to keep this data crate's Bevy coupling to a single marker trait.
-#[cfg(feature = "bevy")]
-impl bevy_ecs::system::Resource for LoadedProject {}
 
 /// Resolve a project-relative path without following symlinks. Missing files
 /// are left to the caller since some project inputs are optional.

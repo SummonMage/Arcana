@@ -1,11 +1,12 @@
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bevy::{
     ecs::system::SystemParam,
     prelude::*,
-    text::{ComputedTextBlock, CosmicFontSystem, TextBounds, TextPipeline},
-    ui::FocusPolicy,
+    text::{FontSource, LineBreak, LineHeight, RemSize},
+    ui::{ComputedUiRenderTargetInfo, FocusPolicy},
 };
+use cosmic_text::{fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
@@ -345,17 +346,40 @@ pub(super) struct Layout<'w, 's> {
         's,
         (
             Entity,
-            &'static Parent,
+            &'static ChildOf,
             &'static ComputedNode,
             &'static TextLayout,
             &'static TextFont,
+            Option<&'static LineHeight>,
+            &'static ComputedUiRenderTargetInfo,
         ),
         With<Field>,
     >,
     fonts: Option<Res<'w, Assets<Font>>>,
-    pipeline: Option<ResMut<'w, TextPipeline>>,
-    font_system: Option<ResMut<'w, CosmicFontSystem>>,
-    computed: Local<'s, ComputedTextBlock>,
+    rem_size: Option<Res<'w, RemSize>>,
+    shaper: Local<'s, Shaper>,
+}
+
+// Bevy's Parley glyphs don't expose byte clusters. Keep a separate shaper
+// for editing so click, caret, and selection continue to use UTF-8 offsets.
+#[derive(Default)]
+struct Shaper {
+    fonts: Option<FontSystem>,
+    faces: HashMap<AssetId<Font>, fontdb::ID>,
+}
+
+fn font_metrics(
+    font: &TextFont,
+    line_height: Option<&LineHeight>,
+    target: &ComputedUiRenderTargetInfo,
+    rem_size: RemSize,
+) -> Metrics {
+    let size = font.font_size.eval(target.logical_size(), rem_size);
+    let height = match line_height.copied().unwrap_or_default() {
+        LineHeight::Px(px) => px,
+        LineHeight::RelativeToFont(ratio) => size * ratio,
+    };
+    Metrics::new(size, height)
 }
 
 impl Layout<'_, '_> {
@@ -364,62 +388,60 @@ impl Layout<'_, '_> {
     }
 
     fn shape(&mut self, text: &str) -> Option<Rows> {
-        let (entity, _, node, layout, font) = self.field.get_single().ok()?;
-        let fonts = self.fonts.as_ref()?;
-        let pipeline = self.pipeline.as_mut()?;
-        let font_system = self.font_system.as_mut()?;
+        let (_, _, node, layout, font, line_height, target) = self.field.single().ok()?;
+        let metrics = font_metrics(
+            font,
+            line_height,
+            target,
+            self.rem_size.as_deref().copied().unwrap_or_default(),
+        )
+        .scale(node.inverse_scale_factor().recip());
         let width = node.unrounded_size().x;
-        if width <= 0.0 || !fonts.contains(&font.font) {
+        if width <= 0.0 || metrics.font_size <= 0.0 || metrics.line_height <= 0.0 {
             return None;
         }
-        pipeline
-            .update_buffer(
-                fonts,
-                std::iter::once((entity, 0, text, font, Color::WHITE)),
-                layout.linebreak,
-                layout.justify,
-                TextBounds::new_horizontal(width),
-                node.inverse_scale_factor().recip() as f64,
-                &mut self.computed,
-                font_system,
-            )
-            .ok()?;
-        let face = font_system
-            .0
-            .db()
-            .face(pipeline.get_font_id(font.font.id())?)?;
-        let (family, stretch, style, weight) = (
-            face.families[0].0.clone(),
-            face.stretch,
-            face.style,
-            face.weight,
-        );
-        use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
-        let scale = node.inverse_scale_factor().recip();
-        let mut buffer = Buffer::new(
-            &mut font_system.0,
-            Metrics::relative(font.font_size, 1.2).scale(scale),
-        );
-        buffer.set_size(&mut font_system.0, Some(width), None);
+        let shaper = &mut *self.shaper;
+        let font_system = shaper.fonts.get_or_insert_with(FontSystem::new);
+        let asset_face = if let FontSource::Handle(handle) = &font.font {
+            if let std::collections::hash_map::Entry::Vacant(face) = shaper.faces.entry(handle.id())
+            {
+                let asset = self.fonts.as_ref()?.get(handle)?;
+                let ids = font_system
+                    .db_mut()
+                    .load_font_source(fontdb::Source::Binary(Arc::new(asset.data.clone())));
+                face.insert(*ids.first()?);
+            }
+            let face = font_system.db().face(shaper.faces[&handle.id()])?;
+            Some((
+                face.families.first()?.0.clone(),
+                face.stretch,
+                face.style,
+                face.weight,
+            ))
+        } else {
+            None
+        };
+        let attrs = match (&font.font, &asset_face) {
+            (_, Some((name, stretch, style, weight))) => Attrs::new()
+                .family(Family::Name(name))
+                .stretch(*stretch)
+                .style(*style)
+                .weight(*weight),
+            (FontSource::Family(name), _) => Attrs::new().family(Family::Name(name)),
+            _ => Attrs::new().family(Family::SansSerif),
+        };
+        let mut buffer = Buffer::new(font_system, metrics);
+        buffer.set_size(font_system, Some(width), None);
         buffer.set_wrap(
-            &mut font_system.0,
+            font_system,
             match layout.linebreak {
-                bevy::text::LineBreak::WordBoundary => Wrap::Word,
-                bevy::text::LineBreak::AnyCharacter => Wrap::Glyph,
-                bevy::text::LineBreak::WordOrCharacter => Wrap::WordOrGlyph,
-                bevy::text::LineBreak::NoWrap => Wrap::None,
+                LineBreak::WordBoundary => Wrap::Word,
+                LineBreak::AnyCharacter => Wrap::Glyph,
+                LineBreak::WordOrCharacter => Wrap::WordOrGlyph,
+                LineBreak::NoWrap => Wrap::None,
             },
         );
-        buffer.set_text(
-            &mut font_system.0,
-            &display(text),
-            Attrs::new()
-                .family(Family::Name(&family))
-                .stretch(stretch)
-                .style(style)
-                .weight(weight),
-            Shaping::Advanced,
-        );
+        buffer.set_text(font_system, &display(text), attrs, Shaping::Advanced);
         Some(Rows::new(text, Some(&buffer)))
     }
 }
@@ -440,12 +462,19 @@ pub(super) fn paint(
     mut layout: Layout,
     mut overlay: Local<Overlay>,
 ) {
-    let Ok((_, layer, node, _, font)) = layout.field.get_single() else {
+    let Ok((_, layer, node, _, font, line_height, target)) = layout.field.single() else {
         return;
     };
-    let layer = layer.get();
+    let layer = layer.parent();
     let scale = node.inverse_scale_factor();
     let size = node.unrounded_size();
+    let line_height = font_metrics(
+        font,
+        line_height,
+        target,
+        layout.rem_size.as_deref().copied().unwrap_or_default(),
+    )
+    .line_height;
     let font = font.clone();
     let active = editor.chat_open && editor.chat_focus;
     let draft = &editor.command.draft;
@@ -480,7 +509,6 @@ pub(super) fn paint(
         overlay.state = None;
         return;
     };
-    let line_height = font.font_size * 1.2;
     let mut mark = |row: usize, x: f32, width: f32, rgb: u32, z: i32| {
         let entity = commands
             .spawn((

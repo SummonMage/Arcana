@@ -108,7 +108,7 @@ pub struct ApplyReport {
 /// Every panel reads [`StudioSession::revision`], [`StudioSession::scene`],
 /// [`StudioSession::history`] and [`StudioSession::affected_objects`], so they
 /// can never disagree about the current state.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, bevy::prelude::Resource)]
 pub struct StudioSession {
     bridge: BridgeSession,
     race: Option<Race>,
@@ -215,6 +215,95 @@ impl StudioSession {
     /// The manifest's project name, or no name for an untitled scene.
     pub fn project_name(&self) -> Option<&str> {
         self.project.as_ref().map(|project| project.name.as_str())
+    }
+
+    /// The canonical root of the project, or `None` for an untitled scene.
+    pub fn project_root(&self) -> Option<&Path> {
+        self.project.as_ref().map(|project| project.root.as_path())
+    }
+
+    pub fn replace_project(&mut self, mut next: Self) {
+        next.bridge.advance_past(self.revision());
+        *self = next;
+    }
+
+    /// Attach an untitled scene to a new, empty project folder without
+    /// resetting its revision or undo history.
+    pub fn save_new_project(&mut self, root: &Path) -> Result<(), StudioError> {
+        use arcana_project::{ProjectId, Version};
+
+        if self.project.is_some() {
+            return Err(StudioError::Validation(
+                "project already has a folder".into(),
+            ));
+        }
+        let scene = self.scene().ok_or(StudioError::NoScene)?;
+        validate_candidate(scene, self.race.as_ref())?;
+        let disk_scene = scene.to_json()?;
+        let disk_race = self.race.as_ref().map(Race::to_json).transpose()?;
+        fs::create_dir_all(root)?;
+        let root = root.canonicalize()?;
+        if root.read_dir()?.next().transpose()?.is_some() {
+            return Err(StudioError::Validation(
+                "choose a new or empty folder for the project".into(),
+            ));
+        }
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| StudioError::Validation("project folder needs a name".into()))?
+            .to_owned();
+        let manifest = Manifest {
+            project: ProjectId(name.clone()),
+            format: Version {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            },
+            engine: Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            entry_scene: MAIN_SCENE.into(),
+            bevy: Some("0.15".into()),
+            license: None,
+        };
+        let manifest = manifest.to_toml()?;
+        let scene_path = root.join(MAIN_SCENE);
+        let race_path = root.join(RACE_FILE);
+        let scene_dir = scene_path.parent().expect("main scene has a directory");
+        fs::create_dir(scene_dir)?;
+        let mut written = Vec::new();
+        let mut write_new = |path: &Path, data: &str| -> io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            written.push(path.to_owned());
+            file.write_all(data.as_bytes())?;
+            file.sync_all()
+        };
+        let result = (|| {
+            write_new(&scene_path, &disk_scene)?;
+            if let Some(race) = &disk_race {
+                write_new(&race_path, race)?;
+            }
+            write_new(&root.join(PROJECT_MANIFEST), &manifest)
+        })();
+        if let Err(error) = result {
+            for path in written.into_iter().rev() {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir(scene_dir);
+            return Err(error.into());
+        }
+        self.project = Some(ProjectScene {
+            root,
+            name,
+            relative_path: MAIN_SCENE.into(),
+            disk_scene,
+            disk_race,
+            assets: Vec::new(),
+        });
+        Ok(())
     }
 
     /// Absolute path of the open scene document, when backed by a project.

@@ -1,4 +1,17 @@
-#import bevy_render::view::View
+// Prefix of Bevy's ViewUniform through the last field used by the sky.
+// Binding 0 still supplies the full uniform. Keep this shader standalone WGSL
+// so both the bundled pipeline and the live preview can compile it.
+struct View {
+    clip_from_world: mat4x4<f32>,
+    unjittered_clip_from_world: mat4x4<f32>,
+    world_from_clip: mat4x4<f32>,
+    world_from_view: mat4x4<f32>,
+    view_from_world: mat4x4<f32>,
+    clip_from_view: mat4x4<f32>,
+    view_from_clip: mat4x4<f32>,
+    world_position: vec3<f32>,
+    exposure: f32,
+}
 
 struct Sky {
     tint_exposure: vec4<f32>,
@@ -13,6 +26,8 @@ struct Sky {
     cloud_axes: vec4<f32>,
     // Mode (0 = layer, 1 = volume), thickness, shadow, reserved.
     cloud_volume: vec4<f32>,
+    // World-space direction toward the scene's sun.
+    sun: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -118,7 +133,6 @@ fn noise3(p: vec3<f32>) -> f32 {
     return mix(near, far, w.z);
 }
 
-const CLOUD_SUN = vec3(-0.5505, 0.7207, 0.4004);
 
 fn cloud_body(xz: vec2<f32>, h: f32, height_scale: f32, billow: f32, morph: vec2<f32>) -> f32 {
     let weather = noise(xz + morph * 0.36);
@@ -183,7 +197,7 @@ fn volume_clouds(
     let detail = sky.cloud_detail.x;
     let morph = sky.cloud_motion.zw;
     let height_scale = sqrt(thickness) * mix(1.0, 3.2, billow);
-    let light_xz = CLOUD_SUN.xz * scale;
+    let light_xz = sky.sun.xz * scale;
     let light_stride = vec2(dot(sky.cloud_axes.xy, light_xz), dot(sky.cloud_axes.zw, light_xz));
     let extinction = sky.cloud_tint_opacity.a * 6.5;
     let shadow = sky.cloud_volume.z;
@@ -233,10 +247,10 @@ fn volume_clouds(
         if shadow > 0.0 {
             // Three probes toward the light reveal sunlit rims and cast
             // shadows between lobes without a nested full ray march.
-            let light_step = min(0.48, (1.0 - h) * thickness / (3.0 * CLOUD_SUN.y));
+            let light_step = min(0.48, (1.0 - h) * thickness / (3.0 * sky.sun.y));
             for (var j = 0u; j < 3u; j += 1u) {
                 let d = (f32(j) + 0.5) * light_step;
-                let hh = h + CLOUD_SUN.y * d / thickness;
+                let hh = h + sky.sun.y * d / thickness;
                 let sample = cloud_body(xz + light_stride * d, hh, height_scale, billow, morph);
                 light_depth += cloud_mask(sample, hh, threshold, edge) * light_step;
             }
@@ -264,11 +278,16 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let ground_mist = mix(horizon, tint * 0.62, 0.70);
     let sky_color = mix(ground_mist, horizon, smoothstep(-1.0, 0.0, height));
     var base = srgb_to_linear(mix(sky_color, zenith, pow(max(height, 0.0), 0.64)));
+    let sun_alignment = dot(direction, sky.sun.xyz);
+    let halo = smoothstep(0.97, 1.0, sun_alignment);
+    let disk = smoothstep(0.9994, 0.99962, sun_alignment);
+    base += vec3(0.48, 0.35, 0.18) * halo * halo;
+    base += vec3(2.6, 2.35, 1.9) * disk;
 
     let coverage = sky.cloud_shape.x;
     let density = sky.cloud_tint_opacity.a;
     let cloud = srgb_to_linear(sky.cloud_tint_opacity.rgb);
-    let sunward = dot(direction, CLOUD_SUN) * 0.5 + 0.5;
+    let sunward = sun_alignment * 0.5 + 0.5;
     if coverage > 0.0 && density > 0.0 && sky.cloud_volume.x > 0.5 {
         let volume = volume_clouds(direction, view.world_position + in.origin_offset, cloud, sunward, in.position.xy);
         base = base * (1.0 - volume.a) + volume.rgb;

@@ -33,20 +33,23 @@ target is entity or asset; optional filters: id (exact), contains (ID/prefab or 
 To locate the current sky before a sky edit when the snapshot is compact, use {"tool":"inspect","args":{"target":"entity","component":"SkyEnvironment"}}.
 For a cloud depth or realism complaint, check clouds.mode before tuning: Layered is a flat sky effect and thickness and self-shadowing require Volumetric. For a first request for 3D clouds, use setClouds with only enabled=true and mode="volumetric" in settings unless the user requests specific settings; this loads the bundled authored baseline. If needed, use the top-level skyColor field on that operation and add sun shafts separately. Don't invent cloud settings in a raw SkyEnvironment. Do not claim that a settings change made the clouds look better until you have seen it applied.
 Sky shader: {"tool":"sky_shader","args":{"action":"read"}}, {"tool":"sky_shader","args":{"action":"edit","find":"<exact unique text>","replace":"<new text>"}}, {"tool":"sky_shader","args":{"action":"apply","wgsl":"<full shader source>"}}, or {"tool":"sky_shader","args":{"action":"reset"}}.
-Use this only for requests specifically about shader code or a live shader experiment, not for ordinary sky, cloud, appearance, or unrelated requests. For ordinary visual tweaks use scene settings and the normal edit workflow; never rewrite shader code automatically. Read the active WGSL before editing it. Prefer edit for a small change: find must match exactly once in the current WGSL. Apply takes a full replacement (up to 32 KiB), not a patch or Markdown fence. Preserve the first line `#import bevy_render::view::View`, the `vertex` and `fragment` entry points, and the existing binding and uniform layouts. Reset restores the bundled shader.
+Use this only for requests specifically about shader code or a live shader experiment, not for ordinary sky, cloud, appearance, or unrelated requests. For ordinary visual tweaks use scene settings and the normal edit workflow; never rewrite shader code automatically. Read the active WGSL before editing it. Prefer edit for a small change: find must match exactly once in the current WGSL. Apply takes a full replacement (up to 32 KiB), not a patch or Markdown fence. Keep the WGSL standalone without `#import`; preserve the `View` struct, the `vertex` and `fragment` entry points, and the existing binding and uniform layouts. Reset restores the bundled shader.
 Apply/edit/reset are temporary live previews, not scene edits: saving the project does not save the shader. Wait for Studio's result. If compilation fails, use the diagnostic to correct the WGSL and retry when appropriate; do not claim a failed edit was applied. After a successful change, take a fresh sky screenshot to check the compiled result before reporting how it looks. Distinguish compiler success from what the screenshot verifies.
 Material shaders: {"tool":"material_shader","args":{"action":"list"}} lists live targets. Read source with the exact entity ID and kind, e.g. {"tool":"material_shader","args":{"action":"read","entity":"pond","kind":"water"}}. Kinds: water, smoke, fire, sun_shafts, fog. Build-only edit (exact unique find/replace), apply (full WGSL), and reset use the same target fields. Read before rewriting; preserve the existing shader interface. Changes are session-only and affect only that target. Compile failures keep the last working shader. Verify the result with {"tool":"screenshot","args":{"entity":"pond"}} or a custom view.
 Playtest: {"tool":"playtest","args":{"inputs":[{"keys":"w","ticks":20},{"keys":"r","ticks":1}],"expect":{"finished":false,"checkpoints":0,"status":"ready","grounded":true,"moved":true,"resets":1}}}
 Each tick is 50 ms; keys are lowercase WASD combinations, "" to idle, or "r" to restart once at segment start. Up to 64 segments and 1200 ticks; inputs may be empty. W=-Z and D=+X. Status values: no_race, ready, running, finished, timed_out. All expectations are optional and checked at the end, except moved means any horizontal movement. Optionally include "draft":{"version":1,"operations":[...]} inside playtest args to test a validated draft without applying it. If you propose edits, finish with your normal arcana-edits response; the tested draft is never staged automatically.
 "#;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Turn {
     pub(super) prompt: String,
     pub(super) reply: String,
     pub(super) tools: Vec<String>,
+    #[serde(skip)]
     pub(super) screenshots: Vec<(Handle<Image>, UVec2)>,
     pub(super) error: Option<String>,
+    #[serde(default)]
+    pub(super) streaming: bool,
 }
 
 pub(super) enum Event {
@@ -364,11 +367,7 @@ fn capture_game(
         .to_rgb8();
     rgb.save(png.path())
         .map_err(|error| format!("Cannot encode the game screenshot: {error}"))?;
-    let image = Image::from_dynamic(
-        rgb.into(),
-        true,
-        bevy::render::render_asset::RenderAssetUsages::default(),
-    );
+    let image = Image::from_dynamic(rgb.into(), true, bevy::asset::RenderAssetUsages::default());
     let _ = events.send(Event::Screenshot(image));
     Ok((png, size, frame.position, frame.direction))
 }
@@ -427,7 +426,7 @@ fn screenshot_framing(request: &str, turns: &[Turn]) -> Option<super::game_captu
     })
 }
 
-pub(super) fn start(editor: &mut Editor, session: &StudioSession) -> Result<Job, String> {
+pub(super) fn start(editor: &Editor, session: &StudioSession) -> Result<Job, String> {
     let scene = session.scene().ok_or("Open a scene first")?;
     let request = editor.command.text().trim();
     if request.is_empty() {
@@ -440,12 +439,12 @@ pub(super) fn start(editor: &mut Editor, session: &StudioSession) -> Result<Job,
         race: session.race().cloned(),
         revision: session.revision(),
         inspect: scene_tools::Inspection::new(scene, session),
-        screenshot_framing: screenshot_framing(request, &editor.turns),
+        screenshot_framing: screenshot_framing(request, editor.chat_history.turns()),
     };
     let prompt = format!(
         "{}\n{TOOL_INSTRUCTIONS}\nSnapshot: {context}\nPrior conversation: {}\nUser request: {request}",
         scene_tools::INSTRUCTIONS,
-        conversation(&editor.turns),
+        conversation(editor.chat_history.turns()),
     );
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
@@ -908,7 +907,7 @@ pub(super) fn poll(
     live: Res<super::live::LiveWalk>,
     sky_shader: Option<Res<LiveSkyShader>>,
     shaders: material_tools::Shaders,
-    mut captures: EventWriter<super::game_capture::Request>,
+    mut captures: MessageWriter<super::game_capture::Request>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let Some(job) = &editor.author_job else {
@@ -927,7 +926,7 @@ pub(super) fn poll(
                     tools.push(report);
                 }
                 Ok(Event::Capture(request)) => {
-                    captures.send(request);
+                    captures.write(request);
                 }
                 Ok(Event::SkyShader {
                     revision,
@@ -960,7 +959,13 @@ pub(super) fn poll(
     if delta.is_empty() && tools.is_empty() && screenshots.is_empty() && result.is_none() {
         return;
     }
-    let turn = editor.turns.last_mut().expect("a job has a chat turn");
+    let conversation = editor.author_conversation;
+    let active = editor.chat_history.active_id() == conversation;
+    let turn = editor
+        .chat_history
+        .turns_mut(conversation)
+        .last_mut()
+        .expect("a job has a chat turn");
     turn.screenshots.extend(screenshots);
     if !tools.is_empty() {
         turn.reply.clear();
@@ -968,18 +973,22 @@ pub(super) fn poll(
     }
     turn.reply.push_str(&delta);
     if let Some(result) = result {
+        turn.streaming = false;
         match result {
             Ok(reply) => turn.reply = reply,
             Err(error) => turn.error = Some(error),
         }
+        let proposal_reply =
+            (turn.error.is_none() && turn.reply.contains(FENCE)).then(|| turn.reply.clone());
         editor.author_job = None;
-        editor.status = "Ready".into();
-        let turn = editor.turns.last().unwrap();
-        if turn.error.is_none() && turn.reply.contains(FENCE) {
+        if active {
+            editor.status = "Ready".into();
+        }
+        if let Some(reply) = proposal_reply {
             let review = if editor.pending.is_some() {
                 Err("Mage's proposal could not be staged while another review is open.".into())
             } else {
-                edit_block(&turn.reply)
+                edit_block(&reply)
                     .ok_or_else(|| "Mage returned an incomplete scene edit batch.".to_owned())
                     .and_then(|block| {
                         let scene = session.scene().ok_or("No open scene")?;
@@ -989,21 +998,37 @@ pub(super) fn poll(
                         review_with_race(&session, proposal, EditSource::Generated, race)
                     })
             };
-            match review {
-                Ok(review) if live.is_walking() => {
+            let error = match review {
+                Ok(review) if active && live.is_walking() => {
                     match super::apply_pending(&mut editor, &mut session, review, false) {
-                        Ok(_) => editor.status.clear(),
-                        Err(error) => editor.turns.last_mut().unwrap().error = Some(error),
+                        Ok(_) => {
+                            editor.status.clear();
+                            None
+                        }
+                        Err(error) => Some(error),
                     }
                 }
                 Ok(review) => {
                     stage_review(&mut editor, Ok(review));
-                    editor.status =
-                        "MAGE edits ready for review. Apply to update the scene.".into();
+                    editor.pending_chat = Some(conversation);
+                    if active {
+                        editor.status =
+                            "MAGE edits ready for review. Apply to update the scene.".into();
+                    }
+                    None
                 }
-                Err(error) => editor.turns.last_mut().unwrap().error = Some(error),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                editor
+                    .chat_history
+                    .turns_mut(conversation)
+                    .last_mut()
+                    .unwrap()
+                    .error = Some(error);
             }
         }
+        super::chat::persist(&mut editor);
     }
 }
 

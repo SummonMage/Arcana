@@ -35,3 +35,6 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["rt", "net", "time"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 unicode-segmentation = "1"
+git2.workspace = true
+ureq.workspace = true
+url = "2"

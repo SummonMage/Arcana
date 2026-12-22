@@ -50,8 +50,10 @@ pub mod native_workflow;
 pub mod packaging;
 pub mod performance;
 pub mod plugin;
+pub mod project_git;
 pub mod proposals;
 pub mod session;
 pub mod spawn_targeting;
+pub mod studio_git;
 
 pub use arcana_project::{EntityId, LoadedProject, Scene};

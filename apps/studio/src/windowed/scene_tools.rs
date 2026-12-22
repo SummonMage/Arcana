@@ -4,8 +4,8 @@
 use super::*;
 use arcana_mage_bridge::BridgeSession;
 use arcana_project::{
-    CloudSettings, ParticleEmitter, PlayerController, Race, Scene, SkyClouds, SkyEnvironment,
-    SunShafts, WalkablePlatform, WaterSurface,
+    CloudSettings, ParticleEmitter, PlayerController, PlayerCustomization, PlayerVisual, Race,
+    Scene, SkyClouds, SkyEnvironment, SunShafts, WalkablePlatform, WaterSurface,
 };
 use arcana_runtime::scene::{parse_transform, BoxMesh};
 use arcana_storage::AssetRecord;
@@ -57,12 +57,33 @@ const COMPONENTS: &[ComponentSpec] = &[
     },
     ComponentSpec {
         kind: PlayerController::KIND,
-        describe: r#"{"spawn":[footX,footY,footZ],"size":1,"speed":4}; all required. Creates the visible player cube with gravity, platform collision and a follow camera. Put spawn on the floor, use a separate entity, and add at most one controller. Default controls: WASD moves and R resets the player."#,
+        describe: r#"{"spawn":[footX,footY,footZ],"size":1,"speed":4}; all required. Creates the walking player with gravity, platform collision and a follow camera. Put spawn on the floor, use a separate entity, and add at most one controller. Edit its appearance with PlayerVisual. Default controls: WASD moves and R resets the player."#,
         validate: |data| {
             object_keys(data, &["spawn", "size", "speed"])
                 && serde_json::from_value::<PlayerController>(data.clone())
                     .is_ok_and(|value| value.is_valid())
         },
+    },
+    ComponentSpec {
+        kind: PlayerVisual::KIND,
+        describe: concat!(
+            r#"Attach to the same entity as PlayerController. Preset example: {"mode":"preset","preset":"robot","primary":[0.2,0.5,0.8],"accent":[1,0.8,0.2]}. "#,
+            "Presets: robot, explorer, cube. Both sRGB color overrides are optional; cube uses primary only. ",
+            r#"Custom example: {"mode":"parts","parts":[{"shape":"box","offset":[0,0.5,0],"size":[0.5,1,0.4],"rotation":[0,0,0],"color":[0.2,0.5,0.8]}]}. "#,
+            "Use 1–32 parts; shapes: box, cylinder, icosphere. Offset is relative to the feet (each axis -10–10); ",
+            "size per axis 0.01–10 world units; optional XYZ rotation in degrees, -360–360; sRGB channels 0–1. ",
+            "Appearance follows the actual player in Studio and Player without changing movement, collision, or race logic.",
+        ),
+        validate: |data| PlayerVisual::from_data(data).is_some(),
+    },
+    ComponentSpec {
+        kind: PlayerCustomization::KIND,
+        describe: concat!(
+            r#"Attach to PlayerController. Example: {"presets":[{"id":"robot","label":"Robot","visual":{"mode":"preset","preset":"robot"}},{"id":"explorer","label":"Explorer","visual":{"mode":"preset","preset":"explorer"}}],"default_preset":"robot"}. "#,
+            "Each visual follows the PlayerVisual schema. Use this only when the user asks for an in-game character creator, appearance selection, or customization options. ",
+            "This enables an appearance picker on the actual playable character; [ and ] cycle options in Player.",
+        ),
+        validate: |data| PlayerCustomization::from_data(data).is_some(),
     },
     ComponentSpec {
         kind: SkyEnvironment::KIND,
@@ -411,6 +432,7 @@ Operations run in order as one reviewed batch, at most 64. Additional operation 
 {"op":"removeEntity","entity":"id"}
 {"op":"setComponent","entity":"id","component":{"kind":"Transform","data":{"translation":[1,0,0]}}}
 {"op":"setClouds","settings":{"enabled":true,"mode":"volumetric"}}
+{"op":"setPlayerVisual","visual":{"mode":"preset","preset":"robot"}}
 {"op":"removeComponent","entity":"id","kind":"Transform"}
 {"op":"setRace","checkpoints":["id1","id2","id3"],"timeLimitMs":null}
 {"op":"clearRace"}
@@ -429,9 +451,15 @@ Use enabled:true when adding or showing clouds, enabled:false to hide them witho
 their settings, and animated:false to freeze motion.
 For sky color, edit SkyEnvironment, preserving its clouds; create it first if setting both
 a custom sky color and clouds in a scene without a sky.
+For walking character changes, use setPlayerVisual on the actual PlayerController, never a
+separate decorative entity. It replaces the whole visual; preserve unrelated colors and parts.
+If a controller doesn't exist, create one first in the same ordered batch.
+For in-game appearance selection or character creation, set PlayerCustomization on that same
+controller with named choices (including custom parts and colors when requested); preserve
+existing choices when adding one.
 For a walking race, add a PlayerController on a separate entity if needed and setRace with
 ordered checkpoint IDs. Give each checkpoint a Transform at the floor surface, not the center
-height of the player cube. Keep checkpoints more than 2 world units apart and reachable on the
+height of the player. Keep checkpoints more than 2 world units apart and reachable on the
 current floor. Player times the lap from first movement; R restarts the run.
 Never invent absent components, hierarchies, asset bindings, or runtime capabilities. For an
 unsupported part, say what is missing. Omit the fenced block for answers without planned edits."#;
@@ -487,6 +515,9 @@ enum Operation {
         sky_color: Option<[f32; 3]>,
         #[serde(default)]
         reset_to_baseline: bool,
+    },
+    SetPlayerVisual {
+        visual: PlayerVisual,
     },
     SetRace {
         checkpoints: Vec<EntityId>,
@@ -657,6 +688,38 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
                     let current = BridgeSession::simulate_changes(scene, &changes)
                         .map_err(|error| error.to_string())?;
                     cloud_change(&current, settings, sky_color, reset_to_baseline)?
+                }
+                Operation::SetPlayerVisual { visual } => {
+                    if !visual.is_valid() {
+                        return Err("Invalid PlayerVisual settings".into());
+                    }
+                    let current = BridgeSession::simulate_changes(scene, &changes)
+                        .map_err(|error| error.to_string())?;
+                    let player = current
+                        .entities
+                        .iter()
+                        .find(|entity| PlayerController::from_entity(entity).is_some())
+                        .ok_or("Add a PlayerController before setting the player appearance")?;
+                    if let Some(mut customization) = PlayerCustomization::from_entity(player) {
+                        let index = customization.default_index();
+                        customization.presets[index].visual = visual.clone();
+                        changes.push(Change::SetComponent {
+                            entity: player.id.clone(),
+                            component: SceneComponent {
+                                kind: PlayerCustomization::KIND.into(),
+                                data: serde_json::to_value(customization)
+                                    .map_err(|error| error.to_string())?,
+                            },
+                        });
+                    }
+                    Change::SetComponent {
+                        entity: player.id.clone(),
+                        component: SceneComponent {
+                            kind: PlayerVisual::KIND.into(),
+                            data: serde_json::to_value(&visual)
+                                .map_err(|error| error.to_string())?,
+                        },
+                    }
                 }
                 Operation::SetRace {
                     checkpoints,

@@ -171,7 +171,7 @@ pub(super) fn drive(
     if live.needs_sync(&session) {
         live.sync(&session);
     }
-    let accepts_input = windows.get_single().is_ok_and(|window| window.focused)
+    let accepts_input = windows.single().is_ok_and(|window| window.focused)
         && !editor.chat_focus
         && !settings.is_open()
         && layout.drag.is_none();
@@ -211,7 +211,7 @@ pub(super) fn drive(
         );
     }
 
-    if let Ok(mut transform) = camera.get_single_mut() {
+    if let Ok(mut transform) = camera.single_mut() {
         *transform = walk.camera_transform();
     }
 }

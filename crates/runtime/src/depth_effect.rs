@@ -3,12 +3,11 @@
 use std::{borrow::Cow, num::NonZeroU64};
 
 use bevy::{
-    image::BevyDefault,
     prelude::Camera3d,
     render::{
         render_resource::{BindGroupLayout, RenderPipeline, TextureFormat, TextureUsages},
         renderer::RenderDevice,
-        view::ViewTarget,
+        view::{ViewDepthStencilTexture, ViewTarget},
     },
 };
 use wgpu::naga;
@@ -42,8 +41,28 @@ pub(crate) fn enable_depth_sampling(camera: &mut Camera3d) {
     camera.depth_texture_usages = (usage | TextureUsages::TEXTURE_BINDING).into();
 }
 
-/// Indexed by multisampled depth, then HDR color.
-pub(crate) type Variants = [[RenderPipeline; 2]; 2];
+const COLOR_FORMATS: [TextureFormat; 5] = [
+    TextureFormat::Rgba8UnormSrgb,
+    TextureFormat::Rgba8Unorm,
+    TextureFormat::Bgra8UnormSrgb,
+    TextureFormat::Bgra8Unorm,
+    TextureFormat::Rgba16Float,
+];
+
+/// Indexed by multisampled depth, then the target's actual color format.
+pub(crate) type Variants = [[RenderPipeline; COLOR_FORMATS.len()]; 2];
+
+pub(crate) fn variant<'a>(
+    variants: &'a Variants,
+    depth: &ViewDepthStencilTexture,
+    target: &ViewTarget,
+) -> Option<&'a RenderPipeline> {
+    let msaa = usize::from(depth.texture().sample_count() > 1);
+    let color = COLOR_FORMATS
+        .iter()
+        .position(|format| *format == target.main_texture_format())?;
+    Some(&variants[msaa][color])
+}
 
 pub(crate) fn layouts(device: &RenderDevice, min_size: NonZeroU64) -> [BindGroupLayout; 2] {
     std::array::from_fn(|msaa| {
@@ -101,14 +120,10 @@ pub(crate) fn build_variants(
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("arcana_depth_effect"),
-                bind_group_layouts: &[&layouts[msaa]],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&layouts[msaa])],
+                immediate_size: 0,
             });
-            [
-                TextureFormat::bevy_default(),
-                ViewTarget::TEXTURE_FORMAT_HDR,
-            ]
-            .map(|format| {
+            COLOR_FORMATS.map(|format| {
                 device
                     .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some("arcana_depth_effect"),
@@ -132,7 +147,7 @@ pub(crate) fn build_variants(
                         primitive: Default::default(),
                         depth_stencil: None,
                         multisample: Default::default(),
-                        multiview: None,
+                        multiview_mask: None,
                         cache: None,
                     })
                     .into()

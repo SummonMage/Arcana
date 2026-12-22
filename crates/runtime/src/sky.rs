@@ -1,34 +1,36 @@
 //! Shared GPU procedural sky for windowed Studio and Player cameras.
 
-use arcana_project::{CloudMode, SkyEnvironment};
-use bevy::asset::load_internal_asset;
+use arcana_project::{CloudMode, SkyClouds, SkyEnvironment};
+use bevy::asset::{load_internal_asset, uuid_handle};
+use bevy::camera::Exposure;
 use bevy::core_pipeline::{
-    core_3d::graph::{Core3d, Node3d},
-    core_3d::CORE_3D_DEPTH_FORMAT,
+    core_3d::{main_opaque_pass_3d, main_transparent_pass_3d, CORE_3D_DEPTH_FORMAT},
+    schedule::{Core3d, Core3dSystems},
     Skybox,
 };
+use bevy::light::GlobalAmbientLight;
+use bevy::pbr::main_transmissive_pass_3d;
 use bevy::prelude::*;
 use bevy::render::{
-    camera::{Exposure, ExtractedCamera},
+    camera::ExtractedCamera,
     extract_component::{
         ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin,
         UniformComponentPlugin,
     },
-    render_graph::{
-        NodeRunError, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode, ViewNodeRunner,
-    },
     render_resource::{binding_types::uniform_buffer, *},
-    renderer::{RenderContext, RenderDevice},
+    renderer::{RenderContext, RenderDevice, ViewQuery},
     view::{
-        ExtractedView, ViewDepthTexture, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms,
+        ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset,
+        ViewUniforms,
     },
-    Render, RenderApp, RenderSet,
+    Render, RenderApp, RenderSystems,
 };
+use bevy::shader::Shader;
 
 pub(crate) mod live;
 pub use live::LiveSkyShader;
 
-/// The authored sky of the scene currently displayed, or `None` for normal camera clearing.
+/// The authored sky of the scene currently displayed, or `None` for the default blue sky.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
 pub struct ActiveSky(pub Option<SkyEnvironment>);
 
@@ -36,14 +38,47 @@ pub struct ActiveSky(pub Option<SkyEnvironment>);
 /// Add this after Bevy's rendering and core pipeline plugins.
 pub struct SkyRenderPlugin;
 
-const SKY_SHADER: Handle<Shader> =
-    Handle::weak_from_u128(0x93ba_f040_768e_4f6f_abaf_f596_7ca1_491b);
+const SKY_SHADER: Handle<Shader> = uuid_handle!("93baf040-768e-4f6f-abaf-f5967ca1491b");
+const DEFAULT_SKY: SkyEnvironment = SkyEnvironment {
+    color: [0.45, 0.69, 0.94],
+    clouds: SkyClouds::Legacy(false),
+};
+
+fn sun_direction() -> Vec3 {
+    Vec3::new(0.26, 0.16, -1.0).normalize()
+}
+
+fn spawn_sun(mut commands: Commands) {
+    commands.spawn((
+        Name::new("Sky Sun"),
+        DirectionalLight {
+            illuminance: 13_000.0,
+            ..default()
+        },
+        Transform::IDENTITY.looking_to(-sun_direction(), Vec3::Y),
+    ));
+}
+
+fn disable_implicit_ambient(app: &mut App) {
+    let implicit = GlobalAmbientLight::default();
+    if app
+        .world()
+        .get_resource::<GlobalAmbientLight>()
+        .is_none_or(|light| {
+            light.color == implicit.color && light.brightness == implicit.brightness
+        })
+    {
+        app.insert_resource(GlobalAmbientLight::NONE);
+    }
+}
 
 impl Plugin for SkyRenderPlugin {
     fn build(&self, app: &mut App) {
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }
+        disable_implicit_ambient(app);
+        app.add_systems(Startup, spawn_sun);
         load_internal_asset!(app, SKY_SHADER, "sky.wgsl", Shader::from_wgsl);
         app.init_resource::<LiveSkyShader>();
         app.add_plugins((
@@ -60,18 +95,17 @@ impl Plugin for SkyRenderPlugin {
                 (
                     (live::prepare, prepare_pipelines)
                         .chain()
-                        .in_set(RenderSet::Prepare),
-                    prepare_bind_group.in_set(RenderSet::PrepareBindGroups),
+                        .in_set(RenderSystems::Prepare),
+                    prepare_bind_group.in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
-            .add_render_graph_node::<ViewNodeRunner<SkyNode>>(Core3d, DrawSky)
-            .add_render_graph_edges(
+            .add_systems(
                 Core3d,
-                (
-                    Node3d::MainOpaquePass,
-                    DrawSky,
-                    Node3d::MainTransmissivePass,
-                ),
+                draw_sky
+                    .in_set(Core3dSystems::MainPass)
+                    .after(main_opaque_pass_3d)
+                    .before(main_transmissive_pass_3d)
+                    .before(main_transparent_pass_3d),
             );
     }
 
@@ -89,6 +123,7 @@ mod uniform {
     use super::*;
 
     #[derive(Clone, Copy, Component, Debug, ExtractComponent, PartialEq, ShaderType)]
+    #[extract_app(RenderApp)]
     #[doc(hidden)]
     pub struct SceneSky {
         // Keep each WGSL member a vec4 so layout is identical across backends.
@@ -99,6 +134,7 @@ mod uniform {
         pub(super) cloud_detail: Vec4,
         pub(super) cloud_axes: Vec4,
         pub(super) cloud_volume: Vec4,
+        pub(super) sun: Vec4,
     }
 }
 #[doc(hidden)]
@@ -115,6 +151,7 @@ impl SceneSky {
             cloud_detail: Vec4::ZERO,
             cloud_axes: Vec4::ZERO,
             cloud_volume: Vec4::ZERO,
+            sun: sun_direction().extend(0.0),
         };
         if let Some(clouds) = settings.clouds.settings() {
             sky.cloud_tint_opacity = Vec3::from_array(clouds.color).extend(clouds.density);
@@ -174,11 +211,10 @@ pub fn sync(
         Or<(With<Camera3d>, With<SceneSky>)>,
     >,
 ) {
-    let sky = active
-        .and_then(|active| active.0)
-        .map(|settings| SceneSky::new(settings, time.map_or(0.0, |time| time.elapsed_secs_f64())));
+    let settings = active.and_then(|active| active.0).unwrap_or(DEFAULT_SKY);
+    let sky = SceneSky::new(settings, time.map_or(0.0, |time| time.elapsed_secs_f64()));
     for (entity, is_3d, has_skybox, previous) in &cameras {
-        match sky.filter(|_| is_3d && !has_skybox) {
+        match (is_3d && !has_skybox).then_some(sky) {
             Some(sky) if previous != Some(&sky) => {
                 commands.entity(entity).insert(sky);
             }
@@ -193,22 +229,27 @@ pub fn sync(
 #[derive(Resource)]
 struct SkyPipeline {
     layout: BindGroupLayout,
+    layout_descriptor: BindGroupLayoutDescriptor,
 }
 
 impl FromWorld for SkyPipeline {
     fn from_world(world: &mut World) -> Self {
-        let device = world.resource::<RenderDevice>();
-        Self {
-            layout: device.create_bind_group_layout(
-                "arcana_sky_layout",
-                &BindGroupLayoutEntries::sequential(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    (
-                        uniform_buffer::<ViewUniform>(true),
-                        uniform_buffer::<SceneSky>(true),
-                    ),
+        let layout_descriptor = BindGroupLayoutDescriptor::new(
+            "arcana_sky_layout",
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::VERTEX_FRAGMENT,
+                (
+                    uniform_buffer::<ViewUniform>(true),
+                    uniform_buffer::<SceneSky>(true),
                 ),
             ),
+        );
+        let layout = world
+            .resource::<PipelineCache>()
+            .get_bind_group_layout(&layout_descriptor);
+        Self {
+            layout,
+            layout_descriptor,
         }
     }
 }
@@ -219,29 +260,31 @@ impl SpecializedRenderPipeline for SkyPipeline {
     fn specialize(&self, (format, samples): Self::Key) -> RenderPipelineDescriptor {
         RenderPipelineDescriptor {
             label: Some("arcana_sky".into()),
-            layout: vec![self.layout.clone()],
-            push_constant_ranges: Vec::new(),
+            layout: vec![self.layout_descriptor.clone()],
+            immediate_size: 0,
             vertex: VertexState {
                 shader: SKY_SHADER,
                 shader_defs: Vec::new(),
-                entry_point: "vertex".into(),
+                entry_point: Some("vertex".into()),
                 buffers: Vec::new(),
+                constants: Default::default(),
             },
             fragment: Some(FragmentState {
                 shader: SKY_SHADER,
                 shader_defs: Vec::new(),
-                entry_point: "fragment".into(),
+                entry_point: Some("fragment".into()),
                 targets: vec![Some(ColorTargetState {
                     format,
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
+                constants: Default::default(),
             }),
             primitive: PrimitiveState::default(),
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: CompareFunction::Equal,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(CompareFunction::Equal),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),
@@ -300,55 +343,43 @@ fn prepare_bind_group(
     commands.remove_resource::<SkyBindGroup>();
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, RenderLabel)]
-struct DrawSky;
-
-#[derive(Default)]
-struct SkyNode;
-
-impl ViewNode for SkyNode {
-    type ViewQuery = (
-        &'static ExtractedCamera,
-        &'static ViewTarget,
-        &'static ViewDepthTexture,
-        &'static ViewUniformOffset,
-        &'static DynamicUniformIndex<SceneSky>,
-        &'static SkyPipelineId,
-        &'static SceneSky,
-    );
-
-    fn run<'w>(
-        &self,
-        _graph: &mut RenderGraphContext,
-        context: &mut RenderContext<'w>,
-        (camera, target, depth, view, sky, id, _): bevy::ecs::query::QueryItem<'w, Self::ViewQuery>,
-        world: &'w World,
-    ) -> Result<(), NodeRunError> {
-        let cache = world.resource::<PipelineCache>();
-        let (Some(pipeline), Some(group)) = (
-            world
-                .resource::<live::LivePipelines>()
-                .get(id.key)
-                .or_else(|| cache.get_render_pipeline(id.bundled)),
-            world.get_resource::<SkyBindGroup>(),
-        ) else {
-            return Ok(());
-        };
-        let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("arcana_sky"),
-            color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        if let Some(viewport) = camera.viewport.as_ref() {
-            pass.set_camera_viewport(viewport);
-        }
-        pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, &group.0, &[view.offset, sky.index()]);
-        pass.draw(0..3, 0..1);
-        Ok(())
+fn draw_sky(
+    mut context: RenderContext,
+    view: ViewQuery<(
+        &ExtractedCamera,
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &ViewUniformOffset,
+        &DynamicUniformIndex<SceneSky>,
+        &SkyPipelineId,
+        &SceneSky,
+    )>,
+    cache: Res<PipelineCache>,
+    live: Res<live::LivePipelines>,
+    group: Option<Res<SkyBindGroup>>,
+) {
+    let (camera, target, depth, view, sky, id, _) = view.into_inner();
+    let (Some(pipeline), Some(group)) = (
+        live.get(id.key)
+            .or_else(|| cache.get_render_pipeline(id.bundled)),
+        group,
+    ) else {
+        return;
+    };
+    let mut pass = context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("arcana_sky"),
+        color_attachments: &[Some(target.get_color_attachment())],
+        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some(viewport) = camera.viewport.as_ref() {
+        pass.set_camera_viewport(viewport);
     }
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &group.0, &[view.offset, sky.index()]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -434,8 +465,57 @@ mod tests {
         assert!(app.world().get::<SceneSky>(first).is_some());
         app.world_mut().resource_mut::<ActiveSky>().0 = None;
         app.update();
-        assert!(app.world().get::<SceneSky>(first).is_none());
+        assert_eq!(
+            app.world().get::<SceneSky>(first),
+            Some(&SceneSky::new(DEFAULT_SKY, 1.0))
+        );
         assert!(app.world().get::<Skybox>(external).is_some());
+    }
+
+    #[test]
+    fn default_sun_matches_the_sky_and_preserves_custom_lights() {
+        let mut app = App::new();
+        app.init_resource::<GlobalAmbientLight>()
+            .add_systems(Startup, spawn_sun)
+            .add_systems(Update, sync);
+        disable_implicit_ambient(&mut app);
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        let custom = app
+            .world_mut()
+            .spawn(DirectionalLight {
+                illuminance: 1_234.0,
+                ..default()
+            })
+            .id();
+        app.update();
+        app.update();
+
+        let world = app.world_mut();
+        assert_eq!(world.resource::<GlobalAmbientLight>().brightness, 0.0);
+        assert_eq!(
+            world.get::<DirectionalLight>(custom).unwrap().illuminance,
+            1_234.0
+        );
+        let sky = *world.get::<SceneSky>(camera).unwrap();
+        assert_eq!(sky, SceneSky::new(DEFAULT_SKY, 0.0));
+        let mut lights = world.query::<(Entity, &DirectionalLight, &Transform)>();
+        assert_eq!(lights.iter(world).count(), 2);
+        let (_, sun, transform) = lights
+            .iter(world)
+            .find(|(entity, ..)| *entity != custom)
+            .unwrap();
+        assert!(sun.illuminance > 0.0);
+        assert!((transform.forward().as_vec3() + sky.sun.truncate()).length() < 1e-6);
+
+        app.insert_resource(GlobalAmbientLight {
+            brightness: 120.0,
+            ..default()
+        });
+        disable_implicit_ambient(&mut app);
+        assert_eq!(
+            app.world().resource::<GlobalAmbientLight>().brightness,
+            120.0
+        );
     }
 
     #[test]
@@ -443,9 +523,9 @@ mod tests {
     fn offscreen_sky_renders_layered_and_volumetric_clouds() {
         use bevy::{
             app::PluginsState,
+            camera::RenderTarget,
             core_pipeline::tonemapping::Tonemapping,
             render::{
-                camera::RenderTarget,
                 gpu_readback::{Readback, ReadbackComplete},
                 pipelined_rendering::PipelinedRenderingPlugin,
             },
@@ -464,7 +544,8 @@ mod tests {
                 app.sub_app(RenderApp)
                     .world()
                     .resource::<RenderDevice>()
-                    .poll(Maintain::Wait);
+                    .poll(PollType::wait_indefinitely())
+                    .expect("wait for sky readback");
             }
             app.world().resource::<Frame>().0.clone()
         }
@@ -513,18 +594,15 @@ mod tests {
             .world_mut()
             .spawn((
                 Camera3d::default(),
-                Camera {
-                    target: RenderTarget::Image(image.clone()),
-                    ..default()
-                },
+                RenderTarget::from(image.clone()),
                 Msaa::Sample4,
                 Tonemapping::None,
                 Transform::from_rotation(Quat::from_rotation_x(0.7)),
             ))
             .id();
         app.world_mut().spawn(Readback::texture(image)).observe(
-            |event: Trigger<ReadbackComplete>, mut frame: ResMut<Frame>| {
-                frame.0.clone_from(&event.event().0);
+            |event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+                frame.0.clone_from(&event.event().data);
             },
         );
 
@@ -726,7 +804,16 @@ mod tests {
         );
 
         app.world_mut().resource_mut::<ActiveSky>().0 = None;
-        let no_sky = capture(&mut app);
-        assert_ne!(clear, no_sky);
+        *app.world_mut().get_mut::<Transform>(camera).unwrap() =
+            Transform::IDENTITY.looking_to(sun_direction(), Vec3::Y);
+        let default_sky = capture(&mut app);
+        let pixel = |x, y| {
+            let offset = ((y * IMAGE_SIZE + x) * 4) as usize;
+            &default_sky[offset..offset + 4]
+        };
+        let blue_sky = pixel(12, IMAGE_SIZE / 2);
+        assert!(blue_sky[0] > blue_sky[1] && blue_sky[1] > blue_sky[2]);
+        let sun_disk = pixel(IMAGE_SIZE / 2, IMAGE_SIZE / 2);
+        assert!(sun_disk[2] > blue_sky[2] && sun_disk[2] > 240);
     }
 }

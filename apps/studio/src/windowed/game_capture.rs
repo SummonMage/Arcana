@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use arcana_studio::input::camera::SceneCameraEntity;
 use arcana_studio::session::StudioSession;
-use bevy::core_pipeline::{tonemapping::Tonemapping, Skybox};
+use bevy::camera::{visibility::RenderLayers, ClearColorConfig, RenderTarget};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::light::Skybox;
 use bevy::prelude::*;
 use bevy::render::{
-    camera::{ClearColorConfig, RenderTarget},
     gpu_readback::{Readback, ReadbackComplete},
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     renderer::RenderDevice,
-    view::RenderLayers,
 };
 use serde::Deserialize;
 
@@ -126,7 +126,7 @@ pub(super) struct Frame {
     pub(super) direction: [f32; 3],
 }
 
-#[derive(Event, Clone)]
+#[derive(Message, Clone)]
 pub(super) struct Request {
     pub(super) revision: u64,
     pub(super) deadline: Instant,
@@ -141,7 +141,7 @@ pub(super) struct Capture {
 
 pub(super) fn update(
     mut commands: Commands,
-    mut requests: EventReader<Request>,
+    mut requests: MessageReader<Request>,
     mut pending: Local<Option<Capture>>,
     session: Res<StudioSession>,
     mut images: ResMut<Assets<Image>>,
@@ -161,7 +161,7 @@ pub(super) fn update(
     >,
 ) {
     if let Some(capture) = pending.as_ref() {
-        if commands.get_entity(capture.camera).is_none() {
+        if commands.get_entity(capture.camera).is_err() {
             *pending = None;
         } else if let Some(error) = if session.revision() != capture.request.revision {
             Some("The scene changed before the capture finished.")
@@ -192,7 +192,7 @@ pub(super) fn update(
                 .send(Err("The requested scene is no longer open.".into()));
             continue;
         }
-        let size_and_camera = cameras.get_single().ok().and_then(|parts| {
+        let size_and_camera = cameras.single().ok().and_then(|parts| {
             parts
                 .0
                 .physical_viewport_size()
@@ -236,20 +236,20 @@ pub(super) fn update(
         let mut camera = commands.spawn((
             camera_3d.clone(),
             Camera {
-                target: RenderTarget::Image(target.clone().into()),
                 viewport: None,
                 // Keep the viewport's background RGB, but mark untouched pixels. A cold
                 // pipeline can return either the unwritten target or just the camera clear.
                 clear_color: ClearColorConfig::Custom(clear.with_alpha(0.0)),
                 ..view.clone()
             },
+            RenderTarget::Image(target.clone().into()),
             projection.clone(),
             transform,
             *msaa,
             Readback::texture(target),
         ));
         camera.observe(
-            move |frame: Trigger<ReadbackComplete>,
+            move |frame: On<ReadbackComplete>,
                   mut commands: Commands,
                   session: Res<StudioSession>| {
                 // The readback runs after rendering and repeats while the camera exists.
@@ -259,7 +259,7 @@ pub(super) fn update(
                 {
                     return;
                 }
-                let Some(image) = rendered_image(extent, &frame.event().0) else {
+                let Some(image) = rendered_image(extent, &frame.data) else {
                     return;
                 };
                 let _ = capture_request.reply.send(Ok(Frame {
@@ -267,7 +267,7 @@ pub(super) fn update(
                     position: transform.translation.to_array(),
                     direction: transform.forward().to_array(),
                 }));
-                commands.entity(frame.entity()).try_despawn();
+                commands.entity(frame.entity).try_despawn();
             },
         );
         if let Some(tonemapping) = tonemapping {
@@ -422,8 +422,9 @@ mod tests {
             image.texture_descriptor.format,
             TextureFormat::Rgba8UnormSrgb
         );
-        assert_eq!(image.data.len(), 65 * 2 * 4);
-        assert_eq!(&image.data[65 * 4..66 * 4], &[41, 35, 55, 255]);
-        assert_eq!(&image.data[129 * 4..130 * 4], &[0, 0, 0, 255]);
+        let pixels = image.data.as_deref().unwrap();
+        assert_eq!(pixels.len(), 65 * 2 * 4);
+        assert_eq!(&pixels[65 * 4..66 * 4], &[41, 35, 55, 255]);
+        assert_eq!(&pixels[129 * 4..130 * 4], &[0, 0, 0, 255]);
     }
 }

@@ -16,8 +16,8 @@ const REQUEST_LIFETIME: Duration = Duration::from_secs(7);
 // Shared across nested loops and function calls in one vertex/fragment invocation.
 const LIVE_LOOP_BUDGET: u32 = 512;
 const VIEW_IMPORT: &str = "#import bevy_render::view::View";
-// Prefix of Bevy 0.15's ViewUniform up to the last member the sky uses.
-// The bind group still supplies the full ViewUniform.
+// Only for older live drafts that use the legacy import. Keep this prefix in
+// sync with sky.wgsl and Bevy's ViewUniform, which the bind group supplies.
 const VIEW_PREFIX: &str = "\
 struct View {
     clip_from_world: mat4x4<f32>,
@@ -184,22 +184,18 @@ fn build_candidate(
 }
 
 pub(crate) fn checked<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
-    let filters = [
-        wgpu::ErrorFilter::OutOfMemory,
-        wgpu::ErrorFilter::Internal,
-        wgpu::ErrorFilter::Validation,
-    ];
-    for filter in filters {
-        device.push_error_scope(filter);
-    }
+    // Declare guards separately so unwinding, too, drops them in LIFO order.
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = build();
-    let mut error = None;
-    for _ in filters {
-        if let Some(scoped) = bevy::tasks::block_on(device.pop_error_scope()) {
-            error.get_or_insert_with(|| scoped.to_string());
-        }
-    }
-    error.map_or(Ok(result), Err)
+    let validation = validation.pop();
+    let internal = internal.pop();
+    let oom = oom.pop();
+    let error = bevy::tasks::block_on(validation)
+        .or(bevy::tasks::block_on(internal))
+        .or(bevy::tasks::block_on(oom));
+    error.map_or(Ok(result), |error| Err(error.to_string()))
 }
 
 fn build_pipeline(
@@ -212,8 +208,8 @@ fn build_pipeline(
     let fragment = desc.fragment.unwrap();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("arcana_live_sky"),
-        bind_group_layouts: &[&pipeline.layout],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&pipeline.layout)],
+        immediate_size: desc.immediate_size,
     });
     device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -221,20 +217,20 @@ fn build_pipeline(
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some(&desc.vertex.entry_point),
+                entry_point: desc.vertex.entry_point.as_deref(),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module,
-                entry_point: Some(&fragment.entry_point),
+                entry_point: fragment.entry_point.as_deref(),
                 compilation_options: Default::default(),
                 targets: &fragment.targets,
             }),
             primitive: desc.primitive,
             depth_stencil: desc.depth_stencil,
             multisample: desc.multisample,
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         })
         .into()
@@ -302,6 +298,7 @@ pub(crate) fn bound_loops(module: &mut naga::Module) {
             binding: None,
             ty,
             init: Some(init),
+            memory_decorations: Default::default(),
         },
         span,
     );

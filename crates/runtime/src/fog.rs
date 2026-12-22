@@ -7,25 +7,18 @@ use std::{
 
 use arcana_project::{EntityId, Fog};
 use bevy::{
-    core_pipeline::core_3d::graph::{Core3d, Node3d},
+    core_pipeline::schedule::{Core3d, Core3dSystems},
     prelude::*,
     render::{
         camera::TemporalJitter,
-        render_graph::{
-            NodeRunError, RenderGraph, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode,
-            ViewNodeRunner,
-        },
         render_resource::{BindGroupLayout, ShaderType, TextureUsages, UniformBuffer},
-        renderer::{RenderContext, RenderDevice, RenderQueue},
-        view::{ExtractedView, ViewDepthTexture, ViewTarget},
-        Extract, ExtractSchedule, Render, RenderApp, RenderSet,
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
 
-use crate::{
-    depth_effect::{self, Variants},
-    sun_shafts::SunShaftsLabel,
-};
+use crate::depth_effect::{self, Variants};
 
 const BUNDLED: &str = include_str!("fog.wgsl");
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -125,26 +118,20 @@ impl Plugin for FogPlugin {
         render_app
             .init_resource::<LivePipelines>()
             .add_systems(ExtractSchedule, extract)
-            .add_systems(Render, apply_live_shader.in_set(RenderSet::Prepare))
-            .add_render_graph_node::<ViewNodeRunner<FogNode>>(Core3d, FogLabel)
-            .add_render_graph_edges(Core3d, (Node3d::EndMainPass, FogLabel, Node3d::Tonemapping));
+            .add_systems(Render, apply_live_shader.in_set(RenderSystems::Prepare))
+            .add_systems(
+                Core3d,
+                draw_fog
+                    .in_set(FogPass)
+                    .after(Core3dSystems::MainPass)
+                    .before(Core3dSystems::EarlyPostProcess),
+            );
         app.add_systems(PostUpdate, enable_camera_depth_sampling);
     }
 
     fn finish(&self, app: &mut App) {
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app.init_resource::<Pipelines>();
-            let mut graph = render_app.world_mut().resource_mut::<RenderGraph>();
-            if let Some(core) = graph.get_sub_graph_mut(Core3d) {
-                if core.get_node_state(SunShaftsLabel).is_ok() {
-                    core.add_node_edge(FogLabel, SunShaftsLabel);
-                }
-                for label in [Node3d::Taa, Node3d::MotionBlur, Node3d::Bloom] {
-                    if core.get_node_state(label.clone()).is_ok() {
-                        core.add_node_edge(FogLabel, label);
-                    }
-                }
-            }
         }
     }
 }
@@ -269,94 +256,91 @@ fn apply_live_shader(
     let _ = request.reply.send(result);
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-pub(crate) struct FogLabel;
+#[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
+pub(crate) struct FogPass;
 
-#[derive(Default)]
-struct FogNode;
-
-impl ViewNode for FogNode {
-    type ViewQuery = (
-        &'static ExtractedView,
-        &'static ViewTarget,
-        &'static ViewDepthTexture,
-        Option<&'static TemporalJitter>,
-    );
-
-    fn run<'w>(
-        &self,
-        _graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext<'w>,
-        (view, target, depth, jitter): bevy::ecs::query::QueryItem<'w, Self::ViewQuery>,
-        world: &'w World,
-    ) -> Result<(), NodeRunError> {
-        let Some((id, fog)) = world.resource::<ActiveFog>().0.as_ref() else {
-            return Ok(());
-        };
-        if !fog.enabled
-            || !depth
-                .texture
-                .usage()
-                .contains(TextureUsages::TEXTURE_BINDING)
-        {
-            return Ok(());
-        }
-        let viewport = view.viewport.as_vec4();
-        if viewport.z == 0.0 || viewport.w == 0.0 {
-            return Ok(());
-        }
-        let mut clip_from_view = view.clip_from_view;
-        if let Some(jitter) = jitter {
-            jitter.jitter_projection(&mut clip_from_view, viewport.zw());
-        }
-        let view_from_clip = clip_from_view.inverse();
-        if !view_from_clip.is_finite() {
-            return Ok(());
-        }
-
-        let pipelines = world.resource::<Pipelines>();
-        let live = world.resource::<LivePipelines>();
-        let variants = live
-            .accepted
-            .as_ref()
-            .filter(|(active, _)| active == id)
-            .map_or(&pipelines.bundled, |(_, variants)| variants);
-        let msaa = usize::from(depth.texture.sample_count() > 1);
-        let pipeline = &variants[msaa][usize::from(target.is_hdr())];
-        let mut uniform = UniformBuffer::from(Params {
-            view_from_clip,
-            viewport,
-            color: Vec3::from_array(fog.color),
-            density: fog.density,
-            start_distance: fog.start_distance,
-        });
-        let device = render_context.render_device();
-        uniform.write_buffer(device, world.resource::<RenderQueue>());
-        let bindings = device.create_bind_group(
-            "Fog bind group",
-            &pipelines.layouts[msaa],
-            &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform.binding().unwrap(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth.view()),
-                },
-            ],
-        );
-        let mut pass = render_context.begin_tracked_render_pass(wgpu::RenderPassDescriptor {
-            label: Some("Arcana distance fog"),
-            color_attachments: &[Some(target.get_unsampled_color_attachment())],
-            ..Default::default()
-        });
-        pass.set_viewport(viewport.x, viewport.y, viewport.z, viewport.w, 0.0, 1.0);
-        pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.draw(0..3, 0..1);
-        Ok(())
+fn draw_fog(
+    mut render_context: RenderContext,
+    view: ViewQuery<(
+        &ExtractedView,
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        Option<&TemporalJitter>,
+    )>,
+    active: Res<ActiveFog>,
+    pipelines: Res<Pipelines>,
+    live: Res<LivePipelines>,
+    queue: Res<RenderQueue>,
+) {
+    let (view, target, depth, jitter) = view.into_inner();
+    let Some((id, fog)) = active.0.as_ref() else {
+        return;
+    };
+    if !fog.enabled
+        || !depth
+            .texture()
+            .usage()
+            .contains(TextureUsages::TEXTURE_BINDING)
+    {
+        return;
     }
+    let viewport = view.viewport.as_vec4();
+    if viewport.z == 0.0 || viewport.w == 0.0 {
+        return;
+    }
+    let mut clip_from_view = view.clip_from_view;
+    if let Some(jitter) = jitter {
+        jitter.jitter_projection(&mut clip_from_view, viewport.zw());
+    }
+    let view_from_clip = clip_from_view.inverse();
+    if !view_from_clip.is_finite() {
+        return;
+    }
+
+    let variants = live
+        .accepted
+        .as_ref()
+        .filter(|(active, _)| active == id)
+        .map_or(&pipelines.bundled, |(_, variants)| variants);
+    let msaa = usize::from(depth.texture().sample_count() > 1);
+    let Some(pipeline) = depth_effect::variant(variants, depth, target) else {
+        return;
+    };
+    let Some(depth_view) = depth.attachment.depth_stencil_views().depth_only_view() else {
+        return;
+    };
+    let mut uniform = UniformBuffer::from(Params {
+        view_from_clip,
+        viewport,
+        color: Vec3::from_array(fog.color),
+        density: fog.density,
+        start_distance: fog.start_distance,
+    });
+    let device = render_context.render_device();
+    uniform.write_buffer(device, &queue);
+    let bindings = device.create_bind_group(
+        "Fog bind group",
+        &pipelines.layouts[msaa],
+        &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.binding().unwrap(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+        ],
+    );
+    let mut pass = render_context.begin_tracked_render_pass(wgpu::RenderPassDescriptor {
+        label: Some("Arcana distance fog"),
+        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        ..Default::default()
+    });
+    pass.set_viewport(viewport.x, viewport.y, viewport.z, viewport.w, 0.0, 1.0);
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &bindings, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -364,12 +348,12 @@ mod tests {
     use super::*;
     use bevy::{
         app::PluginsState,
+        camera::{RenderTarget, Viewport},
         core_pipeline::tonemapping::Tonemapping,
         render::{
-            camera::{RenderTarget, Viewport},
             gpu_readback::{Readback, ReadbackComplete},
             pipelined_rendering::PipelinedRenderingPlugin,
-            render_resource::{Extent3d, Maintain, TextureDimension, TextureFormat},
+            render_resource::{Extent3d, PollType, TextureDimension, TextureFormat},
             RenderPlugin,
         },
         window::ExitCondition,
@@ -386,7 +370,8 @@ mod tests {
             app.sub_app(RenderApp)
                 .world()
                 .resource::<RenderDevice>()
-                .poll(Maintain::Wait);
+                .poll(PollType::wait_indefinitely())
+                .expect("wait for fog readback");
         }
         assert_eq!(app.world().resource::<Frame>().0.len(), 64 * 64 * 4);
         app.world().resource::<Frame>().0.clone()
@@ -456,8 +441,8 @@ mod tests {
             .world_mut()
             .spawn((
                 Camera3d::default(),
+                RenderTarget::from(output.clone()),
                 Camera {
-                    target: RenderTarget::Image(output.clone()),
                     clear_color: Color::srgb(0.0, 0.2, 0.0).into(),
                     viewport: Some(Viewport {
                         physical_position: UVec2::new(12, 12),
@@ -471,8 +456,8 @@ mod tests {
             ))
             .id();
         app.world_mut().spawn(Readback::texture(output)).observe(
-            |event: Trigger<ReadbackComplete>, mut frame: ResMut<Frame>| {
-                frame.0.clone_from(&event.event().0);
+            |event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+                frame.0.clone_from(&event.event().data);
             },
         );
         let mesh = app

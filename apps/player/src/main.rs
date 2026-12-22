@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod walking;
+mod walking_customization;
 
 use arcana::runtime::{ControlledCube, PlatformCollider};
 use arcana::{HeadlessRunner, ProjectPlugin};
@@ -173,13 +174,14 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
         if let Some(race) = race {
             app.insert_resource(race);
         }
-        use bevy::prelude::IntoSystemConfigs;
+        use bevy::prelude::IntoScheduleConfigs;
         app.add_systems(bevy::prelude::Startup, walking::setup);
         app.add_systems(
             bevy::prelude::Update,
             (
                 walking::walk,
                 walking::draw_grid,
+                walking_customization::cycle,
                 walking::update_race_hud.after(walking::walk),
                 walking::draw_route.after(walking::walk),
             ),

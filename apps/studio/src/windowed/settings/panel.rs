@@ -1,9 +1,14 @@
 use std::sync::{mpsc, Mutex};
 
+use arcana_studio::session::StudioSession;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition, ScrollPosition};
+// Keep the focus-system interaction used by the settings panel's custom click and drag handling.
+use bevy::ui::{
+    DeprecatedInteraction as Interaction, FocusPolicy, RelativeCursorPosition, ScrollPosition,
+    UiGlobalTransform,
+};
 use bevy::window::{Ime, PrimaryWindow};
 use mage_core::settings::{
     self, Agent, Defaults, Effort, Field, FieldSpec, Provider, ProviderEdit, Settings,
@@ -11,6 +16,8 @@ use mage_core::settings::{
 
 use crate::windowed::preferences::{Binding, InputBindings, InteractionPreferences, Preference};
 use crate::windowed::{chat, EditorBody, StudioRoot};
+
+mod connections;
 
 pub(in crate::windowed) struct SettingsPlugin;
 
@@ -30,8 +37,39 @@ enum Page {
     #[default]
     Agent,
     Providers,
+    Connections,
     Controls,
     Input,
+}
+
+impl Page {
+    const ALL: [Self; 5] = [
+        Self::Agent,
+        Self::Providers,
+        Self::Connections,
+        Self::Controls,
+        Self::Input,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Providers => "Providers",
+            Self::Connections => "Project Connections",
+            Self::Controls => "Controls",
+            Self::Input => "Input",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Agent => "Choose how the Studio agent runs and which model it uses.",
+            Self::Providers => "Configure model endpoints and credentials.",
+            Self::Connections => "Manage the connections available to this project.",
+            Self::Controls => "Adjust camera and editor interaction preferences.",
+            Self::Input => "Review and customize keyboard, mouse, and gamepad bindings.",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,8 +124,25 @@ impl Input {
 }
 
 struct EditField {
-    spec: FieldSpec,
+    label: &'static str,
+    placeholder: &'static str,
+    help: &'static str,
+    secret: bool,
+    provider_field: Option<Field>,
     input: Input,
+}
+
+impl EditField {
+    fn provider(spec: FieldSpec, value: String) -> Self {
+        Self {
+            label: spec.label,
+            placeholder: spec.placeholder,
+            help: spec.help,
+            secret: spec.field == Field::ApiKey,
+            provider_field: Some(spec.field),
+            input: Input::new(value),
+        }
+    }
 }
 
 struct JobResult {
@@ -108,6 +163,7 @@ pub(in crate::windowed) struct SettingsView {
     page: Page,
     provider: Option<ProviderPage>,
     fields: Vec<EditField>,
+    connections: connections::View,
     focus: Option<usize>,
     rebind: Option<Binding>,
     rebind_started: bool,
@@ -139,6 +195,7 @@ impl SettingsView {
         *self = Self {
             root: self.root.take(),
             job: self.job.take(),
+            connections: self.connections.close(),
             ..default()
         };
     }
@@ -169,12 +226,34 @@ impl SettingsView {
                         .unwrap_or_default()
                     })
                     .unwrap_or_default();
-                EditField {
-                    spec,
-                    input: Input::new(value),
-                }
+                EditField::provider(spec, value)
             })
             .collect();
+    }
+
+    fn active_fields(&self) -> &[EditField] {
+        match self.page {
+            Page::Providers => &self.fields,
+            Page::Connections => &self.connections.fields,
+            _ => &[],
+        }
+    }
+
+    fn input_mut(&mut self, index: usize) -> Option<&mut Input> {
+        let fields = match self.page {
+            Page::Providers => &mut self.fields,
+            Page::Connections => &mut self.connections.fields,
+            _ => return None,
+        };
+        fields.get_mut(index).map(|field| &mut field.input)
+    }
+
+    fn editing_blocked(&self) -> bool {
+        if self.page == Page::Connections {
+            self.connections.busy()
+        } else {
+            self.job.is_some()
+        }
     }
 
     fn selected_provider(&self) -> Option<&Provider> {
@@ -189,9 +268,13 @@ impl SettingsView {
             values: Default::default(),
             api_key: None,
         };
-        for EditField { spec, input } in &self.fields {
+        for field in &self.fields {
+            let Some(provider_field) = field.provider_field else {
+                continue;
+            };
+            let input = &field.input;
             let value = (!input.value.trim().is_empty()).then(|| input.value.trim().to_owned());
-            match spec.field {
+            match provider_field {
                 Field::ApiKey => edit.api_key = value,
                 Field::Name => edit.values.name = value,
                 Field::BaseUrl => edit.values.base_url = value,
@@ -224,7 +307,8 @@ impl SettingsView {
     }
 }
 
-fn lifecycle(mut panel: ResMut<SettingsView>) {
+fn lifecycle(mut panel: ResMut<SettingsView>, session: Res<StudioSession>) {
+    connections::lifecycle(&mut panel, session.project_root());
     let reply = panel
         .job
         .as_mut()
@@ -345,6 +429,7 @@ enum Click {
     Effort(Effort),
     SaveDefaults,
     SaveProvider,
+    Connection(connections::Action),
     TestProvider,
     Disconnect,
     SignIn,
@@ -365,6 +450,7 @@ fn buttons(
     mut panel: ResMut<SettingsView>,
     style: Res<chat::Style>,
     mut prefs: ResMut<InteractionPreferences>,
+    session: Res<StudioSession>,
 ) {
     for (interaction, click, kind, mut color) in &mut buttons {
         color.0 = style.button_color(kind.0, *interaction);
@@ -375,7 +461,7 @@ fn buttons(
             panel.close();
             return;
         }
-        if panel.job.is_some()
+        if panel.editing_blocked()
             && !matches!(
                 click,
                 Click::Page(_)
@@ -398,6 +484,10 @@ fn buttons(
                 panel.focus = None;
                 panel.rebind = None;
                 panel.message.clear();
+            }
+            Click::Connection(action) => {
+                panel.focus = None;
+                connections::clicked(&mut panel, &session, *action);
             }
             Click::Rebind(binding) => {
                 panel.rebind = Some(*binding);
@@ -431,7 +521,7 @@ fn buttons(
                 if let Some(field) = panel
                     .fields
                     .iter_mut()
-                    .find(|f| f.spec.field == Field::BaseUrl)
+                    .find(|f| f.provider_field == Some(Field::BaseUrl))
                 {
                     field.input = Input::new((*url).to_owned());
                 }
@@ -555,15 +645,15 @@ fn save_controls(
 }
 
 fn keyboard(
-    mut events: EventReader<KeyboardInput>,
-    mut mouse: EventReader<MouseButtonInput>,
-    mut ime: EventReader<Ime>,
+    mut events: MessageReader<KeyboardInput>,
+    mut mouse: MessageReader<MouseButtonInput>,
+    mut ime: MessageReader<Ime>,
     keys: Res<ButtonInput<KeyCode>>,
     mut panel: ResMut<SettingsView>,
     mut prefs: ResMut<InteractionPreferences>,
     windows: Query<Entity, With<PrimaryWindow>>,
 ) {
-    let window = windows.get_single().ok().filter(|_| panel.open);
+    let window = windows.single().ok().filter(|_| panel.open);
     let mouse_button = mouse
         .read()
         .find(|e| Some(e.window) == window && e.state.is_pressed())
@@ -599,11 +689,11 @@ fn keyboard(
             }
             continue;
         }
-        if panel.job.is_some() || panel.page != Page::Providers || panel.fields.is_empty() {
+        if panel.editing_blocked() || panel.active_fields().is_empty() {
             continue;
         }
         if event.key_code == KeyCode::Tab {
-            let count = panel.fields.len();
+            let count = panel.active_fields().len();
             panel.focus = Some(match panel.focus {
                 Some(i) if shift => (i + count - 1) % count,
                 Some(i) => (i + 1) % count,
@@ -614,8 +704,9 @@ fn keyboard(
             continue;
         }
         let Some(index) = panel.focus else { continue };
-        let field = &mut panel.fields[index];
-        let input = &mut field.input;
+        let Some(input) = panel.input_mut(index) else {
+            continue;
+        };
         if ctrl {
             match event.key_code {
                 KeyCode::KeyA => {
@@ -695,11 +786,11 @@ fn keyboard(
             value,
         } = event
         {
-            if Some(*target) == window && panel.job.is_none() {
+            if Some(*target) == window && !panel.editing_blocked() {
                 if let Some(index) = panel.focus {
-                    panel.fields[index]
-                        .input
-                        .insert(&value.replace(['\r', '\n'], " "));
+                    if let Some(input) = panel.input_mut(index) {
+                        input.insert(&value.replace(['\r', '\n'], " "));
+                    }
                 }
             }
         }
@@ -718,12 +809,12 @@ fn field_labels(
         return;
     }
     for (&FieldLabel(i), mut text, mut color) in &mut labels {
-        let Some(field) = panel.fields.get(i) else {
+        let Some(field) = panel.active_fields().get(i) else {
             continue;
         };
         let input = &field.input;
         let focused = panel.focus == Some(i);
-        let secret = field.spec.field == Field::ApiKey;
+        let secret = field.secret;
         let display = |part: &str| {
             if secret {
                 "•".repeat(part.chars().count())
@@ -748,10 +839,12 @@ fn field_labels(
                 )
             }
         } else if input.value.is_empty() {
-            if secret && panel.selected_provider().is_some_and(|p| p.secret_present) {
+            if field.provider_field == Some(Field::ApiKey)
+                && panel.selected_provider().is_some_and(|p| p.secret_present)
+            {
                 "Key saved — leave blank to keep it".into()
             } else {
-                field.spec.placeholder.into()
+                field.placeholder.into()
             }
         } else {
             display(&input.value)
@@ -817,20 +910,20 @@ impl ScrollBounds {
 }
 
 fn scroll(
-    mut wheel: EventReader<MouseWheel>,
-    mut keyboard: EventReader<KeyboardInput>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut keyboard: MessageReader<KeyboardInput>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut panel: ResMut<SettingsView>,
     mut drag: Local<Option<ScrollDrag>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut nodes: Query<(&ComputedNode, &mut Node), With<SettingsScrollContent>>,
-    fields: Query<(&Click, &ComputedNode, &GlobalTransform)>,
+    fields: Query<(&Click, &ComputedNode, &UiGlobalTransform)>,
     mut regions: Query<(
         &SettingsScroll,
         &RelativeCursorPosition,
         &ComputedNode,
-        &GlobalTransform,
+        &UiGlobalTransform,
         &Children,
         &mut ScrollPosition,
     )>,
@@ -849,7 +942,7 @@ fn scroll(
     style: Res<chat::Style>,
 ) {
     let window = windows
-        .get_single()
+        .single()
         .ok()
         .filter(|(_, window)| window.focused && panel.open)
         .map(|(entity, _)| entity);
@@ -897,7 +990,7 @@ fn scroll(
     }
 
     if window.is_some() && mouse.just_pressed(MouseButton::Left) {
-        if let Some((region, ..)) = regions.iter().find(|(_, cursor, ..)| cursor.mouse_over()) {
+        if let Some((region, ..)) = regions.iter().find(|(_, cursor, ..)| cursor.cursor_over()) {
             panel.scroll_focus = Some(region.0);
             if region.0 == 0 {
                 panel.focus = None;
@@ -913,7 +1006,7 @@ fn scroll(
         .focus
         .filter(|_| std::mem::take(&mut panel.reveal_focus));
     for (region, cursor, computed, transform, children, mut position) in &mut regions {
-        let Some(&content_entity) = children.iter().find(|entity| nodes.contains(**entity)) else {
+        let Some(content_entity) = children.iter().find(|entity| nodes.contains(*entity)) else {
             continue;
         };
         let Ok((content, mut content_node)) = nodes.get_mut(content_entity) else {
@@ -922,14 +1015,14 @@ fn scroll(
         let scale = computed.inverse_scale_factor();
         let viewport = computed.size().y * scale;
         let bounds = ScrollBounds::new(viewport, content.size().y * scale);
-        let mut offset = position.offset_y.clamp(0., bounds.max_offset);
+        let mut offset = position.0.y.clamp(0., bounds.max_offset);
         let track = tracks.iter_mut().find(|(_, track, ..)| track.0 == region.0);
         let over_track = track
             .as_ref()
             .is_some_and(|(_, _, cursor, _, _, visibility)| {
-                **visibility != Visibility::Hidden && cursor.mouse_over()
+                **visibility != Visibility::Hidden && cursor.cursor_over()
             });
-        if cursor.mouse_over() || over_track {
+        if cursor.cursor_over() || over_track {
             offset += lines * SCROLL_STEP + pixels * scale;
         }
         if keyboard_region == region.0 {
@@ -952,14 +1045,15 @@ fn scroll(
                 .iter()
                 .find(|(click, ..)| matches!(click, Click::Focus(i) if *i == index))
             {
-                let center =
-                    (position_in_window.translation().y - transform.translation().y) * scale;
+                let center = (position_in_window.affine().translation.y
+                    - transform.affine().translation.y)
+                    * scale;
                 let top = center - field.size().y * scale / 2.;
                 let bottom = center + field.size().y * scale / 2.;
                 if top < -viewport / 2. {
-                    offset = position.offset_y + top + viewport / 2. - TRACK_INSET;
+                    offset = position.0.y + top + viewport / 2. - TRACK_INSET;
                 } else if bottom > viewport / 2. {
-                    offset = position.offset_y + bottom - viewport / 2. + TRACK_INSET;
+                    offset = position.0.y + bottom - viewport / 2. + TRACK_INSET;
                 }
             }
         }
@@ -979,7 +1073,7 @@ fn scroll(
                         && mouse.just_pressed(MouseButton::Left)
                         && *interaction == Interaction::Pressed
                     {
-                        let top = bounds.thumb_top(position.offset_y.clamp(0., bounds.max_offset));
+                        let top = bounds.thumb_top(position.0.y.clamp(0., bounds.max_offset));
                         let grab_fraction = if (top..=top + bounds.thumb).contains(&pointer) {
                             (pointer - top) / bounds.thumb
                         } else {
@@ -1019,8 +1113,8 @@ fn scroll(
                 *drag = None;
             }
         }
-        if offset != position.offset_y {
-            position.offset_y = offset;
+        if offset != position.0.y {
+            position.0.y = offset;
         }
         if content_node.top != Val::Px(-offset) {
             content_node.top = Val::Px(-offset);
@@ -1050,8 +1144,122 @@ fn row(gap: f32) -> Node {
     }
 }
 
+fn header(parent: &mut ChildSpawnerCommands, panel: &SettingsView, style: &chat::Style) {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::axes(Val::Px(22.), Val::Px(14.)),
+                border: UiRect::bottom(Val::Px(1.)),
+                ..column(12.)
+            },
+            BackgroundColor(rgb(style.palette.raised)),
+            BorderColor::all(rgb(style.palette.border)),
+        ))
+        .with_children(|header| {
+            header
+                .spawn(Node {
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..row(10.)
+                })
+                .with_children(|bar| {
+                    bar.spawn(column(2.)).with_children(|brand| {
+                        brand.spawn(style.text("ARCANA STUDIO", 11., style.palette.primary));
+                        brand.spawn(style.text("Settings", 26., style.palette.text));
+                    });
+                    button(bar, style, "Back to Editor", Click::Back, false);
+                });
+            header
+                .spawn(Node {
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..row(8.)
+                })
+                .with_children(|bar| {
+                    bar.spawn(Node {
+                        min_width: Val::Px(0.),
+                        ..row(6.)
+                    })
+                    .with_children(|tabs| {
+                        for page in Page::ALL {
+                            button(
+                                tabs,
+                                style,
+                                page.title(),
+                                Click::Page(page),
+                                panel.page == page,
+                            );
+                        }
+                    });
+                    if panel.page == Page::Providers {
+                        button(bar, style, "Refresh", Click::Refresh, false);
+                    }
+                });
+        });
+}
+
+fn page_intro(parent: &mut ChildSpawnerCommands, style: &chat::Style, page: Page) {
+    parent.spawn(column(4.)).with_children(|intro| {
+        intro.spawn(style.text(page.title(), 27., style.palette.text));
+        intro.spawn(style.text(page.description(), 14., style.palette.muted));
+    });
+}
+
+fn card(
+    parent: &mut ChildSpawnerCommands,
+    style: &chat::Style,
+    title: &str,
+    description: &str,
+    content: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    parent
+        .spawn((
+            Node {
+                max_width: Val::Px(1000.),
+                padding: UiRect::all(Val::Px(16.)),
+                border: UiRect::all(Val::Px(1.)),
+                border_radius: BorderRadius::all(Val::Px(10.)),
+                ..column(12.)
+            },
+            BackgroundColor(rgb(style.palette.raised)),
+            BorderColor::all(rgb(style.palette.border)),
+        ))
+        .with_children(|card| {
+            card.spawn(column(4.)).with_children(|heading| {
+                heading.spawn(style.text(title, 17., style.palette.text));
+                if !description.is_empty() {
+                    heading.spawn(style.text(description, 13., style.palette.muted));
+                }
+            });
+            content(card);
+        });
+}
+
+fn setting_row(
+    parent: &mut ChildSpawnerCommands,
+    style: &chat::Style,
+    label: &str,
+    control: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    parent
+        .spawn((
+            Node {
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                border: UiRect::top(Val::Px(1.)),
+                padding: UiRect::top(Val::Px(8.)),
+                ..row(10.)
+            },
+            BorderColor::all(rgb(style.palette.border)),
+        ))
+        .with_children(|item| {
+            item.spawn(style.text(label, 14., style.palette.text));
+            control(item);
+        });
+}
+
 fn button(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     style: &chat::Style,
     label: impl Into<String>,
     click: Click,
@@ -1069,27 +1277,36 @@ fn button(
     };
     parent
         .spawn((
-            Button,
+            Interaction::None,
+            FocusPolicy::Block,
             click,
             ButtonKind(kind),
             Node {
                 padding: UiRect::axes(Val::Px(12.), Val::Px(7.)),
+                min_height: Val::Px(34.),
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.)),
+                border_radius: BorderRadius::all(Val::Px(6.)),
                 ..default()
             },
             BackgroundColor(style.button_color(kind, Interaction::None)),
-            BorderRadius::all(Val::Px(5.)),
+            BorderColor::all(rgb(if selected {
+                style.palette.primary
+            } else {
+                style.palette.border
+            })),
         ))
         .with_child(style.text(label, 14., text));
 }
 
 fn scroll_region(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     panel: &SettingsView,
     style: &chat::Style,
     id: usize,
     sizing: Node,
     bg: Color,
-    content: impl FnOnce(&mut ChildBuilder),
+    content: impl FnOnce(&mut ChildSpawnerCommands),
 ) {
     parent
         .spawn((
@@ -1098,6 +1315,7 @@ fn scroll_region(
                 ..sizing
             },
             BackgroundColor(bg),
+            BorderColor::all(rgb(style.palette.border)),
         ))
         .with_children(|pane| {
             pane.spawn((
@@ -1114,21 +1332,18 @@ fn scroll_region(
                 },
                 SettingsScroll(id),
                 RelativeCursorPosition::default(),
-                ScrollPosition {
-                    offset_y: panel.offsets[id],
-                    ..default()
-                },
+                ScrollPosition(Vec2::new(0., panel.offsets[id])),
             ))
             .with_children(|viewport| {
                 viewport
                     .spawn((
                         SettingsScrollContent,
                         Node {
-                            padding: UiRect::all(Val::Px(16.)),
+                            padding: UiRect::axes(Val::Px(22.), Val::Px(18.)),
                             position_type: PositionType::Absolute,
                             width: Val::Percent(100.),
                             top: Val::Px(-panel.offsets[id]),
-                            ..column(10.)
+                            ..column(14.)
                         },
                     ))
                     .with_children(content);
@@ -1146,6 +1361,7 @@ fn scroll_region(
                     bottom: Val::Px(TRACK_INSET),
                     right: Val::Px(2.),
                     width: Val::Px(14.),
+                    border_radius: BorderRadius::all(Val::Px(6.)),
                     ..default()
                 },
                 SettingsScrollbar(id),
@@ -1154,18 +1370,17 @@ fn scroll_region(
                 FocusPolicy::Block,
                 Visibility::Hidden,
                 BackgroundColor(rgb(style.palette.border)),
-                BorderRadius::all(Val::Px(6.)),
             ))
             .with_child((
                 Node {
                     position_type: PositionType::Absolute,
                     left: Val::Px(2.),
                     right: Val::Px(2.),
+                    border_radius: BorderRadius::all(Val::Px(5.)),
                     ..default()
                 },
                 SettingsScrollThumb,
                 BackgroundColor(rgb(style.palette.muted)),
-                BorderRadius::all(Val::Px(5.)),
             ));
         });
 }
@@ -1179,28 +1394,29 @@ fn render(
     mut editor: Query<&mut Node, With<EditorBody>>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
 ) {
-    let (Ok(studio), Ok(mut editor)) = (studio.get_single(), editor.get_single_mut()) else {
+    let (Ok(studio), Ok(mut editor)) = (studio.single(), editor.single_mut()) else {
         return;
     };
     if !panel.open {
         if let Some(root) = panel.root.take() {
-            commands.entity(root).despawn_recursive();
+            commands.entity(root).despawn();
             editor.display = Display::Flex;
             window.ime_enabled = false;
         }
         return;
     }
-    if !panel.dirty {
+    if !panel.dirty && !style.is_changed() {
         return;
     }
     editor.display = Display::None;
     window.ime_enabled = true;
     panel.dirty = false;
     if let Some(root) = panel.root.take() {
-        commands.entity(root).despawn_recursive();
+        commands.entity(root).despawn();
     }
     let root = commands
         .spawn((
+            Name::new("Studio settings"),
             Node {
                 width: Val::Percent(100.),
                 flex_grow: 1.,
@@ -1210,52 +1426,8 @@ fn render(
             BackgroundColor(rgb(style.palette.bg)),
         ))
         .with_children(|root| {
-            root.spawn((
-                Node {
-                    padding: UiRect::all(Val::Px(16.)),
-                    align_items: AlignItems::Center,
-                    ..row(12.)
-                },
-                BackgroundColor(rgb(style.palette.raised_high)),
-            ))
-            .with_children(|top| {
-                button(top, &style, "Back to Editor", Click::Back, false);
-                top.spawn(style.text("Settings", 22., style.palette.primary));
-                button(
-                    top,
-                    &style,
-                    "Agent",
-                    Click::Page(Page::Agent),
-                    panel.page == Page::Agent,
-                );
-                button(
-                    top,
-                    &style,
-                    "Providers",
-                    Click::Page(Page::Providers),
-                    panel.page == Page::Providers,
-                );
-                button(
-                    top,
-                    &style,
-                    "Controls",
-                    Click::Page(Page::Controls),
-                    panel.page == Page::Controls,
-                );
-                button(
-                    top,
-                    &style,
-                    "Input",
-                    Click::Page(Page::Input),
-                    panel.page == Page::Input,
-                );
-                if panel.page == Page::Providers
-                    || panel.page == Page::Agent && panel.data.is_none() && panel.error
-                {
-                    button(top, &style, "Refresh", Click::Refresh, false);
-                }
-            });
-            if matches!(panel.page, Page::Controls | Page::Input) {
+            header(root, &panel, &style);
+            if matches!(panel.page, Page::Controls | Page::Input | Page::Connections) {
                 scroll_region(
                     root,
                     &panel,
@@ -1268,10 +1440,13 @@ fn render(
                     },
                     rgb(style.palette.bg),
                     |detail| {
-                        if panel.page == Page::Input {
-                            input_bindings(detail, &style, prefs.input, panel.rebind);
-                        } else {
-                            controls(detail, &style, *prefs);
+                        page_intro(detail, &style, panel.page);
+                        match panel.page {
+                            Page::Input => {
+                                input_bindings(detail, &style, prefs.input, panel.rebind);
+                            }
+                            Page::Connections => connections::render(detail, &panel, &style),
+                            _ => controls(detail, &style, *prefs),
                         }
                     },
                 );
@@ -1290,8 +1465,9 @@ fn render(
                             &style,
                             0,
                             Node {
-                                width: Val::Percent(32.),
+                                width: Val::Percent(31.),
                                 max_width: Val::Px(275.),
+                                border: UiRect::right(Val::Px(1.)),
                                 ..default()
                             },
                             rgb(style.palette.raised),
@@ -1310,6 +1486,7 @@ fn render(
                         },
                         rgb(style.palette.bg),
                         |detail| {
+                            page_intro(detail, &style, panel.page);
                             if panel.page == Page::Agent {
                                 agent(detail, &panel, settings, &style);
                             } else {
@@ -1318,24 +1495,53 @@ fn render(
                         },
                     );
                 });
+            } else {
+                root.spawn(Node {
+                    flex_grow: 1.,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::all(Val::Px(22.)),
+                    ..column(12.)
+                })
+                .with_children(|empty| {
+                    empty.spawn(style.text(
+                        if panel.error {
+                            "Settings are unavailable"
+                        } else {
+                            "Loading settings…"
+                        },
+                        20.,
+                        style.palette.text,
+                    ));
+                    if panel.error {
+                        button(empty, &style, "Try again", Click::Refresh, false);
+                    }
+                });
             }
             if !panel.message.is_empty() {
                 root.spawn((
                     Node {
-                        padding: UiRect::all(Val::Px(12.)),
-                        ..default()
+                        padding: UiRect::axes(Val::Px(22.), Val::Px(10.)),
+                        border: UiRect::top(Val::Px(1.)),
+                        align_items: AlignItems::Center,
+                        ..row(10.)
                     },
+                    BorderColor::all(rgb(style.palette.border)),
                     BackgroundColor(rgb(style.palette.raised_high)),
                 ))
-                .with_child(style.text(
-                    &panel.message,
-                    14.,
-                    if panel.error {
+                .with_children(|status| {
+                    let tone = if panel.error {
                         style.palette.error
                     } else {
-                        style.palette.text
-                    },
-                ));
+                        style.palette.primary
+                    };
+                    status.spawn(style.text(
+                        if panel.error { "Error" } else { "Status" },
+                        12.,
+                        tone,
+                    ));
+                    status.spawn(style.text(&panel.message, 13., style.palette.text));
+                });
             }
         })
         .id();
@@ -1344,76 +1550,77 @@ fn render(
 }
 
 fn input_bindings(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     style: &chat::Style,
     input: InputBindings,
     pending: Option<Binding>,
 ) {
-    parent.spawn(style.heading("Input bindings", 20.));
-    parent.spawn(style.body(
+    card(
+        parent,
+        style,
+        "Input bindings",
         "Select a binding to change it. Esc cancels; keys already in use are swapped.",
-        14.,
-    ));
-    for (binding, label) in Binding::OPTIONS {
-        parent
-            .spawn(Node {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                ..row(12.)
-            })
-            .with_children(|item| {
-                item.spawn(style.body(label, 14.));
-                let active = pending == Some(binding);
-                let value = if active {
-                    if binding == Binding::Orbit {
-                        "Press a mouse button…"
+        |parent| {
+            for (binding, label) in Binding::OPTIONS {
+                setting_row(parent, style, label, |item| {
+                    let active = pending == Some(binding);
+                    let value = if active {
+                        if binding == Binding::Orbit {
+                            "Press a mouse button…"
+                        } else {
+                            "Press a key…"
+                        }
+                        .to_owned()
                     } else {
-                        "Press a key…"
-                    }
-                    .to_owned()
-                } else {
-                    binding.label(input)
-                };
-                button(item, style, &value, Click::Rebind(binding), active);
-            });
-    }
-    button(parent, style, "Reset bindings", Click::ResetBindings, false);
-}
-
-fn controls(parent: &mut ChildBuilder, style: &chat::Style, prefs: InteractionPreferences) {
-    parent.spawn(style.heading("Studio controls", 20.));
-    parent.spawn(style.body(
-        "Startup settings take effect the next time you open Studio.",
-        14.,
-    ));
-    for (option, label) in Preference::OPTIONS {
-        parent
-            .spawn(Node {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                ..row(12.)
-            })
-            .with_children(|item| {
-                item.spawn(style.body(label, 14.));
-                let on = option.value(prefs);
+                        binding.label(input)
+                    };
+                    button(item, style, &value, Click::Rebind(binding), active);
+                });
+            }
+            parent.spawn(row(8.)).with_children(|actions| {
                 button(
-                    item,
+                    actions,
                     style,
-                    if on { "On" } else { "Off" },
-                    Click::TogglePreference(option),
-                    on,
+                    "Reset bindings",
+                    Click::ResetBindings,
+                    false,
                 );
             });
-    }
+        },
+    );
+}
+
+fn controls(parent: &mut ChildSpawnerCommands, style: &chat::Style, prefs: InteractionPreferences) {
+    card(
+        parent,
+        style,
+        "Studio behavior",
+        "Startup settings take effect the next time you open Studio.",
+        |parent| {
+            for (option, label) in Preference::OPTIONS {
+                setting_row(parent, style, label, |item| {
+                    let on = option.value(prefs);
+                    button(
+                        item,
+                        style,
+                        if on { "On" } else { "Off" },
+                        Click::TogglePreference(option),
+                        on,
+                    );
+                });
+            }
+        },
+    );
 }
 
 fn providers(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     panel: &SettingsView,
     settings: &Settings,
     style: &chat::Style,
 ) {
-    parent.spawn(style.text("Subscriptions", 15., style.palette.muted));
+    parent.spawn(style.text("PROVIDER CATALOG", 11., style.palette.primary));
+    parent.spawn(style.text("Subscriptions", 13., style.palette.muted));
     let chatgpt = if settings.chatgpt_account.is_some() {
         "ChatGPT  •  Connected"
     } else {
@@ -1447,7 +1654,7 @@ fn providers(
         }
         let page = ProviderPage::Existing(provider.id.clone());
         let label = if provider.connected {
-            format!("{}  •", provider.name)
+            format!("{}  ·  Connected", provider.name)
         } else {
             provider.name.clone()
         };
@@ -1462,7 +1669,7 @@ fn providers(
 }
 
 fn agent(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     panel: &SettingsView,
     settings: &Settings,
     style: &chat::Style,
@@ -1470,91 +1677,110 @@ fn agent(
     let Some(defaults) = &panel.defaults else {
         return;
     };
-    parent.spawn(style.text("Agent defaults", 23., style.palette.primary));
-    parent.spawn(style.text(
+    card(
+        parent,
+        style,
+        "Agent defaults",
         "These settings apply to new Arcana chat turns and are shared with Mage.",
-        14.,
-        style.palette.muted,
-    ));
-    parent.spawn(style.text("Agent", 16., style.palette.text));
-    parent.spawn(row(6.)).with_children(|p| {
-        for agent in [Agent::Build, Agent::Plan] {
-            button(
-                p,
-                style,
-                agent.name(),
-                Click::Agent(agent),
-                agent == defaults.agent,
-            );
-        }
-    });
-    parent.spawn(style.text(
-        "Build can propose edits. Plan can inspect and playtest without staging edits.",
-        13.,
-        style.palette.muted,
-    ));
-    parent.spawn(style.text("Reasoning effort", 16., style.palette.text));
-    parent.spawn(row(6.)).with_children(|p| {
-        for effort in Effort::ALL {
-            button(
-                p,
-                style,
-                effort.as_str(),
-                Click::Effort(effort),
-                effort == defaults.effort,
-            );
-        }
-    });
-    parent.spawn(style.text(
-        format!(
-            "Model: {}",
-            defaults.model.as_deref().unwrap_or("Automatic")
-        ),
-        16.,
-        style.palette.text,
-    ));
-    parent.spawn(row(6.)).with_children(|p| {
-        button(p, style, "Save defaults", Click::SaveDefaults, true);
-        button(
-            p,
-            style,
-            "Automatic model",
-            Click::Model(None),
-            defaults.model.is_none(),
-        );
-    });
-    for provider in settings
-        .providers
-        .iter()
-        .filter(|p| p.connected && !p.models.is_empty())
-    {
-        parent.spawn(style.text(&provider.name, 15., style.palette.muted));
-        parent.spawn(row(6.)).with_children(|p| {
-            for model in &provider.models {
-                let id = format!("{}/{}", provider.id, model.id);
-                let selected = defaults.model.as_ref() == Some(&id);
-                button(p, style, &model.id, Click::Model(Some(id)), selected);
+        |parent| {
+            setting_row(parent, style, "Agent mode", |item| {
+                item.spawn(row(6.)).with_children(|p| {
+                    for agent in [Agent::Build, Agent::Plan] {
+                        button(
+                            p,
+                            style,
+                            agent.name(),
+                            Click::Agent(agent),
+                            agent == defaults.agent,
+                        );
+                    }
+                });
+            });
+            parent.spawn(style.text(
+                "Build can propose edits. Plan can inspect and playtest without staging edits.",
+                13.,
+                style.palette.muted,
+            ));
+            setting_row(parent, style, "Reasoning effort", |item| {
+                item.spawn(row(6.)).with_children(|p| {
+                    for effort in Effort::ALL {
+                        button(
+                            p,
+                            style,
+                            effort.as_str(),
+                            Click::Effort(effort),
+                            effort == defaults.effort,
+                        );
+                    }
+                });
+            });
+        },
+    );
+    card(
+        parent,
+        style,
+        "Model selection",
+        defaults
+            .model
+            .as_deref()
+            .unwrap_or("Current selection: Automatic"),
+        |parent| {
+            parent.spawn(row(6.)).with_children(|p| {
+                button(
+                    p,
+                    style,
+                    "Automatic model",
+                    Click::Model(None),
+                    defaults.model.is_none(),
+                );
+            });
+            for provider in settings
+                .providers
+                .iter()
+                .filter(|p| p.connected && !p.models.is_empty())
+            {
+                parent.spawn(style.text(&provider.name, 14., style.palette.muted));
+                parent.spawn(row(6.)).with_children(|p| {
+                    for model in &provider.models {
+                        let id = format!("{}/{}", provider.id, model.id);
+                        let selected = defaults.model.as_ref() == Some(&id);
+                        button(p, style, &model.id, Click::Model(Some(id)), selected);
+                    }
+                });
             }
-        });
-    }
+        },
+    );
+    parent.spawn(row(8.)).with_children(|actions| {
+        button(actions, style, "Save defaults", Click::SaveDefaults, true);
+    });
 }
 
 fn provider_detail(
-    parent: &mut ChildBuilder,
+    parent: &mut ChildSpawnerCommands,
     panel: &SettingsView,
     settings: &Settings,
     style: &chat::Style,
 ) {
     let provider = panel.selected_provider();
-    let chatgpt = panel.provider == Some(ProviderPage::ChatGpt);
     let (name, description) = match (&panel.provider, provider) {
         (Some(ProviderPage::ChatGpt), _) => ("ChatGPT (your ChatGPT plan)", "Use your ChatGPT subscription instead of an API key. Arcana and Mage share the account connection."),
         (Some(ProviderPage::Custom), _) => ("Custom provider", "Configure an OpenAI-compatible endpoint."),
         (_, Some(provider)) => (provider.name.as_str(), provider.catalog.blurb),
         _ => ("Model providers", "Select a provider to configure it. Use ChatGPT to connect your subscription, or add a custom endpoint."),
     };
-    parent.spawn(style.text(name, 23., style.palette.primary));
-    parent.spawn(style.text(description, 14., style.palette.muted));
+    card(parent, style, name, description, |parent| {
+        provider_fields(parent, panel, settings, style);
+    });
+}
+
+fn provider_fields(
+    parent: &mut ChildSpawnerCommands,
+    panel: &SettingsView,
+    settings: &Settings,
+    style: &chat::Style,
+) {
+    let provider = panel.selected_provider();
+    let chatgpt = panel.provider == Some(ProviderPage::ChatGpt);
     if chatgpt {
         let account = settings.chatgpt_account.as_deref();
         parent.spawn(style.text(
@@ -1615,30 +1841,7 @@ fn provider_detail(
             });
         }
     }
-    for (index, field) in panel.fields.iter().enumerate() {
-        parent.spawn(style.text(field.spec.label, 15., style.palette.text));
-        parent
-            .spawn((
-                Button,
-                Click::Focus(index),
-                ButtonKind(chat::ButtonStyle::Secondary),
-                Node {
-                    padding: UiRect::all(Val::Px(9.)),
-                    overflow: Overflow::clip(),
-                    min_height: Val::Px(32.),
-                    ..default()
-                },
-                BackgroundColor(rgb(style.palette.prompt_bg)),
-                BorderRadius::all(Val::Px(5.)),
-            ))
-            .with_children(|parent| {
-                let (text, font, color, node) = style.text("", 14., style.palette.text);
-                parent.spawn((FieldLabel(index), text, font, color, node));
-            });
-        if !field.spec.help.is_empty() {
-            parent.spawn(style.text(field.spec.help, 13., style.palette.muted));
-        }
-    }
+    edit_fields(parent, panel, style, 0..panel.fields.len());
     if panel.provider.is_some() {
         parent.spawn(row(8.)).with_children(|row| {
             if !panel.fields.is_empty() {
@@ -1649,6 +1852,40 @@ fn provider_detail(
                 button(row, style, "Disconnect", Click::Disconnect, false);
             }
         });
+    }
+}
+
+fn edit_fields(
+    parent: &mut ChildSpawnerCommands,
+    panel: &SettingsView,
+    style: &chat::Style,
+    range: std::ops::Range<usize>,
+) {
+    for index in range {
+        let field = &panel.active_fields()[index];
+        parent.spawn(style.text(field.label, 15., style.palette.text));
+        parent
+            .spawn((
+                Interaction::None,
+                FocusPolicy::Block,
+                Click::Focus(index),
+                ButtonKind(chat::ButtonStyle::Secondary),
+                Node {
+                    padding: UiRect::all(Val::Px(9.)),
+                    overflow: Overflow::clip(),
+                    min_height: Val::Px(32.),
+                    border_radius: BorderRadius::all(Val::Px(5.)),
+                    ..default()
+                },
+                BackgroundColor(rgb(style.palette.prompt_bg)),
+            ))
+            .with_children(|parent| {
+                let (text, font, color, node) = style.text("", 14., style.palette.text);
+                parent.spawn((FieldLabel(index), text, font, color, node));
+            });
+        if !field.help.is_empty() {
+            parent.spawn(style.text(field.help, 13., style.palette.muted));
+        }
     }
 }
 

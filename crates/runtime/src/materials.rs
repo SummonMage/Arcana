@@ -10,21 +10,17 @@ use arcana_project::{
     MaterialId, MaterialKind, ParticleEffect, ParticleEmitter, Scene, WaterSurface,
 };
 use bevy::{
-    core_pipeline::core_3d::{
-        graph::{Core3d, Node3d},
-        CORE_3D_DEPTH_FORMAT,
+    core_pipeline::{
+        core_3d::{main_transparent_pass_3d, CORE_3D_DEPTH_FORMAT},
+        schedule::{Core3d, Core3dSystems},
     },
-    image::BevyDefault,
     prelude::*,
     render::{
         camera::ExtractedCamera,
-        render_graph::{
-            NodeRunError, RenderGraphApp, RenderGraphContext, RenderLabel, ViewNode, ViewNodeRunner,
-        },
         render_resource::{binding_types::uniform_buffer, *},
-        renderer::{RenderContext, RenderDevice, RenderQueue},
-        view::{ExtractedView, ViewDepthTexture, ViewTarget},
-        Extract, ExtractSchedule, Render, RenderApp, RenderSet,
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
     },
 };
 
@@ -119,7 +115,7 @@ impl Target {
                 )
             }
         };
-        let camera = view.world_from_view.compute_matrix();
+        let camera = view.world_from_view.to_matrix();
         (
             DrawUniform {
                 clip_from_world: view
@@ -155,7 +151,7 @@ impl ActiveSceneMaterials {
                 .filter_map(|component| crate::scene::parse_transform(&component.data))
                 .next_back()
                 .unwrap_or_default()
-                .compute_matrix();
+                .to_matrix();
             if !world_from_local.is_finite() {
                 continue;
             }
@@ -347,15 +343,12 @@ impl Plugin for SceneMaterialPlugin {
                 .insert_resource(live)
                 .init_resource::<RenderFrame>()
                 .add_systems(ExtractSchedule, extract)
-                .add_systems(Render, prepare.in_set(RenderSet::PrepareBindGroups))
-                .add_render_graph_node::<ViewNodeRunner<DrawNode>>(Core3d, MaterialPass)
-                .add_render_graph_edges(
+                .add_systems(Render, prepare.in_set(RenderSystems::PrepareBindGroups))
+                .add_systems(
                     Core3d,
-                    (
-                        Node3d::MainTransparentPass,
-                        MaterialPass,
-                        Node3d::EndMainPass,
-                    ),
+                    draw_materials
+                        .in_set(Core3dSystems::MainPass)
+                        .after(main_transparent_pass_3d),
                 );
         }
     }
@@ -465,8 +458,8 @@ impl FromWorld for Pipelines {
         );
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("arcana materials pipeline layout"),
-            bind_group_layouts: &[&group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&group_layout)],
+            immediate_size: 0,
         });
         let bundled = DEFAULTS
             .into_iter()
@@ -587,22 +580,18 @@ fn parse(source: &str) -> Result<wgpu::naga::Module, String> {
 }
 
 fn checked<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
-    let filters = [
-        wgpu::ErrorFilter::OutOfMemory,
-        wgpu::ErrorFilter::Internal,
-        wgpu::ErrorFilter::Validation,
-    ];
-    for filter in filters {
-        device.push_error_scope(filter);
-    }
+    // Declare guards separately so unwinding, too, drops them in LIFO order.
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = build();
-    let mut error = None;
-    for _ in filters {
-        if let Some(scoped) = bevy::tasks::block_on(device.pop_error_scope()) {
-            error.get_or_insert_with(|| scoped.to_string());
-        }
-    }
-    error.map_or(Ok(result), Err)
+    let validation = validation.pop();
+    let internal = internal.pop();
+    let oom = oom.pop();
+    let error = bevy::tasks::block_on(validation)
+        .or(bevy::tasks::block_on(internal))
+        .or(bevy::tasks::block_on(oom));
+    error.map_or(Ok(result), |error| Err(error.to_string()))
 }
 
 fn build_pipeline(
@@ -634,8 +623,8 @@ fn build_pipeline(
             primitive: PrimitiveState::default(),
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: false,
-                depth_compare: CompareFunction::GreaterEqual,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
             }),
@@ -643,7 +632,7 @@ fn build_pipeline(
                 count: samples,
                 ..default()
             },
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         })
         .into()
@@ -667,7 +656,7 @@ fn prepare(
     mut pipelines: ResMut<Pipelines>,
     live: Res<LiveMaterialShaders>,
     extracted: Res<ExtractedMaterials>,
-    views: Query<(Entity, &ExtractedView, &ViewTarget, &Msaa), With<ViewDepthTexture>>,
+    views: Query<(Entity, &ExtractedView, &ViewTarget, &Msaa), With<ViewDepthStencilTexture>>,
     render_device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
 ) {
@@ -677,8 +666,8 @@ fn prepare(
         .map(|(_, _, target, msaa)| PipelineKey(target.main_texture_format(), msaa.samples()))
         .collect();
     keys.extend([
-        PipelineKey(TextureFormat::bevy_default(), 1),
-        PipelineKey(ViewTarget::TEXTURE_FORMAT_HDR, 1),
+        PipelineKey(TextureFormat::Rgba8UnormSrgb, 1),
+        PipelineKey(TextureFormat::Rgba16Float, 1),
     ]);
     pipelines.edit(&live, extracted.revision, &keys, device);
     let visible_state = live.0.lock().unwrap();
@@ -744,50 +733,38 @@ fn prepare(
     });
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, RenderLabel)]
-pub struct MaterialPass;
-
-#[derive(Default)]
-struct DrawNode;
-
-impl ViewNode for DrawNode {
-    type ViewQuery = (
-        &'static ViewTarget,
-        &'static ViewDepthTexture,
-        &'static ExtractedCamera,
-    );
-
-    fn run<'w>(
-        &self,
-        graph: &mut RenderGraphContext,
-        render_context: &mut RenderContext<'w>,
-        (target, depth, camera): bevy::ecs::query::QueryItem<'w, Self::ViewQuery>,
-        world: &'w World,
-    ) -> Result<(), NodeRunError> {
-        let frame = world.resource::<RenderFrame>();
-        let (Some(draws), Some(group)) = (frame.draws.get(&graph.view_entity()), &frame.group)
-        else {
-            return Ok(());
-        };
-        if draws.is_empty() {
-            return Ok(());
-        }
-        let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("arcana scene materials"),
-            color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        if let Some(viewport) = &camera.viewport {
-            pass.set_camera_viewport(viewport);
-        }
-        for draw in draws {
-            pass.set_render_pipeline(&draw.pipeline);
-            pass.set_bind_group(0, group, &[draw.offset]);
-            pass.draw(0..6, 0..draw.instances);
-        }
-        Ok(())
+fn draw_materials(
+    mut render_context: RenderContext,
+    view: ViewQuery<(
+        Entity,
+        &ViewTarget,
+        &ViewDepthStencilTexture,
+        &ExtractedCamera,
+    )>,
+    frame: Res<RenderFrame>,
+) {
+    let (entity, target, depth, camera) = view.into_inner();
+    let (Some(draws), Some(group)) = (frame.draws.get(&entity), &frame.group) else {
+        return;
+    };
+    if draws.is_empty() {
+        return;
+    }
+    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("arcana scene materials"),
+        color_attachments: &[Some(target.get_color_attachment())],
+        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some(viewport) = &camera.viewport {
+        pass.set_camera_viewport(viewport);
+    }
+    for draw in draws {
+        pass.set_render_pipeline(&draw.pipeline);
+        pass.set_bind_group(0, group, &[draw.offset]);
+        pass.draw(0..6, 0..draw.instances);
     }
 }
 
@@ -864,9 +841,9 @@ mod tests {
     fn offscreen_materials_render_validate_and_reset_per_instance() {
         use bevy::{
             app::PluginsState,
+            camera::RenderTarget,
             core_pipeline::tonemapping::Tonemapping,
             render::{
-                camera::RenderTarget,
                 gpu_readback::{Readback, ReadbackComplete},
                 pipelined_rendering::PipelinedRenderingPlugin,
             },
@@ -885,7 +862,8 @@ mod tests {
                 app.sub_app(RenderApp)
                     .world()
                     .resource::<RenderDevice>()
-                    .poll(Maintain::Wait);
+                    .poll(PollType::wait_indefinitely())
+                    .expect("wait for material readback");
             }
             let frame = app.world().resource::<Frame>().0.clone();
             assert_eq!(frame.len(), (SIZE * SIZE * 4) as usize);
@@ -944,17 +922,14 @@ mod tests {
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
         app.world_mut().spawn((
             Camera3d::default(),
-            Camera {
-                target: RenderTarget::Image(image.clone()),
-                ..default()
-            },
+            RenderTarget::from(image.clone()),
             Msaa::Sample4,
             Tonemapping::None,
             Transform::from_xyz(0.0, 7.0, 12.0).looking_at(Vec3::new(0.0, 0.6, 0.0), Vec3::Y),
         ));
         app.world_mut().spawn(Readback::texture(image)).observe(
-            |event: Trigger<ReadbackComplete>, mut frame: ResMut<Frame>| {
-                frame.0.clone_from(&event.event().0);
+            |event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+                frame.0.clone_from(&event.event().data);
             },
         );
 

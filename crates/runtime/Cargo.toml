@@ -13,7 +13,9 @@ arcana-project = { workspace = true, features = ["bevy"] }
 bevy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-wgpu = { version = "23", default-features = false, features = ["naga-ir"], optional = true }
+# With `std`, error scopes are thread-local, so shader validation can run
+# concurrently with Bevy's pipeline compilation without interleaving scopes.
+wgpu = { version = "30", default-features = false, features = ["naga-ir", "std"], optional = true }
 winit = { version = "0.30", default-features = false }
 
 [lints]

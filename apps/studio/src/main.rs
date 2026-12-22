@@ -67,11 +67,7 @@ fn main() -> ExitCode {
 
     let session = match project_dir {
         Some(dir) => StudioSession::from_project(&dir).map_err(|err| err.to_string()),
-        None if window => arcana_project::Scene::from_json(include_str!(
-            "../../../examples/scene-plugin/project/scenes/main.scene.json"
-        ))
-        .map_err(|err| err.to_string())
-        .and_then(|scene| StudioSession::from_scene(&scene).map_err(|err| err.to_string())),
+        None if window => Ok(windowed::untitled()),
         None => {
             eprintln!("error: missing <PROJECT_DIR>");
             print_usage();

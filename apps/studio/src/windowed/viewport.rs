@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use arcana_project::{PlayerController, SkyEnvironment, WalkablePlatform};
+use arcana_project::{
+    PlayerController, PlayerCustomization, PlayerVisual, SkyEnvironment, WalkablePlatform,
+};
+use arcana_runtime::player_visual::spawn_player_visual;
 use arcana_runtime::scene::{parse_transform, BoxMesh};
 use arcana_runtime::walking::WalkingCameraMouse;
 use arcana_studio::input::camera::{
@@ -10,7 +13,7 @@ use arcana_studio::input::camera::{
     SpawnCameraAction, SpawnFollow,
 };
 use arcana_studio::input::{InputEvent, InputRouter};
-use bevy::render::camera::Viewport;
+use bevy::camera::Viewport;
 use bevy::window::PrimaryWindow;
 
 use super::*;
@@ -37,7 +40,7 @@ pub(super) struct PointerOverlays<'w, 's> {
 impl PointerOverlays<'_, '_> {
     pub(super) fn mouse_over(&self) -> bool {
         self.surfaces.iter().any(|(cursor, visible, inherited)| {
-            *visible != Visibility::Hidden && inherited.get() && cursor.mouse_over()
+            *visible != Visibility::Hidden && inherited.get() && cursor.cursor_over()
         })
     }
 }
@@ -100,13 +103,6 @@ pub(super) fn setup(
         revision: None,
         selected: None,
     });
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 13_000.0,
-            ..default()
-        },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.85, -0.42, 0.0)),
-    ));
     let mut bounds: Option<(Vec3, Vec3)> = None;
     for entity in session
         .scene()
@@ -128,21 +124,22 @@ pub(super) fn resize(
     mut cameras: Query<&mut Camera, With<SceneCameraEntity>>,
     layout: Res<DockLayout>,
 ) {
-    let (Ok(window), Ok(mut camera)) = (windows.get_single(), cameras.get_single_mut()) else {
+    let (Ok(window), Ok(mut camera)) = (windows.single(), cameras.single_mut()) else {
         return;
     };
     let width = window.physical_width();
     let height = window.physical_height();
+    let left = (layout.left_width() * window.scale_factor()).round() as u32;
     let right = (layout.right_width(window.width()) * window.scale_factor()).round() as u32;
     let top = (TITLE_HEIGHT * window.scale_factor()).round() as u32;
-    let available = width.saturating_sub(right);
+    let available = width.saturating_sub(left).saturating_sub(right);
     let body_height = height.saturating_sub(top);
     let active = available > 0 && body_height > 0;
     if camera.is_active != active {
         camera.is_active = active;
     }
     if active {
-        let position = UVec2::new(0, top);
+        let position = UVec2::new(left, top);
         let size = UVec2::new(available, body_height);
         if !camera.viewport.as_ref().is_some_and(|viewport| {
             viewport.physical_position == position && viewport.physical_size == size
@@ -163,7 +160,7 @@ pub(super) fn in_viewport(window: &Window, layout: &DockLayout) -> Option<Vec2> 
 }
 
 fn viewport_contains(point: Vec2, window: &Window, layout: &DockLayout) -> bool {
-    point.x >= 0.0
+    point.x >= layout.left_width()
         && point.x < window.width() - layout.right_width(window.width())
         && point.y >= TITLE_HEIGHT
         && point.y < window.height()
@@ -176,6 +173,7 @@ pub(super) fn route_focus(
     editor: Res<Editor>,
     session: Res<StudioSession>,
     settings: Res<super::settings::SettingsView>,
+    file_menu: Res<super::project_lifecycle::FileMenu>,
     prefs: Res<super::preferences::InteractionPreferences>,
     layout: Res<DockLayout>,
     mut live: ResMut<live::LiveWalk>,
@@ -195,9 +193,11 @@ pub(super) fn route_focus(
         live.sync(&session);
     }
 
-    let window = windows.get_single().ok();
-    let pointer_enabled =
-        !settings.is_open() && layout.drag.is_none() && window.is_some_and(|window| window.focused);
+    let window = windows.single().ok();
+    let pointer_enabled = !settings.is_open()
+        && !file_menu.active()
+        && layout.drag.is_none()
+        && window.is_some_and(|window| window.focused);
     let enabled = pointer_enabled && !editor.chat_focus;
     let was_walking = live.is_walking();
     if enabled && live.has_scene() {
@@ -253,7 +253,7 @@ pub(super) fn pick(
     {
         return;
     }
-    let (Ok(window), Ok((camera, transform))) = (windows.get_single(), cameras.get_single()) else {
+    let (Ok(window), Ok((camera, transform))) = (windows.single(), cameras.single()) else {
         return;
     };
     let Some(cursor) = in_viewport(window, &layout) else {
@@ -351,6 +351,8 @@ pub(super) fn sync_scene(
     session: Res<StudioSession>,
     mut editor: ResMut<Editor>,
     mut targeting: ResMut<SpawnTargeting>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     mut transforms: Query<
         (&mut Transform, &mut MeshMaterial3d<StandardMaterial>),
         With<SceneMarker>,
@@ -381,7 +383,13 @@ pub(super) fn sync_scene(
         .map(|entity| &entity.id);
     for entity in entities.iter().filter(|entity| !sky_only(entity)) {
         let platform = WalkablePlatform::from_entity(entity).is_some();
-        let player = !platform && PlayerController::from_entity(entity).is_some();
+        let controller = PlayerController::from_entity(entity).filter(|_| !platform);
+        let player = controller.is_some();
+        let appearance = controller.and_then(|_| {
+            PlayerCustomization::from_entity(entity)
+                .map(|settings| settings.presets[settings.default_index()].visual.clone())
+                .or_else(|| PlayerVisual::from_entity(entity))
+        });
         let selected = Some(&entity.id) == editor.selected.as_ref();
         let material = MeshMaterial3d(
             match (platform, player, selected) {
@@ -395,10 +403,48 @@ pub(super) fn sync_scene(
             .clone(),
         );
         let pose = marker_pose(entity);
+        if let Some(controller) = controller {
+            if markers.revision != Some(session.revision())
+                || !markers.entities.contains_key(&entity.id)
+            {
+                if let Some(previous) = markers.entities.remove(&entity.id) {
+                    commands.entity(previous).despawn();
+                }
+                let visual_pose = Transform::from_translation(pose.translation);
+                let id = commands
+                    .spawn((
+                        SceneMarker,
+                        visual_pose,
+                        Visibility::Inherited,
+                        SpawnMarker {
+                            pose: visual_pose,
+                            active: active_spawn == Some(&entity.id),
+                        },
+                    ))
+                    .with_children(|parent| {
+                        spawn_player_visual(
+                            parent,
+                            &mut meshes,
+                            &mut materials,
+                            controller,
+                            appearance.as_ref(),
+                        );
+                    })
+                    .id();
+                markers.entities.insert(entity.id.clone(), id);
+            }
+            continue;
+        }
         if let Some(bevy_id) = markers.entities.get(&entity.id) {
             if let Ok((mut transform, mut existing_material)) = transforms.get_mut(*bevy_id) {
                 *transform = pose;
                 *existing_material = material;
+            } else if markers.revision != Some(session.revision()) {
+                commands.entity(*bevy_id).despawn();
+                let bevy_id = commands
+                    .spawn((SceneMarker, Mesh3d(markers.mesh.clone()), material, pose))
+                    .id();
+                markers.entities.insert(entity.id.clone(), bevy_id);
             }
         } else {
             let bevy_id = commands
@@ -435,7 +481,7 @@ pub(super) fn show_spawn_markers(
             if walking {
                 let pose = runtime_pose.filter(|_| spawn.active);
                 if let Some(pose) = pose {
-                    transform.set_if_neq(pose);
+                    transform.set_if_neq(pose.with_scale(Vec3::ONE));
                 }
                 visibility.set_if_neq(if pose.is_some() {
                     Visibility::Inherited
@@ -542,7 +588,7 @@ pub(super) fn preview_edits(mut gizmos: Gizmos, session: Res<StudioSession>, edi
     }
     for entity in &pending.candidate.entities {
         if !sky_only(entity) && !scene.entities.iter().any(|old| old == entity) {
-            gizmos.cuboid(marker_pose(entity), Color::srgb(0.25, 1.0, 0.65));
+            gizmos.cube(marker_pose(entity), Color::srgb(0.25, 1.0, 0.65));
         }
     }
     for entity in &scene.entities {
@@ -553,7 +599,7 @@ pub(super) fn preview_edits(mut gizmos: Gizmos, session: Res<StudioSession>, edi
                 .iter()
                 .any(|next| next.id == entity.id)
         {
-            gizmos.cuboid(marker_pose(entity), Color::srgb(1.0, 0.26, 0.34));
+            gizmos.cube(marker_pose(entity), Color::srgb(1.0, 0.26, 0.34));
         }
     }
 }

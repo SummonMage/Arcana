@@ -8,6 +8,7 @@
 //! - `Velocity`: `{"linear": [x, y, z]}` -> [`Velocity`].
 //! - `WalkablePlatform`: `{"top":[x,y,z],"size":[width,depth]}` -> [`PlatformCollider`].
 //! - `PlayerController`: `{"spawn":[x,y,z],"size":1,"speed":4}` -> [`ControlledCube`].
+//! - `PlayerVisual`: optional render-only character data on the controlled entity.
 //!
 //! Unknown kinds (and malformed data) are logged and skipped; the counts are
 //! tracked in [`SceneSpawnStats`].
@@ -88,6 +89,16 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
                         stats.record_skip(arcana_project::PlayerController::KIND);
                     }
                 }
+                arcana_project::PlayerVisual::KIND => {
+                    if arcana_project::PlayerVisual::from_data(&component.data).is_none() {
+                        stats.record_skip(arcana_project::PlayerVisual::KIND);
+                    }
+                }
+                arcana_project::PlayerCustomization::KIND => {
+                    if arcana_project::PlayerCustomization::from_data(&component.data).is_none() {
+                        stats.record_skip(arcana_project::PlayerCustomization::KIND);
+                    }
+                }
                 SkyEnvironment::KIND => {
                     // Windowed hosts apply these scene settings to cameras, not this entity.
                     if SkyEnvironment::from_data(&component.data).is_none() {
@@ -124,6 +135,14 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
                 ControlledCube(player),
                 Transform::from_translation(Vec3::from_array(player.center())),
             ));
+            if let Some(visual) = arcana_project::PlayerVisual::from_entity(entity_def) {
+                entity.insert(PlayerAppearance(visual));
+            }
+            if let Some(customization) =
+                arcana_project::PlayerCustomization::from_entity(entity_def)
+            {
+                entity.insert(PlayerAppearanceChoices(customization));
+            }
         }
     }
 
@@ -154,6 +173,13 @@ impl BoxMesh {
 /// The authored cube and movement settings, ready for a windowed player to drive.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct ControlledCube(pub arcana_project::PlayerController);
+
+#[derive(Component)]
+pub struct PlayerAppearance(pub arcana_project::PlayerVisual);
+
+/// Authored in-game appearances available to this controller.
+#[derive(Component, Debug, Clone)]
+pub struct PlayerAppearanceChoices(pub arcana_project::PlayerCustomization);
 
 /// A platform spawned from a scene plugin, available in headless and windowed runs.
 #[derive(Component, Debug, Clone, Copy)]
@@ -274,7 +300,8 @@ mod tests {
         spawn_scene(&mut world, &scene);
         let (transform, platform) = world
             .query::<(&Transform, &PlatformCollider)>()
-            .single(&world);
+            .single(&world)
+            .unwrap();
         assert_eq!(transform.translation, Vec3::from_array(platform.0.center()));
         assert_eq!(platform.0.dimensions(), [40.0, 0.2, 40.0]);
         assert_eq!(
@@ -305,7 +332,7 @@ mod tests {
         assert_eq!(stats.skipped_components, 0);
 
         let mut entities = world.query::<(&Transform, &Velocity)>();
-        let single = entities.single(&world);
+        let single = entities.single(&world).unwrap();
         let (transform, velocity) = single;
         assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(velocity.linear, Vec3::new(0.0, 0.0, -5.0));
@@ -390,7 +417,10 @@ mod tests {
         let mut world = world();
         let stats = spawn_scene(&mut world, &scene);
         assert_eq!(stats.skipped_components, 0);
-        let (_, transform) = world.query::<(&BoxMesh, &Transform)>().single(&world);
+        let (_, transform) = world
+            .query::<(&BoxMesh, &Transform)>()
+            .single(&world)
+            .unwrap();
         assert_eq!(transform.translation, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(transform.scale, Vec3::new(2.0, 3.0, 4.0));
         assert!((transform.rotation * Vec3::X).abs_diff_eq(Vec3::Y, 1e-6));
@@ -401,7 +431,10 @@ mod tests {
         let mut world = world();
         let scene = scene_with(vec![(BoxMesh::KIND, serde_json::json!({}))]);
         assert_eq!(spawn_scene(&mut world, &scene).skipped_components, 0);
-        let (_, transform) = world.query::<(&BoxMesh, &Transform)>().single(&world);
+        let (_, transform) = world
+            .query::<(&BoxMesh, &Transform)>()
+            .single(&world)
+            .unwrap();
         assert_eq!(*transform, Transform::IDENTITY);
 
         for data in [serde_json::json!(null), serde_json::json!({"size": 2})] {

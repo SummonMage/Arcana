@@ -7,7 +7,10 @@ mod game_capture;
 mod live;
 mod material_tools;
 mod preferences;
+mod project_lifecycle;
 mod scene_tools;
+mod scene_tree;
+pub(super) use project_lifecycle::untitled;
 mod settings;
 mod viewport;
 
@@ -24,11 +27,10 @@ use arcana_studio::input::camera::SceneCameraPlugin;
 use arcana_studio::plugin::StudioPlugin;
 use arcana_studio::session::StudioSession;
 use arcana_studio::spawn_targeting::SpawnTargeting;
-use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
-use bevy::window::{PrimaryWindow, SystemCursorIcon};
-use bevy::winit::cursor::CursorIcon;
+use bevy::ui::{DeprecatedInteraction as Interaction, FocusPolicy, RelativeCursorPosition};
+use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
+use bevy::{ecs::system::NonSendMarker, input::keyboard::KeyboardInput};
 use serde_json::json;
 
 const TITLE_HEIGHT: f32 = 42.0;
@@ -36,6 +38,7 @@ const DIVIDER_WIDTH: f32 = 6.0;
 
 #[derive(Resource)]
 struct DockLayout {
+    scene_tree_open: bool,
     inspector: f32,
     inspector_open: bool,
     drag: Option<(f32, f32)>,
@@ -44,6 +47,7 @@ struct DockLayout {
 impl Default for DockLayout {
     fn default() -> Self {
         Self {
+            scene_tree_open: false,
             inspector: 260.0,
             inspector_open: false,
             drag: None,
@@ -52,19 +56,27 @@ impl Default for DockLayout {
 }
 
 impl DockLayout {
-    fn limits(window_width: f32) -> (f32, f32) {
-        let max = (window_width - DIVIDER_WIDTH - 220.0).max(0.0);
+    fn limits(&self, window_width: f32) -> (f32, f32) {
+        let max = (window_width - self.left_width() - DIVIDER_WIDTH - 220.0).max(0.0);
         (180.0_f32.min(max), max)
     }
 
     fn inspector_width(&self, window_width: f32) -> f32 {
-        let (min, max) = Self::limits(window_width);
+        let (min, max) = self.limits(window_width);
         self.inspector.clamp(min, max)
     }
 
     fn right_width(&self, window_width: f32) -> f32 {
         if self.inspector_open {
             self.inspector_width(window_width) + DIVIDER_WIDTH
+        } else {
+            0.0
+        }
+    }
+
+    fn left_width(&self) -> f32 {
+        if self.scene_tree_open {
+            scene_tree::WIDTH
         } else {
             0.0
         }
@@ -88,13 +100,25 @@ struct Editor {
     chat_focus: bool,
     status: String,
     pending: Option<Pending>,
+    pending_chat: Option<u64>,
     author_job: Option<author::Job>,
     author_revision: u64,
-    turns: Vec<author::Turn>,
+    author_conversation: u64,
+    chat_history: chat::History,
+    chat_epoch: u64,
     camera_request: Option<CameraRequest>,
     saved_content: Option<arcana_project::Scene>,
     saved_race: Option<arcana_project::Race>,
     asset_page: usize,
+}
+
+impl Editor {
+    fn has_visible_proposal(&self) -> bool {
+        self.pending.is_some()
+            && self
+                .pending_chat
+                .is_none_or(|id| id == self.chat_history.active_id())
+    }
 }
 
 struct Pending {
@@ -114,6 +138,7 @@ enum CameraRequest {
 
 #[derive(Component, Clone, Copy)]
 enum Action {
+    ChatTab(chat::TabAction),
     Settings,
     MoveWindow,
     Minimize,
@@ -128,10 +153,11 @@ enum Action {
     Release,
     Undo,
     Redo,
-    Save,
+    File(project_lifecycle::Command),
     Compose,
     OpenChat,
     ToggleInspector,
+    ToggleSceneTree,
     Apply,
     Reject,
     AssetPrevious,
@@ -143,7 +169,6 @@ enum Action {
 enum Readout {
     Scene,
     Inspector,
-    Status,
     Input,
     Proposal,
     Assets,
@@ -164,11 +189,12 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
     };
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
+            close_when_requested: false,
             exit_condition: bevy::window::ExitCondition::OnPrimaryClosed,
             primary_window: Some(Window {
                 title: "Arcana Studio".into(),
                 decorations: false,
-                resolution: (1240., 780.).into(),
+                resolution: (1240, 780).into(),
                 resize_constraints: WindowResizeConstraints {
                     min_width: 850.,
                     min_height: 700.,
@@ -191,17 +217,19 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .insert_resource(editor)
         .insert_resource(preferences)
         .insert_resource(layout)
+        .init_resource::<project_lifecycle::FileMenu>()
+        .add_message::<project_lifecycle::Command>()
         .init_resource::<live::LiveWalk>()
         .init_resource::<SpawnTargeting>()
         .init_resource::<ActiveSky>()
-        .add_event::<game_capture::Request>()
+        .add_message::<game_capture::Request>()
         .add_systems(
             PostUpdate,
             (prepare_sky, prepare_materials, sky::sync, materials::sync).chain(),
         )
         .add_systems(
             PostUpdate,
-            live::drive.before(bevy::transform::TransformSystem::TransformPropagate),
+            live::drive.before(bevy::transform::TransformSystems::Propagate),
         )
         .add_systems(
             Startup,
@@ -210,18 +238,20 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .add_systems(
             PreUpdate,
             viewport::route_focus
-                .after(bevy::input::InputSystem)
-                .after(bevy::ui::UiSystem::Focus),
+                .after(bevy::input::InputSystems)
+                .after(bevy::ui::UiSystems::Focus),
         )
         .add_systems(
             Update,
             (
                 panel_actions(),
+                (project_lifecycle::update, project_lifecycle::render).chain(),
                 keyboard,
                 chat::sync_visibility,
                 dropped_proposals,
                 (author::poll, game_capture::update).chain(),
                 sync_inspector_visibility,
+                (scene_tree::select, scene_tree::sync, scene_tree::scroll).chain(),
                 resize_inspector,
                 chat::resize_panel,
                 viewport::resize,
@@ -231,6 +261,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
                 update_readouts,
                 composer::paint,
                 chat::animate_activity,
+                chat::refresh_tabs,
                 chat::refresh,
                 chat::scroll,
             )
@@ -244,8 +275,8 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             PostUpdate,
             viewport::show_spawn_markers
                 .after(live::drive)
-                .before(bevy::transform::TransformSystem::TransformPropagate)
-                .before(bevy::render::view::VisibilitySystems::VisibilityPropagate),
+                .before(bevy::transform::TransformSystems::Propagate)
+                .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
         )
         .run()
         .report()
@@ -335,15 +366,23 @@ fn build_ui(
                 BackgroundColor(style.raised()),
             ))
             .with_children(|title| {
+                style.button(
+                    title,
+                    "File",
+                    Action::File(project_lifecycle::Command::Menu),
+                    Secondary,
+                );
                 title
                     .spawn((
-                        Button,
+                        Interaction::None,
+                        FocusPolicy::Block,
                         Action::MoveWindow,
                         BackgroundColor(Color::NONE),
                         Node {
                             flex_grow: 1.0,
                             align_self: AlignSelf::Stretch,
                             align_items: AlignItems::Center,
+                            padding: UiRect::left(Val::Px(10.0)),
                             ..default()
                         },
                     ))
@@ -366,6 +405,7 @@ fn build_ui(
                 },
             ))
             .with_children(|body| {
+                scene_tree::build(body, &style);
                 body.spawn(Node {
                     flex_grow: 1.0,
                     flex_basis: Val::ZERO,
@@ -376,6 +416,7 @@ fn build_ui(
                 })
                 .with_children(|view| {
                     chat::build(view, &style, editor.chat_open);
+                    scene_tree::build_launcher(view, &style);
                     view.spawn((
                         InspectorRestore,
                         viewport::PointerOverlay,
@@ -450,7 +491,12 @@ fn build_ui(
                         inspector.spawn(row()).with_children(|buttons| {
                             style.button(buttons, "Undo", Action::Undo, Secondary);
                             style.button(buttons, "Redo", Action::Redo, Secondary);
-                            style.button(buttons, "Save", Action::Save, Secondary);
+                            style.button(
+                                buttons,
+                                "Save",
+                                Action::File(project_lifecycle::Command::Save),
+                                Secondary,
+                            );
                         });
                         inspector.spawn(style.heading("Assets", 18.0));
                         inspector.spawn(row()).with_children(|buttons| {
@@ -488,11 +534,11 @@ fn row() -> Node {
     }
 }
 
-fn readout(parent: &mut ChildBuilder, style: &chat::Style, kind: Readout, font_size: f32) {
+fn readout(parent: &mut ChildSpawnerCommands, style: &chat::Style, kind: Readout, font_size: f32) {
     parent.spawn((kind, style.body("", font_size)));
 }
 
-fn panel_actions() -> bevy::ecs::schedule::SystemConfigs {
+fn panel_actions() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     // A launcher press is outside the panel. Dismiss only the chat that was
     // already open, before applying that press's action.
     (chat::dismiss_on_click_away, button_actions).chain()
@@ -513,16 +559,19 @@ fn button_actions(
     mut session: ResMut<StudioSession>,
     style: Res<chat::Style>,
     mut window: Single<(Entity, &mut Window), With<PrimaryWindow>>,
-    native_windows: NonSend<bevy::winit::WinitWindows>,
+    _main_thread: NonSendMarker,
     mut title_click: Local<Option<(std::time::Instant, Vec2)>>,
-    mut exit: EventWriter<AppExit>,
+    mut file: MessageWriter<project_lifecycle::Command>,
+    menu: Res<project_lifecycle::FileMenu>,
     mut settings: ResMut<settings::SettingsView>,
 ) {
     let (window_entity, window) = &mut *window;
     let toggle_maximized = |window: &mut Window| {
-        let maximized = native_windows
-            .get_window(*window_entity)
-            .is_some_and(|native| native.is_maximized());
+        let maximized = bevy::winit::WINIT_WINDOWS.with_borrow(|windows| {
+            windows
+                .get_window(*window_entity)
+                .is_some_and(|native| native.is_maximized())
+        });
         window.set_maximized(!maximized);
     };
     for (&interaction, &action, mut color, themed) in &mut buttons {
@@ -532,12 +581,19 @@ fn button_actions(
         if interaction == Interaction::Pressed {
             match action {
                 Action::Settings => {
+                    if menu.active() {
+                        continue;
+                    }
                     editor.chat_focus = false;
                     settings.toggle();
                 }
                 Action::ToggleInspector if !settings.is_open() => {
                     layout.inspector_open = !layout.inspector_open;
                     layout.drag = None;
+                    editor.chat_focus = false;
+                }
+                Action::ToggleSceneTree if !settings.is_open() => {
+                    layout.scene_tree_open = !layout.scene_tree_open;
                     editor.chat_focus = false;
                 }
                 Action::MoveWindow => {
@@ -559,9 +615,14 @@ fn button_actions(
                     toggle_maximized(window);
                 }
                 Action::Close => {
-                    exit.send(AppExit::Success);
+                    file.write(project_lifecycle::Command::Close);
                 }
-                _ if !settings.is_open() => execute(action, &mut editor, &mut session),
+                Action::File(command) if !settings.is_open() || menu.active() => {
+                    file.write(command);
+                }
+                _ if !settings.is_open() && !menu.active() => {
+                    execute(action, &mut editor, &mut session)
+                }
                 _ => {}
             }
         }
@@ -610,7 +671,7 @@ fn resize_inspector(
     let (hit, mut color) = divider.into_inner();
     let cursor = window.cursor_position();
     let hovered =
-        layout.inspector_open && !settings.is_open() && cursor.is_some() && hit.mouse_over();
+        layout.inspector_open && !settings.is_open() && cursor.is_some() && hit.cursor_over();
     if !layout.inspector_open
         || settings.is_open()
         || !window.focused
@@ -624,7 +685,7 @@ fn resize_inspector(
             layout.drag = Some((cursor.x, layout.inspector_width(window.width())));
         }
         if let Some((start, width)) = layout.drag {
-            let (min, max) = DockLayout::limits(window.width());
+            let (min, max) = layout.limits(window.width());
             layout.inspector = (width + start - cursor.x).clamp(min, max);
         }
     }
@@ -681,13 +742,14 @@ fn resize_window(
 }
 
 fn keyboard(
-    mut events: EventReader<KeyboardInput>,
-    mut paste: EventReader<bevy::window::Ime>,
+    mut events: MessageReader<KeyboardInput>,
+    mut paste: MessageReader<bevy::window::Ime>,
     keys: Res<ButtonInput<KeyCode>>,
     mut editor: ResMut<Editor>,
     mut session: ResMut<StudioSession>,
     primary: Single<Entity, With<PrimaryWindow>>,
     settings: Res<settings::SettingsView>,
+    file_menu: Res<project_lifecycle::FileMenu>,
     mut transcript_scroll: Query<(&mut ScrollPosition, &mut chat::Scrollback)>,
     mut clipboard: Local<composer::Clipboard>,
     mut layout: composer::Layout,
@@ -721,15 +783,25 @@ fn keyboard(
             modifiers[index] = event.state.is_pressed();
             continue;
         }
-        if settings.is_open() || !event.state.is_pressed() {
+        if settings.is_open() || file_menu.active() || !event.state.is_pressed() {
             continue;
         }
         let control = modifiers[0] || modifiers[1];
         let shift = modifiers[2] || modifiers[3];
         let super_key = modifiers[4] || modifiers[5];
-        let action = if control && event.key_code == KeyCode::KeyS {
-            Some(Action::Save)
-        } else if control && event.key_code == KeyCode::Space {
+        let history_paste = if chat::history_open(&editor)
+            && control
+            && !event.repeat
+            && matches!(event.key_code, KeyCode::KeyP | KeyCode::KeyV)
+        {
+            clipboard.paste()
+        } else {
+            None
+        };
+        if chat::history_input(&mut editor, event, control || super_key, history_paste) {
+            continue;
+        }
+        let action = if control && event.key_code == KeyCode::Space {
             (!event.repeat).then_some(Action::OpenChat)
         } else if shift
             && editor.chat_open
@@ -830,7 +902,7 @@ fn keyboard(
 }
 
 fn dropped_proposals(
-    mut events: EventReader<bevy::window::FileDragAndDrop>,
+    mut events: MessageReader<bevy::window::FileDragAndDrop>,
     mut editor: ResMut<Editor>,
     session: Res<StudioSession>,
     settings: Res<settings::SettingsView>,
@@ -878,7 +950,10 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
         | Action::Maximize
         | Action::Close
         | Action::Settings
-        | Action::ToggleInspector => {}
+        | Action::ToggleInspector
+        | Action::ToggleSceneTree
+        | Action::File(_) => {}
+        Action::ChatTab(action) => chat::tab_action(editor, action),
         Action::Compose | Action::OpenChat => {
             editor.chat_open = true;
             editor.chat_focus = true;
@@ -931,12 +1006,6 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
                 Err(err) => err.to_string(),
             };
         }
-        Action::Save => {
-            editor.status = match save_scene(editor, session) {
-                Ok(()) => "Saved project scene".into(),
-                Err(err) => err,
-            };
-        }
         Action::Nudge(axis, delta) => {
             let Some(entity) = selected_entity(session, editor) else {
                 return;
@@ -963,31 +1032,38 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
                     Ok(job) => {
                         editor.author_job = Some(job);
                         editor.author_revision = session.revision();
-                        editor.turns.push(author::Turn {
-                            prompt: {
-                                let prompt = editor.command.text().trim().to_owned();
-                                editor.command.submitted(prompt.clone());
-                                prompt
-                            },
-                            ..default()
-                        });
+                        let conversation = editor.chat_history.active_id();
+                        editor.author_conversation = conversation;
+                        let prompt = editor.command.text().trim().to_owned();
+                        editor.command.submitted(prompt.clone());
+                        editor
+                            .chat_history
+                            .turns_mut(conversation)
+                            .push(author::Turn {
+                                prompt,
+                                streaming: true,
+                                ..default()
+                            });
                         editor.status = "Working on it".into();
+                        chat::persist(editor);
                     }
                     Err(error) => editor.status = error,
                 }
             }
         }
-        Action::Apply => {
-            if let Some(pending) = editor.pending.take() {
-                editor.status =
-                    apply_pending(editor, session, pending, true).unwrap_or_else(|error| error);
-            }
+        Action::Apply if editor.has_visible_proposal() => {
+            let pending = editor.pending.take().unwrap();
+            editor.pending_chat = None;
+            editor.status =
+                apply_pending(editor, session, pending, true).unwrap_or_else(|error| error);
         }
         Action::Reject => {
-            if editor.pending.take().is_some() {
+            if editor.has_visible_proposal() && editor.pending.take().is_some() {
+                editor.pending_chat = None;
                 editor.status = "Proposal rejected; scene unchanged".into();
             }
         }
+        Action::Apply => {}
     }
 }
 
@@ -1020,6 +1096,7 @@ fn apply_pending(
 }
 
 fn stage_review(editor: &mut Editor, result: Result<Pending, String>) -> bool {
+    editor.pending_chat = None;
     match result {
         Ok(pending) => {
             editor.pending = Some(pending);
@@ -1208,7 +1285,6 @@ fn update_readouts(
                         entity.id.0, entity.prefab.as_deref().unwrap_or("—"))
                 },
             ),
-            Readout::Status => editor.status.clone(),
             Readout::Assets => {
                 let assets = session.assets();
                 if assets.is_empty() {
@@ -1261,8 +1337,9 @@ mod tests {
         .insert_resource(StudioSession::new())
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<settings::SettingsView>()
-        .add_event::<KeyboardInput>()
-        .add_event::<bevy::window::Ime>()
+        .init_resource::<project_lifecycle::FileMenu>()
+        .add_message::<KeyboardInput>()
+        .add_message::<bevy::window::Ime>()
         .add_systems(Update, keyboard);
         let world = app.world_mut();
         let primary = world.spawn((Window::default(), PrimaryWindow)).id();
@@ -1272,10 +1349,11 @@ mod tests {
             .press(KeyCode::ControlRight);
 
         let press_space = |app: &mut App, window, repeat| {
-            app.world_mut().send_event(KeyboardInput {
+            app.world_mut().write_message(KeyboardInput {
                 key_code: KeyCode::Space,
                 logical_key: Key::Space,
                 state: ButtonState::Pressed,
+                text: None,
                 repeat,
                 window,
             });
@@ -1320,10 +1398,11 @@ mod tests {
             (KeyCode::Space, Key::Space, ButtonState::Pressed),
             (KeyCode::ControlLeft, Key::Control, ButtonState::Released),
         ] {
-            app.world_mut().send_event(KeyboardInput {
+            app.world_mut().write_message(KeyboardInput {
                 key_code,
                 logical_key,
                 state,
+                text: None,
                 repeat: false,
                 window: primary,
             });
@@ -1344,13 +1423,14 @@ mod tests {
             ..default()
         })
         .insert_resource(StudioSession::new())
-        .insert_non_send_resource(bevy::winit::WinitWindows::default())
         .init_resource::<Assets<Font>>()
         .init_resource::<ButtonInput<MouseButton>>()
         .init_resource::<DockLayout>()
         .init_resource::<preferences::InteractionPreferences>()
         .init_resource::<settings::SettingsView>()
         .init_resource::<live::LiveWalk>()
+        .init_resource::<project_lifecycle::FileMenu>()
+        .add_message::<project_lifecycle::Command>()
         .add_systems(Startup, chat::load_style)
         .add_systems(Update, (panel_actions(), chat::sync_visibility).chain());
         let world = app.world_mut();

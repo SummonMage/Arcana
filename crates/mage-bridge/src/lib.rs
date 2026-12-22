@@ -395,6 +395,11 @@ impl BridgeSession {
         self.revision
     }
 
+    /// Keep revisions unique when loading a different scene into the same editor.
+    pub fn advance_past(&mut self, previous: u64) {
+        self.revision = self.revision.max(previous.saturating_add(1));
+    }
+
     /// The number of applied proposals currently on the undo stack.
     pub fn undo_depth(&self) -> usize {
         self.undo_stack.len()

@@ -1,4 +1,5 @@
-use arcana::runtime::scene::BoxMesh;
+use arcana::runtime::player_visual::spawn_player_visual;
+use arcana::runtime::scene::{BoxMesh, PlayerAppearance, PlayerAppearanceChoices};
 pub(super) use arcana::runtime::walking::WalkingRace;
 use arcana::runtime::walking::{
     FollowCameraZoom, RaceStatus, Walker, WalkingCameraMouse, CAMERA_WALK_SPEED, MAX_MOVEMENT_DELTA,
@@ -47,7 +48,12 @@ pub(super) struct RaceHud;
 pub(super) fn setup(
     mut commands: Commands,
     platforms: Query<(Entity, &PlatformCollider)>,
-    cubes: Query<(Entity, &ControlledCube)>,
+    cubes: Query<(
+        Entity,
+        &ControlledCube,
+        Option<&PlayerAppearance>,
+        Option<&PlayerAppearanceChoices>,
+    )>,
     boxes: Query<
         Entity,
         (
@@ -61,14 +67,32 @@ pub(super) fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if let Some((entity, ControlledCube(player))) = cubes.iter().next() {
+    if let Some((entity, ControlledCube(player), appearance, choices)) = cubes.iter().next() {
         let spawn = Vec3::from_array(player.spawn);
         let center = Vec3::from_array(player.center());
-        commands.entity(entity).insert((
-            Mesh3d(meshes.add(Cuboid::from_size(Vec3::splat(player.size)))),
-            MeshMaterial3d(materials.add(Color::srgb(0.96, 0.55, 0.23))),
-            Walker::new(spawn, player.speed),
-        ));
+        commands
+            .entity(entity)
+            .insert((Visibility::Inherited, Walker::new(spawn, player.speed)));
+        if let Some(choices) = choices {
+            crate::walking_customization::setup(
+                &mut commands,
+                entity,
+                *player,
+                &choices.0,
+                &mut meshes,
+                &mut materials,
+            );
+        } else {
+            commands.entity(entity).with_children(|children| {
+                spawn_player_visual(
+                    children,
+                    &mut meshes,
+                    &mut materials,
+                    *player,
+                    appearance.map(|appearance| &appearance.0),
+                );
+            });
+        }
         let offset = camera_offset(player.size);
         commands.spawn((
             Camera3d::default(),
@@ -115,13 +139,6 @@ pub(super) fn setup(
             BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.90)),
         ));
     }
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 10_000.0,
-            ..default()
-        },
-        Transform::from_rotation(Quat::from_rotation_x(-0.9)),
-    ));
 }
 
 fn camera_offset(size: f32) -> Vec3 {
@@ -158,7 +175,7 @@ pub(super) fn update_race_hud(
     mut hud: Query<&mut Text, With<RaceHud>>,
 ) {
     let Some(race) = race else { return };
-    if let Ok(mut text) = hud.get_single_mut() {
+    if let Ok(mut text) = hud.single_mut() {
         let value = race_hud(&race);
         if **text != value {
             **text = value;
@@ -197,7 +214,7 @@ pub(super) fn walk(
     mut race: Option<ResMut<WalkingRace>>,
     mut mouse: WalkingCameraMouse,
 ) {
-    let Ok((mut transform, mut state, cube)) = walker.get_single_mut() else {
+    let Ok((mut transform, mut state, cube)) = walker.single_mut() else {
         mouse.sample(false, MouseButton::Right, true, true, |_| false);
         return;
     };
@@ -237,7 +254,7 @@ pub(super) fn walk(
     }
     if let Some(ControlledCube(player)) = cube {
         transform.translation = state.feet() + Vec3::Y * (player.size / 2.0);
-        if let Ok((mut camera, mut follow)) = camera.get_single_mut() {
+        if let Ok((mut camera, mut follow)) = camera.single_mut() {
             follow.zoom.scroll(pointer.zoom_lines);
             follow.yaw =
                 (follow.yaw - pointer.look.x * LOOK_SENSITIVITY).rem_euclid(std::f32::consts::TAU);
@@ -297,8 +314,8 @@ mod tests {
             ..default()
         };
         let mut app = App::new();
-        app.add_event::<WindowEvent>()
-            .add_event::<MouseWheel>()
+        app.add_message::<WindowEvent>()
+            .add_message::<MouseWheel>()
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -330,6 +347,7 @@ mod tests {
             app.world_mut()
                 .query_filtered::<&Text, With<RaceHud>>()
                 .single(app.world())
+                .unwrap()
                 .0
                 .clone()
         }
@@ -358,7 +376,11 @@ mod tests {
         assert!(hud(&mut app).contains("Finished!   3.450s"));
 
         ticks(&mut app, Some(KeyCode::KeyR), 1);
-        let walker = app.world_mut().query::<&Walker>().single(app.world());
+        let walker = app
+            .world_mut()
+            .query::<&Walker>()
+            .single(app.world())
+            .unwrap();
         assert_eq!(walker.feet(), walker.spawn());
         assert!(hud(&mut app).contains("Move to start   0.000s / 3.450s\nCheckpoints: 0/3"));
         ticks(&mut app, Some(KeyCode::KeyD), 1);
@@ -380,13 +402,13 @@ mod tests {
                 }}]},
                 {"id":"player-cube","components":[{"kind":"PlayerController","data":{
                     "spawn":[0,-0.41,0],"size":2,"speed":7
-                }}]}
+                }},{"kind":"PlayerVisual","data":{"mode":"preset","preset":"cube"}}]}
             ]
         }))
         .unwrap();
         let mut app = App::new();
-        app.add_event::<WindowEvent>()
-            .add_event::<MouseWheel>()
+        app.add_message::<WindowEvent>()
+            .add_message::<MouseWheel>()
             .init_resource::<AccumulatedMouseMotion>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -399,15 +421,16 @@ mod tests {
 
         let mut cube = app
             .world_mut()
-            .query_filtered::<(&Transform, &Walker, &Mesh3d), With<ControlledCube>>();
-        let (initial, walker, _) = cube.single(app.world());
+            .query_filtered::<(&Transform, &Walker, &Children), With<ControlledCube>>();
+        let (initial, walker, visual) = cube.single(app.world()).unwrap();
+        assert_eq!(visual.len(), 1);
         let initial = initial.translation;
         assert_eq!(walker.feet().y, -0.41);
         assert!((initial.y - 0.59).abs() < 0.001);
         let mut camera = app
             .world_mut()
             .query_filtered::<&Transform, With<FollowCube>>();
-        let initial_camera = camera.single(app.world()).translation;
+        let initial_camera = camera.single(app.world()).unwrap().translation;
 
         for (key, direction) in [
             (KeyCode::KeyW, Vec3::NEG_Z),
@@ -415,7 +438,7 @@ mod tests {
             (KeyCode::KeyS, Vec3::Z),
             (KeyCode::KeyD, Vec3::X),
         ] {
-            let start = cube.single(app.world()).0.translation;
+            let start = cube.single(app.world()).unwrap().0.translation;
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
                 .press(key);
@@ -423,10 +446,10 @@ mod tests {
                 .resource_mut::<Time>()
                 .advance_by(Duration::from_millis(20));
             app.update();
-            let actual = cube.single(app.world()).0.translation;
+            let actual = cube.single(app.world()).unwrap().0.translation;
             assert!(actual.distance(start + direction * 0.14) < 0.001);
             assert!(
-                (camera.single(app.world()).translation - initial_camera)
+                (camera.single(app.world()).unwrap().translation - initial_camera)
                     .distance(actual - initial)
                     < 0.001
             );
@@ -445,7 +468,7 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::KeyR);
         app.update();
-        assert_eq!(cube.single(app.world()).0.translation, initial);
+        assert_eq!(cube.single(app.world()).unwrap().0.translation, initial);
     }
 
     #[test]

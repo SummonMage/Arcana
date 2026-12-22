@@ -10,7 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml = "0.8"
-bevy_ecs = { version = "0.15", optional = true }
+bevy_ecs = { version = "0.20.1", optional = true }
 
 [features]
 default = []

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bevy::app::{App, AppExit, Plugin, Update};
 use bevy::log::warn;
-use bevy::prelude::{EventWriter, ResMut, Resource};
+use bevy::prelude::{MessageWriter, ResMut, Resource};
 use bevy::time::{Fixed, Real, Time, TimeUpdateStrategy};
 use bevy::MinimalPlugins;
 
@@ -125,10 +125,10 @@ pub struct HeadlessTicker {
     pub total: usize,
 }
 
-fn headless_tick_system(mut ticker: ResMut<HeadlessTicker>, mut exit: EventWriter<AppExit>) {
+fn headless_tick_system(mut ticker: ResMut<HeadlessTicker>, mut exit: MessageWriter<AppExit>) {
     ticker.remaining = ticker.remaining.saturating_sub(1);
     if ticker.remaining == 0 {
-        exit.send(AppExit::Success);
+        exit.write(AppExit::Success);
     }
 }
 
@@ -172,7 +172,7 @@ impl Plugin for ArcanaPlugins {
 mod tests {
     use super::*;
     use bevy::app::FixedUpdate;
-    use bevy::prelude::Events;
+    use bevy::prelude::Messages;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Resource)]
@@ -252,7 +252,7 @@ mod tests {
             frames += 1;
         }
         assert!(app.should_exit().is_some(), "app exited");
-        let events = app.world().resource::<Events<AppExit>>();
+        let events = app.world().resource::<Messages<AppExit>>();
         assert!(!events.is_empty(), "AppExit event was emitted");
     }
 }

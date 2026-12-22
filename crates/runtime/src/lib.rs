@@ -35,6 +35,7 @@ mod depth_effect;
 pub mod fog;
 #[cfg(feature = "sky")]
 pub mod materials;
+pub mod player_visual;
 pub mod plugin;
 pub mod race;
 pub mod runner;

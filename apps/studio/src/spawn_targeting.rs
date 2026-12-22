@@ -67,7 +67,7 @@ pub struct SpawnRecord {
 /// [`SpawnTargeting::current_target`] reports the effective anchor
 /// (camera instruction first, moving target otherwise). Spawn attempts are
 /// always recorded in the history, including rejections.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, bevy::prelude::Resource)]
 pub struct SpawnTargeting {
     target: Option<String>,
     camera_override: Option<String>,

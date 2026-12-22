@@ -184,7 +184,7 @@ impl Default for CameraInput {
 /// [`SceneCamera::update`] advances the camera one frame and returns the
 /// resulting [`CameraPose`]. It is a pure state machine: callers feed it shaped
 /// [`CameraInput`] and (in follow mode) the target's world position.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, bevy::prelude::Resource)]
 pub struct SceneCamera {
     pose: CameraPose,
     mode: CameraMode,
@@ -405,8 +405,6 @@ mod bridge {
     /// Radians per second of camera yaw/pitch at full right-stick deflection.
     const STICK_LOOK_SPEED: f32 = 2.5;
 
-    impl Resource for SceneCamera {}
-
     /// Marker for the entity driven by the [`SceneCamera`].
     #[derive(Component, Debug)]
     pub struct SceneCameraEntity;
@@ -468,10 +466,10 @@ mod bridge {
             app.init_resource::<VerticalKeys>();
             app.init_resource::<SceneCameraInput>();
             app.init_resource::<GamepadBridgeState>();
-            app.add_event::<KeyboardInput>();
-            app.add_event::<MouseMotion>();
-            app.add_event::<WindowFocused>();
-            app.add_event::<BevyGamepadEvent>();
+            app.add_message::<KeyboardInput>();
+            app.add_message::<MouseMotion>();
+            app.add_message::<WindowFocused>();
+            app.add_message::<BevyGamepadEvent>();
             app.add_systems(Startup, spawn_scene_camera);
             app.add_systems(
                 Update,
@@ -494,9 +492,9 @@ mod bridge {
     /// Feed Bevy keyboard, mouse and window-focus events into the
     /// [`InputRouter`], tracking Q/E for vertical camera movement.
     fn route_bevy_input(
-        mut keyboard: EventReader<KeyboardInput>,
-        mut mouse: EventReader<MouseMotion>,
-        mut focus: EventReader<WindowFocused>,
+        mut keyboard: MessageReader<KeyboardInput>,
+        mut mouse: MessageReader<MouseMotion>,
+        mut focus: MessageReader<WindowFocused>,
         mut router: ResMut<InputRouter>,
         mut vertical: ResMut<VerticalKeys>,
         bindings: Res<SceneCameraInput>,
@@ -547,14 +545,14 @@ mod bridge {
     /// Feed Bevy gamepad connection, axis and button events into the
     /// [`GamepadRouter`].
     fn route_bevy_gamepad(
-        mut events: EventReader<BevyGamepadEvent>,
+        mut events: MessageReader<BevyGamepadEvent>,
         mut router: ResMut<GamepadRouter>,
         mut bridge: ResMut<GamepadBridgeState>,
     ) {
         for event in events.read() {
             match event {
                 BevyGamepadEvent::Connection(connection) => {
-                    let device = connection.gamepad.index();
+                    let device = connection.gamepad.index_u32();
                     match &connection.connection {
                         GamepadConnection::Connected { .. } => {
                             *bridge = GamepadBridgeState {
@@ -955,15 +953,15 @@ mod bridge_tests {
         app
     }
 
-    fn send<T: Event>(app: &mut App, event: T) {
-        app.world_mut().resource_mut::<Events<T>>().send(event);
+    fn send<T: Message>(app: &mut App, event: T) {
+        app.world_mut().write_message(event).unwrap();
     }
 
     fn camera_transform(app: &mut App) -> Transform {
         let mut query = app
             .world_mut()
             .query_filtered::<&Transform, bevy::prelude::With<SceneCameraEntity>>();
-        *query.single(app.world())
+        *query.single(app.world()).unwrap()
     }
 
     fn advance(app: &mut App, delta: Duration) {
@@ -979,6 +977,7 @@ mod bridge_tests {
                 key_code: KeyCode::KeyW,
                 logical_key: BevyLogicalKey::Character("w".into()),
                 state: ButtonState::Pressed,
+                text: Some("w".into()),
                 repeat: false,
                 window: Entity::PLACEHOLDER,
             },
@@ -1045,6 +1044,7 @@ mod bridge_tests {
                 key_code: KeyCode::KeyW,
                 logical_key: BevyLogicalKey::Character("w".into()),
                 state: ButtonState::Pressed,
+                text: Some("w".into()),
                 repeat: false,
                 window: Entity::PLACEHOLDER,
             },
@@ -1065,6 +1065,7 @@ mod bridge_tests {
                 key_code: KeyCode::KeyW,
                 logical_key: BevyLogicalKey::Character("w".into()),
                 state: ButtonState::Pressed,
+                text: Some("w".into()),
                 repeat: false,
                 window: Entity::PLACEHOLDER,
             },
@@ -1087,10 +1088,12 @@ mod bridge_tests {
     #[test]
     fn gamepad_connection_and_sticks_reach_the_router() {
         let mut app = test_app();
+        let active = app.world_mut().spawn_empty().id();
+        let inactive = app.world_mut().spawn_empty().id();
         send(
             &mut app,
             BevyGamepadEvent::Connection(GamepadConnectionEvent {
-                gamepad: Entity::from_raw(3),
+                gamepad: active,
                 connection: bevy::input::gamepad::GamepadConnection::Connected {
                     name: "test".into(),
                     vendor_id: None,
@@ -1101,7 +1104,7 @@ mod bridge_tests {
         send(
             &mut app,
             BevyGamepadEvent::Axis(GamepadAxisChangedEvent {
-                entity: Entity::from_raw(3),
+                entity: active,
                 axis: GamepadAxis::LeftStickX,
                 value: 1.0,
             }),
@@ -1110,7 +1113,7 @@ mod bridge_tests {
         send(
             &mut app,
             BevyGamepadEvent::Axis(GamepadAxisChangedEvent {
-                entity: Entity::from_raw(4),
+                entity: inactive,
                 axis: GamepadAxis::LeftStickX,
                 value: -1.0,
             }),
@@ -1118,7 +1121,7 @@ mod bridge_tests {
         send(
             &mut app,
             BevyGamepadEvent::Connection(GamepadConnectionEvent {
-                gamepad: Entity::from_raw(4),
+                gamepad: inactive,
                 connection: bevy::input::gamepad::GamepadConnection::Disconnected,
             }),
         );

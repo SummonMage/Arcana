@@ -7,7 +7,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, WindowEvent};
+use bevy::window::{CursorOptions, PrimaryWindow, WindowEvent};
 use bevy::winit::WinitWindows;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -46,11 +46,16 @@ fn scroll_lines(event: &MouseWheel) -> f32 {
 
 #[derive(SystemParam)]
 pub struct WalkingCameraMouse<'w, 's> {
-    windows: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
+    windows: Query<
+        'w,
+        's,
+        (Entity, &'static Window, Option<&'static CursorOptions>),
+        With<PrimaryWindow>,
+    >,
     native_windows: Option<NonSend<'w, WinitWindows>>,
     motion: Res<'w, AccumulatedMouseMotion>,
-    events: EventReader<'w, 's, WindowEvent>,
-    wheel: EventReader<'w, 's, MouseWheel>,
+    events: MessageReader<'w, 's, WindowEvent>,
+    wheel: MessageReader<'w, 's, MouseWheel>,
     state: Local<'s, MouseDrag>,
 }
 
@@ -127,8 +132,8 @@ pub struct WalkingCameraMotion {
 impl WalkingCameraMouse<'_, '_> {
     pub fn focused(&self) -> bool {
         self.windows
-            .get_single()
-            .is_ok_and(|(_, window)| window.focused)
+            .single()
+            .is_ok_and(|(_, window, _)| window.focused)
     }
 
     /// Sample once every frame, including when walking is disabled, to release
@@ -142,7 +147,7 @@ impl WalkingCameraMouse<'_, '_> {
         zoom: bool,
         on_scene: impl Fn(Vec2) -> bool,
     ) -> WalkingCameraMotion {
-        let Ok((entity, window)) = self.windows.get_single() else {
+        let Ok((entity, window, cursor_options)) = self.windows.single() else {
             self.state.release(self.native_windows.as_deref());
             *self.state = MouseDrag::default();
             self.events.clear();
@@ -203,7 +208,7 @@ impl WalkingCameraMouse<'_, '_> {
                             .state
                             .cursor
                             .map(|position| position * window.scale_factor());
-                        self.state.visible = window.cursor_options.visible;
+                        self.state.visible = cursor_options.is_none_or(|options| options.visible);
                         self.state.grab = Some(OrbitGrab::begin(native, origin, capture));
                         started = true;
                     }
