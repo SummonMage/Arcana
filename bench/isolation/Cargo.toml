@@ -10,6 +10,7 @@ name = "isolation-bench"
 path = "src/main.rs"
 
 [dependencies]
+arcana-native-loader.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 arcana-gameplay-sdk = { workspace = true }

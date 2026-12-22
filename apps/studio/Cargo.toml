@@ -10,10 +10,14 @@ name = "arcana-studio"
 path = "src/main.rs"
 
 [dependencies]
+arcana-native-loader.workspace = true
+sha2.workspace = true
 bevy.workspace = true
 arcana-project.workspace = true
+arcana-export = { path = "../../crates/export" }
 arcana-input = { workspace = true, features = ["bevy"] }
 arcana-mage-bridge.workspace = true
+arcana-inference-local.workspace = true
 arcana-package.workspace = true
 arcana-storage.workspace = true
 serde.workspace = true

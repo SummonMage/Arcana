@@ -5,11 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+cloud = ["mage-core/cloud"]
+
 [dependencies]
 arcana-inference.workspace = true
+arcana-inference-local.workspace = true
 mage-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [lints]
 workspace = true

@@ -44,6 +44,7 @@
 
 pub mod asset_staging;
 pub mod edit_history;
+pub mod inference_jobs;
 pub mod input;
 pub mod native_workflow;
 pub mod packaging;

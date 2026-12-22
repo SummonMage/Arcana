@@ -30,6 +30,8 @@ use arcana_inference::{
     Capability, InferenceError, InferenceProvider, JobQueue, JobResult, JobState,
 };
 
+pub mod jobs;
+
 /// Canonical string key for a request value.
 ///
 /// Two structurally equal `serde_json::Value`s serialize to the same string

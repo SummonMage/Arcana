@@ -76,6 +76,25 @@ pub trait InferenceProvider: Send + Sync {
         request: serde_json::Value,
     ) -> Result<String, InferenceError>;
 
+    /// Submit with a stable client reference. Backends which can recover an
+    /// interrupted submission persist or forward this reference before starting
+    /// work. Legacy backends may ignore it; they cannot recover unknown submits.
+    fn submit_with_id(
+        &self,
+        _client_id: &str,
+        capability: Capability,
+        request: serde_json::Value,
+    ) -> Result<String, InferenceError> {
+        self.submit(capability, request)
+    }
+
+    /// Look up a prior submission when its receipt never reached the caller.
+    /// This must not start new work. An unknown reference remains ambiguous;
+    /// the caller must not automatically submit it again.
+    fn recover_submission(&self, client_id: &str) -> Result<String, InferenceError> {
+        Err(InferenceError::JobNotFound(client_id.to_string()))
+    }
+
     /// Poll a job's current state.
     fn state(&self, job_id: &str) -> Result<JobState, InferenceError>;
 
