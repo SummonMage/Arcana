@@ -50,6 +50,12 @@
       "type": "object",
       "additionalProperties": true,
       "default": {}
+    },
+    "dependencies": {
+      "description": "Stable IDs of other original assets required by this import.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
     }
   }
 }

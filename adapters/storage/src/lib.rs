@@ -22,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arcana_storage::{Digest, ObjectMeta, ObjectStore, StorageError};
+use arcana_storage::{AssetImport, AssetRecord, Digest, ObjectMeta, ObjectStore, StorageError};
 
 pub mod archive;
 pub mod backup;
@@ -307,6 +307,67 @@ impl ProjectLayout {
         LocalStore::new(self.object_store_dir())
     }
 
+    /// Store original bytes outside the checkout and atomically write the
+    /// tracked `assets/<id>.asset.json` record. Reimporting the same ID
+    /// replaces its record, retaining older objects for historical revisions.
+    pub fn import_asset(
+        &self,
+        input: AssetImport,
+        bytes: &[u8],
+    ) -> Result<AssetRecord, StorageError> {
+        if !is_asset_id(&input.id)
+            || input.content_type.trim().is_empty()
+            || input.rights.trim().is_empty()
+        {
+            return Err(StorageError::InvalidAssetRecord(
+                "a safe asset ID, content type, and rights are required".into(),
+            ));
+        }
+        let mut unique = std::collections::HashSet::new();
+        for dependency in &input.dependencies {
+            if !is_asset_id(dependency) || dependency == &input.id || !unique.insert(dependency) {
+                return Err(StorageError::InvalidAssetRecord(format!(
+                    "invalid or repeated dependency {dependency:?}"
+                )));
+            }
+        }
+        let record_path = format!("assets/{}.asset.json", input.id);
+        let path = self.project_root.join(&record_path);
+        let parent = path.parent().expect("asset path has a parent");
+        let mut directory = self.project_root.clone();
+        for component in Path::new(&record_path)
+            .parent()
+            .expect("relative asset path has a parent")
+            .components()
+        {
+            directory.push(component);
+            reject_symlink(&directory)?;
+        }
+        reject_symlink(&path)?;
+        let digest = self.local_store().put(bytes, Some(&input.content_type))?;
+        let record = AssetRecord {
+            id: input.id,
+            record_path,
+            content_type: input.content_type,
+            digest,
+            byte_count: bytes.len() as u64,
+            rights: input.rights,
+            source_scope: input.source_scope,
+            import: input.import,
+            dependencies: input.dependencies,
+        };
+        let mut json = serde_json::to_vec_pretty(&record)?;
+        json.push(b'\n');
+        write_atomic(
+            parent,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .expect("asset filename is UTF-8"),
+            &json,
+        )?;
+        Ok(record)
+    }
+
     /// Create the project-side directories and the durable object store
     /// directory. Missing parents are created as needed.
     pub fn ensure_dirs(&self) -> Result<(), StorageError> {
@@ -321,6 +382,28 @@ impl ProjectLayout {
             fs::create_dir_all(&dir)?;
         }
         Ok(())
+    }
+}
+
+fn is_asset_id(id: &str) -> bool {
+    id.split('/').all(|segment| {
+        !segment.is_empty()
+            && !matches!(segment, "." | "..")
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    })
+}
+
+fn reject_symlink(path: &Path) -> Result<(), StorageError> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => Err(StorageError::InvalidAssetRecord(format!(
+            "asset path must not traverse a symbolic link: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

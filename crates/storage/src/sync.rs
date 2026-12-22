@@ -6,7 +6,9 @@
 //! report types describe the outcome. Adapters provide the transport; the
 //! algorithms in this module stay independent of it.
 
-use crate::{Digest, ObjectStore, StorageError};
+use std::collections::{BTreeMap, HashSet};
+
+use crate::{AssetRecord, Digest, ObjectStore, StorageError};
 
 /// A remote object endpoint addressed by digest.
 ///
@@ -24,6 +26,17 @@ pub trait RemoteStore: Send + Sync {
 
     /// Whether the remote already holds an object for `digest`.
     fn contains(&self, digest: &Digest) -> bool;
+
+    /// Like [`Self::contains`], but distinguish a failed probe from a miss.
+    fn probe(&self, digest: &Digest) -> Result<bool, SyncError> {
+        Ok(self.contains(digest))
+    }
+
+    /// Fetch an object of known size. A remote can use the size for ranged,
+    /// resumable downloads. Callers still verify the content and the size.
+    fn get_sized(&self, digest: &Digest, _byte_count: u64) -> Result<Vec<u8>, SyncError> {
+        self.get(digest)
+    }
 }
 
 /// What a sync step failed at.
@@ -90,6 +103,12 @@ pub struct SyncReport {
     pub verified: Vec<Digest>,
     /// Objects whose transfer failed.
     pub failures: Vec<SyncFailure>,
+    /// Unique logical bytes still unverified when the run ended. Includes
+    /// the full size of partially transferred objects, not just wire bytes.
+    pub pending_bytes: u64,
+    /// Failed objects for which the caller did not supply a size and the
+    /// local store could not determine one.
+    pub pending_unknown: usize,
 }
 
 impl SyncReport {
@@ -100,6 +119,21 @@ impl SyncReport {
 
     /// Record a failure.
     pub fn fail(&mut self, digest: Digest, stage: SyncStage, message: impl Into<String>) {
+        self.fail_sized(digest, stage, message, None);
+    }
+
+    fn fail_sized(
+        &mut self,
+        digest: Digest,
+        stage: SyncStage,
+        message: impl Into<String>,
+        size: Option<u64>,
+    ) {
+        if let Some(size) = size {
+            self.pending_bytes = self.pending_bytes.saturating_add(size);
+        } else {
+            self.pending_unknown += 1;
+        }
         self.failures.push(SyncFailure {
             digest,
             stage,
@@ -119,31 +153,12 @@ pub fn push_missing(
     remote: &dyn RemoteStore,
     digests: &[Digest],
 ) -> SyncReport {
-    let mut report = SyncReport::default();
-    for digest in digests {
-        let bytes = match local.get(digest) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                report.fail(digest.clone(), SyncStage::Upload, e.to_string());
-                continue;
-            }
-        };
-        if remote.contains(digest) {
-            match remote.get(digest) {
-                Ok(existing) if &Digest::of(&existing) == digest => {
-                    report.verified.push(digest.clone());
-                }
-                Ok(_) => report.fail(digest.clone(), SyncStage::Upload, "remote digest mismatch"),
-                Err(e) => report.fail(digest.clone(), SyncStage::Upload, e.to_string()),
-            }
-            continue;
-        }
-        match remote.put(digest, &bytes) {
-            Ok(()) => report.uploaded.push(digest.clone()),
-            Err(e) => report.fail(digest.clone(), SyncStage::Upload, e.to_string()),
-        }
-    }
-    report
+    sync(
+        local,
+        remote,
+        digests.iter().map(|digest| (digest, None)),
+        SyncStage::Upload,
+    )
 }
 
 /// Pull every remote object the local store is missing, verifying digests.
@@ -155,35 +170,142 @@ pub fn pull_missing(
     remote: &dyn RemoteStore,
     digests: &[Digest],
 ) -> SyncReport {
-    let mut report = SyncReport::default();
-    for digest in digests {
-        if local.contains(digest) {
-            match local.get(digest) {
-                Ok(existing) if &Digest::of(&existing) == digest => {
-                    report.verified.push(digest.clone());
+    sync(
+        local,
+        remote,
+        digests.iter().map(|digest| (digest, None)),
+        SyncStage::Download,
+    )
+}
+
+/// Push a revision's asset inventory, reporting pending bytes from its
+/// tracked records even if the local originals are missing.
+pub fn push_records(
+    local: &dyn ObjectStore,
+    remote: &dyn RemoteStore,
+    records: &[AssetRecord],
+) -> SyncReport {
+    sync_records(local, remote, records, SyncStage::Upload)
+}
+
+/// Fetch a revision's asset inventory using tracked sizes for resume and
+/// pending byte accounting. Records should cover the desired dependencies.
+pub fn pull_records(
+    local: &dyn ObjectStore,
+    remote: &dyn RemoteStore,
+    records: &[AssetRecord],
+) -> SyncReport {
+    sync_records(local, remote, records, SyncStage::Download)
+}
+
+fn sync_records(
+    local: &dyn ObjectStore,
+    remote: &dyn RemoteStore,
+    records: &[AssetRecord],
+    stage: SyncStage,
+) -> SyncReport {
+    let mut sizes = BTreeMap::new();
+    for record in records {
+        sizes
+            .entry(&record.digest)
+            .and_modify(|size: &mut Option<u64>| {
+                if *size != Some(record.byte_count) {
+                    *size = None;
                 }
-                Ok(_) => report.fail(digest.clone(), SyncStage::Download, "local digest mismatch"),
-                Err(e) => report.fail(digest.clone(), SyncStage::Download, e.to_string()),
-            }
+            })
+            .or_insert(Some(record.byte_count));
+    }
+    let mut report = sync(
+        local,
+        remote,
+        records.iter().filter_map(|record| {
+            let size = sizes[&record.digest]?;
+            Some((&record.digest, Some(size)))
+        }),
+        stage,
+    );
+    for (digest, size) in sizes {
+        if size.is_none() {
+            report.fail(digest.clone(), stage, "conflicting asset record sizes");
+        }
+    }
+    report
+}
+
+fn check_bytes(bytes: &[u8], digest: &Digest, size: Option<u64>) -> Result<(), SyncError> {
+    let actual = Digest::of(bytes);
+    if &actual != digest {
+        return Err(SyncError::DigestMismatch {
+            expected: digest.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    if let Some(size) = size {
+        if size != bytes.len() as u64 {
+            return Err(SyncError::Transport(format!(
+                "byte count mismatch: expected {size}, got {}",
+                bytes.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sync<'a>(
+    local: &dyn ObjectStore,
+    remote: &dyn RemoteStore,
+    objects: impl Iterator<Item = (&'a Digest, Option<u64>)>,
+    stage: SyncStage,
+) -> SyncReport {
+    let mut report = SyncReport::default();
+    let mut seen = HashSet::new();
+    for (digest, size) in objects {
+        if !seen.insert(digest) {
             continue;
         }
-        match remote.get(digest) {
-            Ok(bytes) => {
-                let actual = Digest::of(&bytes);
-                if &actual != digest {
-                    report.fail(
-                        digest.clone(),
-                        SyncStage::Download,
-                        format!("digest mismatch: expected {digest}, got {actual}"),
-                    );
-                    continue;
+        let mut pending = size;
+        let result = (|| -> Result<(), SyncError> {
+            match stage {
+                SyncStage::Upload => {
+                    let bytes = local.get(digest)?;
+                    pending = Some(size.unwrap_or(bytes.len() as u64));
+                    check_bytes(&bytes, digest, size)?;
+                    if remote.probe(digest)? {
+                        check_bytes(&remote.get(digest)?, digest, size)?;
+                        report.verified.push(digest.clone());
+                    } else {
+                        remote.put(digest, &bytes)?;
+                        report.uploaded.push(digest.clone());
+                    }
                 }
-                match local.put(&bytes, None) {
-                    Ok(_) => report.downloaded.push(digest.clone()),
-                    Err(e) => report.fail(digest.clone(), SyncStage::Download, e.to_string()),
+                SyncStage::Download => {
+                    if local.contains(digest) {
+                        let bytes = local.get(digest)?;
+                        pending = Some(size.unwrap_or(bytes.len() as u64));
+                        check_bytes(&bytes, digest, size)?;
+                        report.verified.push(digest.clone());
+                    } else {
+                        let bytes = match size {
+                            Some(size) => remote.get_sized(digest, size)?,
+                            None => remote.get(digest)?,
+                        };
+                        pending = Some(size.unwrap_or(bytes.len() as u64));
+                        check_bytes(&bytes, digest, size)?;
+                        let stored = local.put(&bytes, None)?;
+                        if &stored != digest {
+                            return Err(SyncError::DigestMismatch {
+                                expected: digest.to_string(),
+                                actual: stored.to_string(),
+                            });
+                        }
+                        report.downloaded.push(digest.clone());
+                    }
                 }
             }
-            Err(e) => report.fail(digest.clone(), SyncStage::Download, e.to_string()),
+            Ok(())
+        })();
+        if let Err(error) = result {
+            report.fail_sized(digest.clone(), stage, error.to_string(), pending);
         }
     }
     report

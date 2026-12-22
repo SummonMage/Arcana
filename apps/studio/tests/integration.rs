@@ -405,6 +405,7 @@ fn package_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
         rights: "CC0-1.0".into(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     std::fs::write(
         objects_root.join("vehicles/car.asset.json"),

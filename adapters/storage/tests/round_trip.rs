@@ -30,6 +30,7 @@ fn sample_record(digest: Digest, byte_count: u64) -> AssetRecord {
         rights: "original".to_string(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     }
 }
 

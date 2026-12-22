@@ -85,6 +85,7 @@ fn project_fixture() -> PathBuf {
         rights: "CC0-1.0".into(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     fs::write(
         project_dir.join("assets/vehicles/car.asset.json"),
@@ -286,6 +287,7 @@ fn add_native_plugin_asset(project_dir: &Path, id: &str) {
         rights: "original".into(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     let record_file = project_dir.join(format!("assets/{id}.asset.json"));
     fs::create_dir_all(record_file.parent().expect("record parent")).expect("record dir");
@@ -315,6 +317,7 @@ fn add_restricted_asset(project_dir: &Path, id: &str) {
         rights: "original".into(),
         source_scope: RightsScope::SourceOnly,
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     let record_file = project_dir.join(format!("assets/{id}.asset.json"));
     fs::create_dir_all(record_file.parent().expect("record parent")).expect("record dir");
@@ -469,6 +472,7 @@ fn native_only_content_blocks_cosmos_but_not_independent() {
             rights: "CC0-1.0".into(),
             source_scope: Default::default(),
             import: serde_json::Map::new(),
+            dependencies: vec![],
         },
         AssetRecord {
             id: "plugins/score-board".into(),
@@ -479,6 +483,7 @@ fn native_only_content_blocks_cosmos_but_not_independent() {
             rights: "original".into(),
             source_scope: Default::default(),
             import: serde_json::Map::new(),
+            dependencies: vec![],
         },
     ];
     let items = native_only_items(&project_dir, &records);

@@ -63,6 +63,7 @@ fn fixture() -> (PathBuf, PathBuf) {
         rights: "CC0-1.0".into(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     fs::write(
         objects_root.join("vehicles/car.asset.json"),

@@ -37,6 +37,10 @@
 
 use std::path::{Path, PathBuf};
 
+use arcana_storage::{
+    pull_records, validate_asset_inventory, AssetRecord, ObjectStore, RemoteStore, StorageError,
+    SyncReport,
+};
 use git2::{ErrorCode, IndexAddOption, ObjectType, Oid, Repository, ResetType, Signature, Tree};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -76,6 +80,15 @@ pub enum GitError {
         /// The revision that was queried.
         oid: String,
     },
+
+    #[error("invalid asset record at {path}: {source}")]
+    AssetRecord {
+        path: String,
+        source: serde_json::Error,
+    },
+
+    #[error(transparent)]
+    Inventory(#[from] StorageError),
 }
 
 /// A serializable record of one commit in a project's history.
@@ -274,6 +287,64 @@ impl GitRecords {
                 oid: revision.oid.clone(),
             })
         }
+    }
+
+    /// Read and validate the tracked `assets/**/*.asset.json` inventory at
+    /// a revision. Symlinks and the working tree are not consulted.
+    pub fn asset_inventory(&self, revision: &Revision) -> Result<Vec<AssetRecord>, GitError> {
+        let commit = self.repo.find_commit(parse_oid(&revision.oid)?)?;
+        let root = commit.tree()?;
+        let mut records = Vec::new();
+        if let Some(assets) = root.get_name("assets") {
+            let tree = self.repo.find_tree(assets.id())?;
+            self.read_asset_tree(&tree, Path::new("assets"), &mut records)?;
+        }
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        validate_asset_inventory(&records)?;
+        Ok(records)
+    }
+
+    fn read_asset_tree(
+        &self,
+        tree: &Tree<'_>,
+        prefix: &Path,
+        records: &mut Vec<AssetRecord>,
+    ) -> Result<(), GitError> {
+        for entry in tree.iter() {
+            let Ok(name) = entry.name() else { continue };
+            let path = prefix.join(name);
+            if entry.kind() == Some(ObjectType::Tree) {
+                let subtree = self.repo.find_tree(entry.id())?;
+                self.read_asset_tree(&subtree, &path, records)?;
+            } else if matches!(entry.filemode(), 0o100644 | 0o100755)
+                && name.ends_with(".asset.json")
+            {
+                let blob = self.repo.find_blob(entry.id())?;
+                records.push(serde_json::from_slice(blob.content()).map_err(|source| {
+                    GitError::AssetRecord {
+                        path: path.display().to_string(),
+                        source,
+                    }
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Recover originals from the revision's inventory, independently of
+    /// checkout restore. The report identifies missing/corrupt data and
+    /// remaining logical bytes; rerunning skips already verified objects.
+    pub fn recover_assets(
+        &self,
+        revision: &Revision,
+        local: &dyn ObjectStore,
+        remote: &dyn RemoteStore,
+    ) -> Result<SyncReport, GitError> {
+        Ok(pull_records(
+            local,
+            remote,
+            &self.asset_inventory(revision)?,
+        ))
     }
 
     /// Merge `theirs` into `ours` and report the outcome.

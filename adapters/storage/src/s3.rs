@@ -27,6 +27,10 @@
 //! (`objects/sha256/<first2>/<digest>`), so a synced bucket can be restored
 //! 1:1 into a local store directory.
 
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcana_storage::sync::{RemoteStore, SyncError};
@@ -84,6 +88,18 @@ pub trait HttpTransport: Send + Sync {
 
     /// Whether an object exists under `key`, without transferring its body.
     fn head(&self, key: &str) -> Result<bool, S3Error>;
+
+    /// Fetch a validated range when supported. `None` asks the caller to
+    /// fall back to a full GET (for example, an endpoint ignoring Range).
+    fn get_range(
+        &self,
+        _key: &str,
+        _start: u64,
+        _end: u64,
+        _total: u64,
+    ) -> Result<Option<Vec<u8>>, S3Error> {
+        Ok(None)
+    }
 }
 
 /// Connection settings for an S3-compatible endpoint.
@@ -100,6 +116,33 @@ pub struct S3Config {
     pub access_key: String,
     /// Secret access key.
     pub secret_key: String,
+}
+
+/// A nonempty project namespace made up of URL-safe path segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPrefix(String);
+
+impl ProjectPrefix {
+    /// Reject empty and dot segments, URL escaping, and path separators other than `/`.
+    pub fn new(prefix: impl Into<String>) -> Result<Self, S3Error> {
+        let prefix = prefix.into();
+        if prefix.len() > 512
+            || prefix.split('/').any(|segment| {
+                segment.is_empty()
+                    || matches!(segment, "." | "..")
+                    || !segment
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            })
+        {
+            return Err(S3Error::Transport("invalid project prefix".into()));
+        }
+        Ok(Self(prefix))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl S3Config {
@@ -383,6 +426,60 @@ impl HttpTransport for UreqTransport {
             .map_err(|e| S3Error::Transport(e.to_string()))
     }
 
+    fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        total: u64,
+    ) -> Result<Option<Vec<u8>>, S3Error> {
+        let url = self.config.object_url(key);
+        let headers = self.signed_headers("GET", key, &[])?;
+        let builder = self.apply_headers(self.agent.get(url.as_str()), &headers);
+        let response = builder
+            .header("range", format!("bytes={start}-{end}"))
+            .header("accept-encoding", "identity")
+            .call()
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(404) => S3Error::NotFound(key.to_string()),
+                ureq::Error::StatusCode(status) => S3Error::InvalidStatus {
+                    status,
+                    key: key.to_string(),
+                },
+                other => S3Error::Transport(other.to_string()),
+            })?;
+        if response.status().as_u16() == 200 {
+            return Ok(None);
+        }
+        if response.status().as_u16() != 206 {
+            return Err(S3Error::InvalidStatus {
+                status: response.status().as_u16(),
+                key: key.to_string(),
+            });
+        }
+        let expected = format!("bytes {start}-{end}/{total}");
+        if response
+            .headers()
+            .get("content-range")
+            .and_then(|header| header.to_str().ok())
+            != Some(expected.as_str())
+        {
+            return Err(S3Error::Transport("unexpected Content-Range".into()));
+        }
+        let length = end - start + 1;
+        let mut body = Vec::new();
+        response
+            .into_body()
+            .as_reader()
+            .take(length + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| S3Error::Transport(error.to_string()))?;
+        if body.len() as u64 != length {
+            return Err(S3Error::Transport("incomplete range body".into()));
+        }
+        Ok(Some(body))
+    }
+
     fn head(&self, key: &str) -> Result<bool, S3Error> {
         let url = self.config.object_url(key);
         let headers = self.signed_headers("HEAD", key, &[])?;
@@ -447,12 +544,106 @@ fn civil_from_unix(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
 pub struct S3Remote<T: HttpTransport> {
     config: S3Config,
     transport: T,
+    prefix: Option<ProjectPrefix>,
+    resume: Option<PathBuf>,
+    download_lock: Mutex<()>,
 }
 
 impl<T: HttpTransport> S3Remote<T> {
-    /// Create a remote backed by `transport` for `config`.
+    /// Open the legacy bucket-root namespace. New projects should use [`Self::for_project`].
     pub fn new(config: S3Config, transport: T) -> Self {
-        Self { config, transport }
+        Self {
+            config,
+            transport,
+            prefix: None,
+            resume: None,
+            download_lock: Mutex::new(()),
+        }
+    }
+
+    /// Open a project namespace without changing asset identity or Git history.
+    pub fn for_project(config: S3Config, transport: T, prefix: ProjectPrefix) -> Self {
+        let mut remote = Self::new(config, transport);
+        remote.prefix = Some(prefix);
+        remote
+    }
+
+    /// Keep completed ranges on disk to resume a sized download after restart.
+    /// Use a private directory owned by the local user, and one downloader at a time
+    /// per directory. An interrupted range is retried from its start.
+    pub fn with_download_resume(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.resume = Some(directory.into());
+        self
+    }
+
+    fn object_key(&self, digest: &Digest) -> Result<String, SyncError> {
+        if !Digest::is_valid_hex(&digest.0) {
+            return Err(SyncError::Transport("invalid SHA-256 digest".into()));
+        }
+        let key = key_for_digest(digest);
+        Ok(match &self.prefix {
+            Some(prefix) => format!("{}/{key}", prefix.as_str()),
+            None => key,
+        })
+    }
+
+    fn download_ranges(
+        &self,
+        digest: &Digest,
+        key: &str,
+        byte_count: u64,
+        root: &std::path::Path,
+    ) -> Result<Vec<u8>, SyncError> {
+        const RANGE_BYTES: u64 = 4 * 1024 * 1024;
+        let _lock = self
+            .download_lock
+            .lock()
+            .map_err(|_| SyncError::Transport("download checkpoint lock poisoned".into()))?;
+        let profile_key = self.config.object_url(key);
+        let path = root.join(format!("{}.part", Digest::of(profile_key.as_bytes())));
+        let io_error = |error: std::io::Error| SyncError::Transport(error.to_string());
+        fs::create_dir_all(root).map_err(io_error)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(io_error)?;
+        let mut start = file.metadata().map_err(io_error)?.len();
+        if start > byte_count || (start != byte_count && start % RANGE_BYTES != 0) {
+            start = start.min(byte_count) / RANGE_BYTES * RANGE_BYTES;
+            file.set_len(start).map_err(io_error)?;
+        }
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(start)).map_err(io_error)?;
+        while start < byte_count {
+            let end = start.saturating_add(RANGE_BYTES).min(byte_count) - 1;
+            let Some(bytes) = self.transport.get_range(key, start, end, byte_count)? else {
+                drop(file);
+                fs::remove_file(path).map_err(io_error)?;
+                return self.get(digest);
+            };
+            if bytes.len() as u64 != end - start + 1 {
+                return Err(SyncError::Transport("incomplete range body".into()));
+            }
+            file.write_all(&bytes).map_err(io_error)?;
+            file.sync_data().map_err(io_error)?;
+            start = end + 1;
+        }
+        file.rewind().map_err(io_error)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_error)?;
+        drop(file);
+        fs::remove_file(path).map_err(io_error)?;
+        let actual = Digest::of(&bytes);
+        if &actual != digest {
+            return Err(SyncError::DigestMismatch {
+                expected: digest.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+        Ok(bytes)
     }
 
     /// The configuration this remote was built with.
@@ -463,7 +654,7 @@ impl<T: HttpTransport> S3Remote<T> {
 
 impl<T: HttpTransport> RemoteStore for S3Remote<T> {
     fn put(&self, digest: &Digest, bytes: &[u8]) -> Result<(), SyncError> {
-        let key = key_for_digest(digest);
+        let key = self.object_key(digest)?;
         self.transport.put(&key, bytes).map_err(SyncError::from)
     }
 
@@ -474,18 +665,26 @@ impl<T: HttpTransport> RemoteStore for S3Remote<T> {
     /// keeps verification in one place and lets the report distinguish
     /// `DigestMismatch` from transport failures.
     fn get(&self, digest: &Digest) -> Result<Vec<u8>, SyncError> {
-        let key = key_for_digest(digest);
+        let key = self.object_key(digest)?;
         self.transport.get(&key).map_err(SyncError::from)
     }
 
-    /// Whether the object for `digest` exists, via a HEAD request.
-    ///
-    /// Transport errors are treated as "absent": for sync purposes a failed
-    /// existence check is indistinguishable from a missing object, and the
-    /// subsequent upload/download will surface the real error if any.
     fn contains(&self, digest: &Digest) -> bool {
-        let key = key_for_digest(digest);
-        self.transport.head(&key).unwrap_or(false)
+        self.probe(digest).unwrap_or(false)
+    }
+
+    fn probe(&self, digest: &Digest) -> Result<bool, SyncError> {
+        let key = self.object_key(digest)?;
+        self.transport.head(&key).map_err(SyncError::from)
+    }
+
+    fn get_sized(&self, digest: &Digest, byte_count: u64) -> Result<Vec<u8>, SyncError> {
+        match &self.resume {
+            Some(root) if byte_count > 0 => {
+                self.download_ranges(digest, &self.object_key(digest)?, byte_count, root)
+            }
+            _ => self.get(digest),
+        }
     }
 }
 

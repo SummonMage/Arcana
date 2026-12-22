@@ -79,6 +79,7 @@ fn emit_schema_samples() {
         rights: "CC0-1.0".into(),
         source_scope: Default::default(),
         import: serde_json::Map::new(),
+        dependencies: vec![],
     };
     write_sample(
         &dir,

@@ -11,7 +11,8 @@ use sha2::{Digest as _, Sha256};
 pub mod sync;
 
 pub use sync::{
-    pull_missing, push_missing, RemoteStore, SyncError, SyncFailure, SyncReport, SyncStage,
+    pull_missing, pull_records, push_missing, push_records, RemoteStore, SyncError, SyncFailure,
+    SyncReport, SyncStage,
 };
 
 /// SHA-256 digest of an object's bytes, lowercase hex.
@@ -61,6 +62,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid asset record: {0}")]
+    InvalidAssetRecord(String),
 }
 
 /// Metadata recorded per stored object.
@@ -165,12 +168,71 @@ pub struct AssetRecord {
     /// Free-form import settings.
     #[serde(default)]
     pub import: serde_json::Map<String, serde_json::Value>,
+    /// Stable IDs of other original assets needed to import this asset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
+}
+
+/// Creator-provided metadata for importing an original asset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetImport {
+    pub id: String,
+    pub content_type: String,
+    pub rights: String,
+    #[serde(default)]
+    pub source_scope: RightsScope,
+    #[serde(default)]
+    pub import: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+/// Validate a complete inventory before fetching its originals.
+pub fn validate_asset_inventory(records: &[AssetRecord]) -> Result<(), StorageError> {
+    let mut by_id = std::collections::HashSet::new();
+    for record in records {
+        if record.id.is_empty() || !by_id.insert(record.id.as_str()) {
+            return Err(StorageError::InvalidAssetRecord(format!(
+                "empty or duplicate asset ID {:?}",
+                record.id
+            )));
+        }
+        if !Digest::is_valid_hex(&record.digest.0) {
+            return Err(StorageError::InvalidAssetRecord(format!(
+                "{} has an invalid SHA-256 digest",
+                record.id
+            )));
+        }
+    }
+    for record in records {
+        let mut unique = std::collections::HashSet::new();
+        for dependency in &record.dependencies {
+            if dependency == &record.id
+                || !by_id.contains(dependency.as_str())
+                || !unique.insert(dependency.as_str())
+            {
+                return Err(StorageError::InvalidAssetRecord(format!(
+                    "{} has an invalid, missing, or repeated dependency {:?}",
+                    record.id, dependency
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl AssetRecord {
     /// Verify a record against bytes in a store.
     pub fn verify(&self, store: &dyn ObjectStore) -> Result<(), StorageError> {
         let bytes = store.get(&self.digest)?;
+        let actual = Digest::of(&bytes);
+        if actual != self.digest {
+            return Err(StorageError::DigestMismatch {
+                path: self.record_path.clone(),
+                expected: self.digest.to_string(),
+                actual: actual.to_string(),
+            });
+        }
         if bytes.len() as u64 != self.byte_count {
             return Err(StorageError::DigestMismatch {
                 path: self.record_path.clone(),
