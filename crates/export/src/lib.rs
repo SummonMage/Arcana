@@ -189,6 +189,7 @@ fn export_release(
 ) -> Result<ReleaseManifest, ExportError> {
     let project = read_project_manifest(project_dir)?;
     let records = scan_asset_records(project_dir)?;
+    validate_content_dependencies(project_dir, &project, &records)?;
     if profile == GuestProfile::MeteredWasm {
         let items = native_only_items(project_dir, &records);
         if !items.is_empty() {
@@ -205,6 +206,9 @@ fn export_release(
     // Assets: copy original bytes into the package, content-addressed.
     let mut assets = Vec::with_capacity(records.len());
     for record in &records {
+        if record.import.contains_key("arcana_content") && !record.source_scope.ships_bytes() {
+            continue;
+        }
         let rel = object_rel_path(&record.digest);
         copy_object(project_dir, record, &out_dir.join(&rel))?;
         assets.push(ReleaseAsset {
@@ -231,6 +235,69 @@ fn export_release(
     // PLAN.md box 84: every export bundle carries third-party notices.
     write_third_party_notices(out_dir)?;
     Ok(manifest)
+}
+
+fn validate_content_dependencies(
+    root: &Path,
+    project: &Manifest,
+    records: &[AssetRecord],
+) -> Result<(), ExportError> {
+    use std::io::Read as _;
+
+    let path = project_input(root, &project.entry_scene)?;
+    if !path.is_file() {
+        return Err(ExportError::MissingEntryScene(project.entry_scene.clone()));
+    }
+    let read = |path: &Path| {
+        std::fs::File::open(path).map_err(|source| ExportError::Io {
+            path: path.display().to_string(),
+            source,
+        })
+    };
+    let scene: arcana_project::Scene = serde_json::from_reader(read(&path)?)
+        .map_err(|e| ExportError::InvalidManifest(e.to_string()))?;
+    let mut required = std::collections::BTreeSet::new();
+    for entity in &scene.entities {
+        if let Some(model) = arcana_project::ContentModel::from_entity(entity) {
+            required.insert(model.asset_id);
+        }
+    }
+    if let Some(terrain) = scene
+        .terrain()
+        .map_err(|e| ExportError::InvalidManifest(e.to_string()))?
+    {
+        let mut bytes = Vec::new();
+        let limit = arcana_terrain::MAX_TERRAIN_VISUAL_BYTES as u64;
+        let path = project_input(root, &terrain.path)?;
+        read(&path)?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ExportError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        // Only the extended format can reference assets. The native player
+        // validates legacy heightfield bytes when loading the level.
+        if bytes.starts_with(b"ARTV") {
+            let bake = arcana_terrain::TerrainVisualBake::from_bytes(&bytes)
+                .map_err(|e| ExportError::InvalidManifest(e.to_string()))?;
+            required.extend(bake.scatter.into_iter().map(|placement| placement.asset.0));
+        }
+    }
+    for id in required {
+        let valid = records.iter().any(|record| {
+            record.id == id
+                && record.content_type == "model/gltf-binary"
+                && record.source_scope.ships_bytes()
+        });
+        if !valid {
+            return Err(ExportError::InvalidRecord(
+                id,
+                "placed GLB is missing or not licensed for redistribution".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Result of [`export_cosmos_stub`].
@@ -753,7 +820,12 @@ fn copy_player_files(
     if !scene.is_file() {
         return Err(ExportError::MissingEntryScene(project.entry_scene.clone()));
     }
+    let terrain = arcana_package::scene_terrain_path(project_dir, &project.entry_scene)
+        .map_err(ExportError::Package)?;
     copy_file(&scene, &out_dir.join(&project.entry_scene))?;
+    if let Some(path) = terrain {
+        copy_file(&project_dir.join(&path), &out_dir.join(&path))?;
+    }
     copy_file(
         &project_dir.join(PROJECT_MANIFEST_FILE),
         &out_dir.join(PROJECT_MANIFEST_FILE),

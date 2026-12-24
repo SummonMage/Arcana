@@ -166,8 +166,8 @@ pub struct ReleaseManifest {
     pub entry_scene: String,
     /// Guest execution profile the release targets.
     pub guest_profile: GuestProfile,
-    /// Integrity index for the playable data files in a metered package.
-    /// Legacy and Native releases need not include this index.
+    /// Integrity index for playable project data. Native releases index
+    /// referenced terrain; metered releases index all their project files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_files: Vec<ProjectFile>,
     /// Included assets, with digests of the packaged bytes.
@@ -184,6 +184,20 @@ pub struct ProjectFile {
     pub digest: Digest,
     /// Byte length of the packaged file.
     pub byte_count: u64,
+}
+
+impl ProjectFile {
+    /// Index a regular file beneath a package root without following symlinks.
+    pub fn read(root: &Path, path: &str) -> Result<Self, PackageError> {
+        validate_rel_path(path)?;
+        check_file_path(root, path)?;
+        let (digest, byte_count) = hash_file(&root.join(path))?;
+        Ok(Self {
+            path: path.into(),
+            digest,
+            byte_count,
+        })
+    }
 }
 
 impl ReleaseManifest {
@@ -492,11 +506,7 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
         format_version: input.format_version.clone(),
         entry_scene: input.entry_scene.clone(),
         guest_profile: input.guest_profile,
-        project_files: if input.guest_profile == GuestProfile::MeteredWasm {
-            index_project_files(package_dir, &input.entry_scene)?
-        } else {
-            Vec::new()
-        },
+        project_files: index_project_files(package_dir, &input.entry_scene, input.guest_profile)?,
         assets,
     };
     if manifest.guest_profile == GuestProfile::MeteredWasm {
@@ -520,27 +530,48 @@ pub fn build(package_dir: &Path, objects_root: &Path) -> Result<ReleaseManifest,
     Ok(manifest)
 }
 
+/// Find a scene's baked terrain and validate both project-relative paths.
+pub fn scene_terrain_path(root: &Path, entry_scene: &str) -> Result<Option<String>, PackageError> {
+    validate_rel_path(entry_scene)?;
+    check_file_path(root, entry_scene)?;
+    let path = root.join(entry_scene);
+    let text = std::fs::read_to_string(&path).map_err(|source| PackageError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let terrain = Scene::from_json(&text)
+        .and_then(|scene| scene.terrain())
+        .map_err(|error| PackageError::Invalid {
+            file: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+    if let Some(terrain) = terrain {
+        validate_rel_path(&terrain.path)?;
+        check_file_path(root, &terrain.path)?;
+        Ok(Some(terrain.path))
+    } else {
+        Ok(None)
+    }
+}
+
 fn index_project_files(
     package_dir: &Path,
     entry_scene: &str,
+    profile: GuestProfile,
 ) -> Result<Vec<ProjectFile>, PackageError> {
-    let mut paths = vec![PROJECT_MANIFEST, entry_scene];
-    check_file_path(package_dir, RACE_FILE)?;
-    if package_dir.join(RACE_FILE).is_file() {
-        paths.push(RACE_FILE);
+    let terrain = scene_terrain_path(package_dir, entry_scene)?;
+    let mut paths = Vec::new();
+    if profile == GuestProfile::MeteredWasm {
+        paths.extend([PROJECT_MANIFEST, entry_scene]);
+        check_file_path(package_dir, RACE_FILE)?;
+        if package_dir.join(RACE_FILE).is_file() {
+            paths.push(RACE_FILE);
+        }
     }
+    paths.extend(terrain.as_deref());
     paths
         .into_iter()
-        .map(|path| {
-            validate_rel_path(path)?;
-            check_file_path(package_dir, path)?;
-            let (digest, byte_count) = hash_file(&package_dir.join(path))?;
-            Ok(ProjectFile {
-                path: path.into(),
-                digest,
-                byte_count,
-            })
-        })
+        .map(|path| ProjectFile::read(package_dir, path))
         .collect()
 }
 
@@ -563,8 +594,39 @@ pub fn verify(package_dir: &Path) -> Report {
 /// Verify the exact manifest a caller loaded, without reopening release.json.
 pub fn verify_manifest(package_dir: &Path, manifest: &ReleaseManifest) -> Report {
     match manifest.guest_profile {
-        GuestProfile::Native => verify_assets(package_dir, manifest),
+        GuestProfile::Native => {
+            let mut report = verify_assets(package_dir, manifest);
+            verify_native_project_files(package_dir, manifest, &mut report);
+            report
+        }
         GuestProfile::MeteredWasm => verify_cosmos_manifest(package_dir, manifest),
+    }
+}
+
+fn verify_native_project_files(root: &Path, manifest: &ReleaseManifest, report: &mut Report) {
+    match scene_terrain_path(root, &manifest.entry_scene) {
+        Ok(Some(path)) if !manifest.project_files.iter().any(|file| file.path == path) => {
+            report.push(
+                Some(&path),
+                "required terrain missing from project file index",
+            );
+        }
+        Err(err) => report.push(Some(&manifest.entry_scene), err.to_string()),
+        _ => {}
+    }
+
+    let mut paths = HashSet::new();
+    for file in &manifest.project_files {
+        let path = file.path.as_str();
+        if !paths.insert(path) {
+            report.push(Some(path), "duplicate project file path");
+            continue;
+        }
+        match ProjectFile::read(root, path) {
+            Ok(actual) if actual == *file => {}
+            Ok(_) => report.push(Some(path), "project file digest or byte count mismatch"),
+            Err(err) => report.push(Some(path), err.to_string()),
+        }
     }
 }
 
@@ -675,9 +737,14 @@ pub fn verify_cosmos_manifest(package_dir: &Path, manifest: &ReleaseManifest) ->
     }
 
     let mut verified = BTreeMap::new();
+    let mut terrain_entries = BTreeSet::new();
     for file in &manifest.project_files {
         let path = file.path.as_str();
-        if !matches!(path, PROJECT_MANIFEST | RACE_FILE) && path != manifest.entry_scene {
+        let is_terrain = path.starts_with("assets/terrain/") && path.ends_with(".arcterrain");
+        if !is_terrain
+            && !matches!(path, PROJECT_MANIFEST | RACE_FILE)
+            && path != manifest.entry_scene
+        {
             report.push(Some(path), "unexpected project file in Cosmos index");
             continue;
         }
@@ -694,7 +761,11 @@ pub fn verify_cosmos_manifest(package_dir: &Path, manifest: &ReleaseManifest) ->
             Ok(bytes)
                 if Digest::of(&bytes) == file.digest && bytes.len() as u64 == file.byte_count =>
             {
-                verified.insert(path, bytes);
+                if is_terrain && path != manifest.entry_scene {
+                    terrain_entries.insert(path);
+                } else {
+                    verified.insert(path, bytes);
+                }
             }
             Ok(_) => report.push(Some(path), "project file digest or byte count mismatch"),
             Err(err) => report.push(Some(path), err.to_string()),
@@ -750,6 +821,22 @@ pub fn verify_cosmos_manifest(package_dir: &Path, manifest: &ReleaseManifest) ->
         Ok(scene) => {
             for issue in arcana_project::validate_scene(&scene).issues {
                 report.push(Some(scene_path), issue.message);
+            }
+            match scene.terrain() {
+                Ok(terrain) => {
+                    let terrain = terrain.as_ref().map(|reference| reference.path.as_str());
+                    if let Some(path) = terrain {
+                        if !terrain_entries.contains(path) {
+                            report.push(Some(path), "required terrain missing from Cosmos index");
+                        }
+                    }
+                    for path in terrain_entries {
+                        if Some(path) != terrain {
+                            report.push(Some(path), "unreferenced terrain in Cosmos index");
+                        }
+                    }
+                }
+                Err(err) => report.push(Some(scene_path), err.to_string()),
             }
             if let Some(bytes) = verified.get(RACE_FILE) {
                 let race = std::str::from_utf8(bytes)

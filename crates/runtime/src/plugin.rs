@@ -12,6 +12,7 @@ use bevy::MinimalPlugins;
 use arcana_project::{LoadedProject, Manifest, Scene};
 
 use crate::scene::spawn_loaded_project;
+use crate::terrain::TerrainGround;
 
 /// Default fixed timestep for headless runs: ~1/60 s, expressed exactly as
 /// nanoseconds so it can be a `const`.
@@ -54,7 +55,22 @@ pub struct ProjectPlugin {
 
 impl Plugin for ProjectPlugin {
     fn build(&self, app: &mut App) {
-        let loaded = load_project_tolerant(&self.project_dir);
+        let mut loaded = load_project_tolerant(&self.project_dir);
+        match loaded.scene.terrain().and_then(|reference| {
+            reference
+                .as_ref()
+                .map(|reference| TerrainGround::load(&loaded.project_dir, reference))
+                .transpose()
+        }) {
+            Ok(Some(ground)) => {
+                app.insert_resource(ground);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!("project: terrain failed to load: {error}");
+                loaded.errors.push(error.to_string());
+            }
+        }
         let stats = spawn_loaded_project(app.world_mut(), &loaded);
         app.insert_resource(loaded);
         app.insert_resource(stats);

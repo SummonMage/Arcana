@@ -12,6 +12,7 @@ arcana.workspace = true
 arcana-runtime = { workspace = true, features = ["sky"] }
 arcana-package.workspace = true
 arcana-project.workspace = true
+arcana-content.workspace = true
 arcana-storage.workspace = true
 arcana-input = { workspace = true, features = ["bevy"] }
 

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use arcana_project::{
-    PlayerController, PlayerCustomization, PlayerVisual, SkyEnvironment, WalkablePlatform,
+    ContentModel, PlayerController, PlayerCustomization, PlayerVisual, SkyEnvironment,
+    WalkablePlatform,
 };
 use arcana_runtime::player_visual::spawn_player_visual;
 use arcana_runtime::scene::{parse_transform, BoxMesh};
@@ -121,34 +122,49 @@ pub(super) fn setup(
 
 pub(super) fn resize(
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut cameras: Query<&mut Camera, With<SceneCameraEntity>>,
+    mut cameras: Query<
+        (&mut Camera, Has<model_preview::PreviewCamera>),
+        Or<(With<SceneCameraEntity>, With<model_preview::PreviewCamera>)>,
+    >,
     layout: Res<DockLayout>,
+    editor: Res<Editor>,
 ) {
-    let (Ok(window), Ok(mut camera)) = (windows.single(), cameras.single_mut()) else {
+    let Ok(window) = windows.single() else {
         return;
     };
     let width = window.physical_width();
     let height = window.physical_height();
-    let left = (layout.left_width() * window.scale_factor()).round() as u32;
-    let right = (layout.right_width(window.width()) * window.scale_factor()).round() as u32;
-    let top = (TITLE_HEIGHT * window.scale_factor()).round() as u32;
-    let available = width.saturating_sub(left).saturating_sub(right);
-    let body_height = height.saturating_sub(top);
-    let active = available > 0 && body_height > 0;
-    if camera.is_active != active {
-        camera.is_active = active;
-    }
-    if active {
-        let position = UVec2::new(left, top);
-        let size = UVec2::new(available, body_height);
-        if !camera.viewport.as_ref().is_some_and(|viewport| {
-            viewport.physical_position == position && viewport.physical_size == size
-        }) {
-            camera.viewport = Some(Viewport {
-                physical_position: position,
-                physical_size: size,
-                ..default()
-            });
+    let physical = |logical: f32| (logical * window.scale_factor()).round() as u32;
+    let top = physical(TITLE_HEIGHT);
+    for (mut camera, modeling) in &mut cameras {
+        let (left, right) = if modeling {
+            (
+                modeling::RAIL_WIDTH,
+                layout.inspector_width(window.width()) + DIVIDER_WIDTH,
+            )
+        } else {
+            (layout.left_width(), layout.right_width(window.width()))
+        };
+        let left = physical(left);
+        let size = UVec2::new(
+            width.saturating_sub(left).saturating_sub(physical(right)),
+            height.saturating_sub(top),
+        );
+        let active = modeling == editor.modeling.open && size.x > 0 && size.y > 0;
+        if camera.is_active != active {
+            camera.is_active = active;
+        }
+        if active {
+            let position = UVec2::new(left, top);
+            if !camera.viewport.as_ref().is_some_and(|viewport| {
+                viewport.physical_position == position && viewport.physical_size == size
+            }) {
+                camera.viewport = Some(Viewport {
+                    physical_position: position,
+                    physical_size: size,
+                    ..default()
+                });
+            }
         }
     }
 }
@@ -194,7 +210,8 @@ pub(super) fn route_focus(
     }
 
     let window = windows.single().ok();
-    let pointer_enabled = !settings.is_open()
+    let pointer_enabled = !editor.modeling.open
+        && !settings.is_open()
         && !file_menu.active()
         && layout.drag.is_none()
         && window.is_some_and(|window| window.focused);
@@ -244,7 +261,8 @@ pub(super) fn pick(
     live: Res<live::LiveWalk>,
     overlays: PointerOverlays,
 ) {
-    if settings.is_open()
+    if editor.modeling.open
+        || settings.is_open()
         || live.is_walking()
         || layout.drag.is_some()
         || overlays.mouse_over()
@@ -460,7 +478,18 @@ pub(super) fn sync_scene(
             });
         } else {
             marker.remove::<SpawnMarker>();
-            marker.insert(Visibility::Inherited);
+            // A standalone content model is rendered by content_tools. Its
+            // fallback cube would obscure the mesh; picking uses marker_pose.
+            marker.insert(
+                if !platform
+                    && BoxMesh::from_entity(entity).is_none()
+                    && ContentModel::from_entity(entity).is_some()
+                {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                },
+            );
         }
     }
     markers.revision = Some(session.revision());
@@ -469,28 +498,48 @@ pub(super) fn sync_scene(
 
 pub(super) fn show_spawn_markers(
     live: Res<live::LiveWalk>,
+    session: Res<StudioSession>,
+    editor: Res<Editor>,
     markers: Res<Markers>,
     mut visuals: Query<(&mut Transform, &mut Visibility, Option<&SpawnMarker>)>,
 ) {
     let walking = live.is_walking();
     let runtime_pose = live.player_pose().filter(|_| walking);
+    let scene = editor
+        .pending
+        .as_ref()
+        .filter(|pending| pending.proposal.base_revision == session.revision())
+        .map(|pending| &pending.candidate)
+        .or_else(|| session.scene());
     let mut has_spawn = false;
-    for &entity in markers.entities.values() {
+    let player_draft = super::content_tools::live_draft(&editor, &session)
+        .is_some_and(|draft| draft.placement == super::model_review::Placement::Player);
+    for (id, &entity) in &markers.entities {
         if let Ok((mut transform, mut visibility, Some(spawn))) = visuals.get_mut(entity) {
             has_spawn |= spawn.active;
+            let modeled = (spawn.active && player_draft)
+                || scene
+                    .and_then(|scene| scene.entities.iter().find(|entity| &entity.id == id))
+                    .is_some_and(|entity| {
+                        arcana_project::ContentModel::from_entity(entity).is_some()
+                    });
             if walking {
                 let pose = runtime_pose.filter(|_| spawn.active);
                 if let Some(pose) = pose {
                     transform.set_if_neq(pose.with_scale(Vec3::ONE));
                 }
-                visibility.set_if_neq(if pose.is_some() {
+                visibility.set_if_neq(if pose.is_some() && !modeled {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
                 });
             } else {
                 transform.set_if_neq(spawn.pose);
-                visibility.set_if_neq(Visibility::Inherited);
+                visibility.set_if_neq(if modeled {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                });
             }
         }
     }
@@ -511,6 +560,7 @@ pub(super) fn camera_requests(
     mut targeting: ResMut<SpawnTargeting>,
     markers: Res<Markers>,
     mut live: ResMut<live::LiveWalk>,
+    terrain: Res<terrain_tools::TerrainRender>,
 ) {
     let Some(request) = editor.camera_request.take() else {
         return;
@@ -526,6 +576,10 @@ pub(super) fn camera_requests(
                     (pose.scale * 0.5).length().max(2.0),
                 );
                 targeting.set_camera(entity.id.0.clone());
+            } else if let Some((center, radius)) = terrain.bounds() {
+                live.enter_edit_camera();
+                frame(&mut camera, center, radius);
+                targeting.release();
             }
         }
         CameraRequest::Follow => {
@@ -606,10 +660,16 @@ pub(super) fn preview_edits(mut gizmos: Gizmos, session: Res<StudioSession>, edi
 
 pub(super) fn grid(
     mut gizmos: Gizmos,
+    mut model_grid: Gizmos<model_preview::PreviewGrid>,
+    editor: Res<Editor>,
     style: Res<chat::Style>,
     live: Res<live::LiveWalk>,
     session: Res<StudioSession>,
 ) {
+    if editor.modeling.open {
+        ground_grid(&mut model_grid, &style, -0.002);
+        return;
+    }
     if let Some(pose) = live.player_pose().filter(|_| live.is_walking()) {
         let mut has_platform = false;
         for platform in session
@@ -625,17 +685,25 @@ pub(super) fn grid(
             return;
         }
     }
+    ground_grid(&mut gizmos, &style, -0.41);
+}
+
+fn ground_grid<G: bevy::gizmos::config::GizmoConfigGroup>(
+    gizmos: &mut Gizmos<G>,
+    style: &chat::Style,
+    y: f32,
+) {
     let (primary, accent, grid) = style.scene_colors();
     for i in -20..=20 {
         let line = i as f32;
         gizmos.line(
-            Vec3::new(-20.0, -0.41, line),
-            Vec3::new(20.0, -0.41, line),
+            Vec3::new(-20.0, y, line),
+            Vec3::new(20.0, y, line),
             if i == 0 { accent } else { grid },
         );
         gizmos.line(
-            Vec3::new(line, -0.41, -20.0),
-            Vec3::new(line, -0.41, 20.0),
+            Vec3::new(line, y, -20.0),
+            Vec3::new(line, y, 20.0),
             if i == 0 { primary } else { grid },
         );
     }

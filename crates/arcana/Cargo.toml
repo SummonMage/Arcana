@@ -5,6 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Arcana public engine facade"
 
+[features]
+asset-jobs = ["dep:arcana-asset-jobs"]
+
 [dependencies]
+arcana-asset-jobs = { workspace = true, optional = true }
 arcana-project.workspace = true
 arcana-runtime.workspace = true

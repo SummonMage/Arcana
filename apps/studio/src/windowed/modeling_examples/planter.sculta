@@ -1,0 +1,28 @@
+# Kiln planter: a hollow ceramic pot with a matching drip saucer. Metres, Z up.
+# Revolve one radius/height profile: outside foot to rim, then inside wall
+# back to the axis. Including the floor and wall makes a hollow solid, not a tube.
+pot = revolve([
+    (0,0.021), (0.140,0.021), (0.153,0.034), (0.153,0.065),
+    (0.174,0.081), (0.195,0.13), (0.219,0.27), (0.226,0.355),
+    (0.233,0.368), (0.233,0.389), (0.227,0.396), (0.209,0.396),
+    (0.203,0.389), (0.201,0.354), (0.194,0.269), (0.170,0.13),
+    (0.158,0.099), (0.145,0.088), (0,0.088)
+], segs=64)
+    | smooth(angle=40)
+    | mat("Burnished terracotta", color=(0.66, 0.28, 0.16), roughness=0.72)
+    | group("Kiln")
+saucer = revolve([
+    (0,0), (0.204,0), (0.222,0.007), (0.237,0.023), (0.242,0.043),
+    (0.236,0.051), (0.223,0.051), (0.213,0.030), (0.195,0.022), (0,0.022)
+], segs=64)
+    | smooth(angle=40)
+    | mat("Dark clay glaze", color=(0.37, 0.15, 0.10), roughness=0.38)
+    | group("Kiln")
+# Repeat the first point to close the slim collar without capping the opening.
+collar = revolve([
+    (0.219,0.337), (0.227,0.337), (0.233,0.342),
+    (0.233,0.353), (0.229,0.358), (0.219,0.358), (0.219,0.337)
+], segs=64)
+    | smooth(angle=40)
+    | mat("Dark clay glaze", color=(0.37, 0.15, 0.10), roughness=0.38)
+    | group("Kiln")

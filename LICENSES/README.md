@@ -10,6 +10,13 @@ Arcana is licensed under the **Apache License, Version 2.0** (SPDX:
 `Apache-2.0`). The full text is [`Apache-2.0.txt`](./Apache-2.0.txt), and the
 canonical copy that governs the whole repository is [`LICENSE`](../LICENSE).
 
+## BlenderRAG dataset
+
+The local [BlenderRAG snapshot](../third_party/BlenderRAG/UPSTREAM.md) is
+third-party material, not covered by Arcana's Apache-2.0 license. The pinned
+upstream revision contains no license grant. Keep the snapshot out of release
+artifacts and public redistribution unless those rights are established.
+
 ## Per-crate SPDX metadata
 
 Every Rust crate in this workspace declares a Cargo `license` field, and that

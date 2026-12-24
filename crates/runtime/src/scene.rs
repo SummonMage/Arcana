@@ -61,6 +61,14 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
 
         for component in &entity_def.components {
             match component.kind.as_str() {
+                arcana_project::ContentModel::KIND => {
+                    if let Some(model) = arcana_project::ContentModel::from_entity(entity_def) {
+                        entity.insert(PlacedContentModel(model.asset_id));
+                    } else {
+                        stats.record_skip(arcana_project::ContentModel::KIND);
+                    }
+                }
+                arcana_project::terrain::TerrainRef::KIND => {}
                 "Transform" => match parse_transform(&component.data) {
                     Some(transform) => {
                         entity.insert(transform);
@@ -153,6 +161,9 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
 #[derive(Component, Debug, Clone, Copy)]
 #[require(Transform)]
 pub struct BoxMesh;
+
+#[derive(Component, Debug)]
+pub struct PlacedContentModel(pub String);
 
 impl BoxMesh {
     pub const KIND: &str = "BoxMesh";

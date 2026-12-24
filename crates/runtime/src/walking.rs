@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::terrain::TerrainGround;
 use arcana_project::{EntityId, PlayerController, Race, Scene, WalkablePlatform};
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
@@ -315,11 +316,32 @@ impl Walker {
         dt: f32,
         platforms: impl Iterator<Item = &'a PlatformCollider>,
     ) {
+        self.step_with_terrain(direction, dt, platforms, None);
+    }
+
+    fn step_with_terrain<'a>(
+        &mut self,
+        direction: Vec3,
+        dt: f32,
+        platforms: impl Iterator<Item = &'a PlatformCollider>,
+        terrain: Option<&TerrainGround>,
+    ) {
+        let was_falling = self.fall_speed != 0.0;
         self.fall_speed += 9.81 * dt;
         let mut next = self.feet + direction.normalize_or_zero() * (self.speed * dt);
         next.y -= self.fall_speed * dt;
+        let terrain_height = terrain.and_then(|ground| {
+            let height = ground.height_at(next.x, next.z)?;
+            let previous = ground.height_at(self.feet.x, self.feet.z);
+            let follows_surface =
+                !was_falling && previous.is_some_and(|y| (self.feet.y - y).abs() <= 0.001);
+            let crossed_surface =
+                next.y <= height && self.feet.y >= previous.unwrap_or(height) - 0.001;
+            (follows_surface || crossed_surface).then_some(height)
+        });
         if let Some(height) = platforms
             .filter_map(|platform| platform.landing_height(self.feet, next))
+            .chain(terrain_height)
             .max_by(f32::total_cmp)
         {
             next.y = height;
@@ -337,7 +359,18 @@ impl Walker {
         platforms: impl Iterator<Item = &'a PlatformCollider>,
         race: Option<&mut WalkingRace>,
     ) {
-        self.advance_frame(direction, delta, platforms, race);
+        self.advance_with_terrain(direction, delta, platforms, None, race);
+    }
+
+    pub fn advance_with_terrain<'a>(
+        &mut self,
+        direction: Vec3,
+        delta: Duration,
+        platforms: impl Iterator<Item = &'a PlatformCollider>,
+        terrain: Option<&TerrainGround>,
+        race: Option<&mut WalkingRace>,
+    ) {
+        self.advance_frame(direction, delta, platforms, terrain, race);
     }
 
     fn advance_frame<'a>(
@@ -345,13 +378,15 @@ impl Walker {
         direction: Vec3,
         delta: Duration,
         platforms: impl Iterator<Item = &'a PlatformCollider>,
+        terrain: Option<&TerrainGround>,
         race: Option<&mut WalkingRace>,
     ) -> TickOutcome {
         let previous = self.feet;
-        self.step(
+        self.step_with_terrain(
             direction,
             delta.as_secs_f32().min(MAX_MOVEMENT_DELTA),
             platforms,
+            terrain,
         );
         let moved = previous.x != self.feet.x || previous.z != self.feet.z;
         let checkpoint = race.and_then(|race| race.step(self.feet, moved, delta));
@@ -366,11 +401,14 @@ impl Walker {
         }
     }
 
-    fn grounded(&self, platforms: &[PlatformCollider]) -> bool {
+    fn grounded(&self, platforms: &[PlatformCollider], terrain: Option<&TerrainGround>) -> bool {
         self.fall_speed == 0.0
-            && platforms
-                .iter()
-                .any(|platform| platform.landing_height(self.feet, self.feet).is_some())
+            && (terrain
+                .and_then(|ground| ground.height_at(self.feet.x, self.feet.z))
+                .is_some_and(|height| (height - self.feet.y).abs() <= 0.001)
+                || platforms
+                    .iter()
+                    .any(|platform| platform.landing_height(self.feet, self.feet).is_some()))
     }
 }
 
@@ -553,12 +591,13 @@ impl ReplayState {
     fn capture(
         walker: &Walker,
         platforms: &[PlatformCollider],
+        terrain: Option<&TerrainGround>,
         race: Option<&WalkingRace>,
     ) -> Self {
         let status = race.map_or(RaceStatus::NoRace, WalkingRace::status);
         Self {
             feet: walker.feet().to_array(),
-            grounded: walker.grounded(platforms),
+            grounded: walker.grounded(platforms, terrain),
             elapsed_ms: race.map_or(0, |race| race.elapsed().as_millis() as u64),
             time_limit_ms: race
                 .and_then(WalkingRace::limit)
@@ -573,10 +612,19 @@ impl ReplayState {
 
 /// Replay fixed 50 ms ticks without changing the scene, opening a window, or
 /// running other scene systems. The first authored controller supplies the
-/// walker; without one, use the first platform and Player's camera-walk speed.
+/// walker; without one, use the first platform or terrain and Player's camera-walk speed.
 /// An empty route behaves like no race, as in Player. A nonempty unresolved
 /// route, or a scene with no walking spawn, is an error.
 pub fn replay(scene: &Scene, race: Option<&Race>, request: ReplayRequest) -> Result<Value, String> {
+    replay_with_terrain(scene, race, None, request)
+}
+
+pub fn replay_with_terrain(
+    scene: &Scene,
+    race: Option<&Race>,
+    terrain: Option<&TerrainGround>,
+    request: ReplayRequest,
+) -> Result<Value, String> {
     if request.inputs.len() > MAX_REPLAY_SEGMENTS {
         return Err(format!(
             "inputs may contain at most {MAX_REPLAY_SEGMENTS} segments"
@@ -614,13 +662,14 @@ pub fn replay(scene: &Scene, race: Option<&Race>, request: ReplayRequest) -> Res
                 .first()
                 .map(|platform| Walker::new(Vec3::from_array(platform.0.top), CAMERA_WALK_SPEED))
         })
-        .ok_or("scene has no walking spawn (PlayerController or WalkablePlatform)")?;
+        .or_else(|| terrain.map(|ground| Walker::new(ground.walking_spawn(), CAMERA_WALK_SPEED)))
+        .ok_or("scene has no walking spawn (PlayerController, WalkablePlatform or Terrain)")?;
     let mut race = race
         .filter(|race| !race.checkpoints.is_empty())
         .map(|race| WalkingRace::from_scene(race, scene).ok_or("race has no fully resolved route"))
         .transpose()?;
 
-    let initial = ReplayState::capture(&walker, &platforms, race.as_ref());
+    let initial = ReplayState::capture(&walker, &platforms, terrain, race.as_ref());
     let mut segments = Vec::with_capacity(actions.len());
     let mut checkpoint_events = Vec::new();
     let mut tick = 0;
@@ -641,7 +690,8 @@ pub fn replay(scene: &Scene, race: Option<&Race>, request: ReplayRequest) -> Res
                 SegmentInput::Restart => Vec3::ZERO,
                 SegmentInput::Walk(direction) => direction,
             };
-            let outcome = walker.advance_frame(direction, delta, platforms.iter(), race.as_mut());
+            let outcome =
+                walker.advance_frame(direction, delta, platforms.iter(), terrain, race.as_mut());
             if !walker.feet().is_finite() {
                 return Err(format!("walking position is not finite at tick {tick}"));
             }
@@ -667,10 +717,10 @@ pub fn replay(scene: &Scene, race: Option<&Race>, request: ReplayRequest) -> Res
             "moved": segment_moved,
             "reset": matches!(action, SegmentInput::Restart),
             "respawns": respawns,
-            "state": ReplayState::capture(&walker, &platforms, race.as_ref()),
+            "state": ReplayState::capture(&walker, &platforms, terrain, race.as_ref()),
         }));
     }
-    let final_state = ReplayState::capture(&walker, &platforms, race.as_ref());
+    let final_state = ReplayState::capture(&walker, &platforms, terrain, race.as_ref());
     let mut assertions = serde_json::Map::new();
     let mut passed = true;
     macro_rules! assert_field {

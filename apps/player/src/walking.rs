@@ -1,10 +1,13 @@
 use arcana::runtime::player_visual::spawn_player_visual;
-use arcana::runtime::scene::{BoxMesh, PlayerAppearance, PlayerAppearanceChoices};
+use arcana::runtime::scene::{
+    BoxMesh, PlacedContentModel, PlayerAppearance, PlayerAppearanceChoices,
+};
 pub(super) use arcana::runtime::walking::WalkingRace;
 use arcana::runtime::walking::{
     FollowCameraZoom, RaceStatus, Walker, WalkingCameraMouse, CAMERA_WALK_SPEED, MAX_MOVEMENT_DELTA,
 };
 use arcana::runtime::{ControlledCube, PlatformCollider, DEFAULT_PASSAGE_RADIUS};
+use arcana_runtime::terrain::TerrainGround;
 use bevy::prelude::*;
 
 const EYE_HEIGHT: f32 = 1.65;
@@ -53,6 +56,7 @@ pub(super) fn setup(
         &ControlledCube,
         Option<&PlayerAppearance>,
         Option<&PlayerAppearanceChoices>,
+        Has<PlacedContentModel>,
     )>,
     boxes: Query<
         Entity,
@@ -64,34 +68,40 @@ pub(super) fn setup(
         ),
     >,
     race: Option<Res<WalkingRace>>,
+    terrain: Option<Res<TerrainGround>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if let Some((entity, ControlledCube(player), appearance, choices)) = cubes.iter().next() {
+    if let Some((entity, ControlledCube(player), appearance, choices, has_content_model)) =
+        cubes.iter().next()
+    {
         let spawn = Vec3::from_array(player.spawn);
         let center = Vec3::from_array(player.center());
         commands
             .entity(entity)
             .insert((Visibility::Inherited, Walker::new(spawn, player.speed)));
-        if let Some(choices) = choices {
-            crate::walking_customization::setup(
+        // The authored GLB takes precedence over both saved appearance settings.
+        match (has_content_model, choices) {
+            (true, _) => {}
+            (false, Some(choices)) => crate::walking_customization::setup(
                 &mut commands,
                 entity,
                 *player,
                 &choices.0,
                 &mut meshes,
                 &mut materials,
-            );
-        } else {
-            commands.entity(entity).with_children(|children| {
-                spawn_player_visual(
-                    children,
-                    &mut meshes,
-                    &mut materials,
-                    *player,
-                    appearance.map(|appearance| &appearance.0),
-                );
-            });
+            ),
+            (false, None) => {
+                commands.entity(entity).with_children(|children| {
+                    spawn_player_visual(
+                        children,
+                        &mut meshes,
+                        &mut materials,
+                        *player,
+                        appearance.map(|appearance| &appearance.0),
+                    );
+                });
+            }
         }
         let offset = camera_offset(player.size);
         commands.spawn((
@@ -99,14 +109,45 @@ pub(super) fn setup(
             Transform::from_translation(center + offset).looking_at(center, Vec3::Y),
             FollowCube::default(),
         ));
-    } else if let Some((_, first)) = platforms.iter().next() {
-        let spawn = Vec3::from_array(first.0.top);
+    } else if let Some(spawn) = platforms
+        .iter()
+        .next()
+        .map(|(_, first)| Vec3::from_array(first.0.top))
+        .or_else(|| terrain.as_deref().map(TerrainGround::walking_spawn))
+    {
         commands.spawn((
             Camera3d::default(),
             Transform::from_translation(spawn + Vec3::Y * EYE_HEIGHT)
                 .with_rotation(Quat::from_rotation_x(-0.35)),
             Walker::new(spawn, CAMERA_WALK_SPEED),
         ));
+    }
+    if let Some(terrain) = terrain {
+        let material = materials.add(terrain.render_material());
+        for mesh in terrain.render_chunks() {
+            commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone())));
+        }
+        let water = materials.add(arcana_runtime::terrain::water_material());
+        for surface in terrain.water_surfaces() {
+            commands.spawn((
+                Mesh3d(
+                    meshes.add(
+                        Plane3d::default()
+                            .mesh()
+                            .size(surface.size.x, surface.size.y),
+                    ),
+                ),
+                MeshMaterial3d(water.clone()),
+                Transform::from_translation(surface.center),
+            ));
+        }
+        for placement in terrain.scatter_instances() {
+            commands.spawn((
+                arcana_runtime::scene::PlacedContentModel(placement.asset.0.clone()),
+                Transform::from_translation(placement.position)
+                    .with_rotation(Quat::from_rotation_y(placement.yaw_radians)),
+            ));
+        }
     }
     let material = materials.add(Color::srgb(0.30, 0.49, 0.60));
     for (entity, platform) in &platforms {
@@ -209,6 +250,7 @@ pub(super) fn walk(
     mut walker: Query<(&mut Transform, &mut Walker, Option<&ControlledCube>)>,
     mut camera: Query<(&mut Transform, &mut FollowCube), Without<Walker>>,
     platforms: Query<&PlatformCollider>,
+    terrain: Option<Res<TerrainGround>>,
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut race: Option<ResMut<WalkingRace>>,
@@ -245,10 +287,11 @@ pub(super) fn walk(
         let right = forward.cross(Vec3::Y);
         let direction = forward * axis(KeyCode::KeyW, KeyCode::KeyS)
             + right * axis(KeyCode::KeyD, KeyCode::KeyA);
-        state.advance(
+        state.advance_with_terrain(
             direction,
             time.delta(),
             platforms.iter(),
+            terrain.as_deref(),
             race.as_deref_mut(),
         );
     }
@@ -269,6 +312,49 @@ pub(super) fn walk(
         }
     } else {
         transform.translation = state.feet() + Vec3::Y * EYE_HEIGHT;
+    }
+}
+
+/// Headless Player runs the same gravity/grounding simulation without input or visuals.
+pub(super) fn setup_headless(
+    mut commands: Commands,
+    terrain: Res<TerrainGround>,
+    cubes: Query<(Entity, &ControlledCube)>,
+    platforms: Query<&PlatformCollider>,
+) {
+    if let Some((entity, ControlledCube(player))) = cubes.iter().next() {
+        commands
+            .entity(entity)
+            .insert(Walker::new(Vec3::from_array(player.spawn), player.speed));
+    } else {
+        let spawn = platforms
+            .iter()
+            .next()
+            .map(|platform| Vec3::from_array(platform.0.top))
+            .unwrap_or_else(|| terrain.walking_spawn());
+        commands.spawn((
+            Walker::new(spawn, CAMERA_WALK_SPEED),
+            Transform::from_translation(spawn),
+        ));
+    }
+}
+
+pub(super) fn walk_headless(
+    time: Res<Time>,
+    terrain: Res<TerrainGround>,
+    platforms: Query<&PlatformCollider>,
+    mut walkers: Query<(&mut Walker, &mut Transform, Option<&ControlledCube>)>,
+) {
+    for (mut walker, mut transform, cube) in &mut walkers {
+        walker.advance_with_terrain(
+            Vec3::ZERO,
+            time.delta(),
+            platforms.iter(),
+            Some(&terrain),
+            None,
+        );
+        let center_offset = cube.map_or(0.0, |cube| cube.0.size / 2.0);
+        transform.translation = walker.feet() + Vec3::Y * center_offset;
     }
 }
 

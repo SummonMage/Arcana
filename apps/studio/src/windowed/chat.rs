@@ -29,6 +29,8 @@ struct Conversation {
     turns: Vec<author::Turn>,
     #[serde(skip)]
     draft: composer::Composer,
+    #[serde(skip)]
+    draft_references: Vec<super::reference_images::ReferenceImage>,
 }
 
 impl Conversation {
@@ -238,9 +240,12 @@ pub(super) fn persist(editor: &mut Editor) {
 
 pub(super) fn reset_project(editor: &mut Editor, session: &StudioSession) {
     editor.author_job = None;
+    editor.hunyuan_job = None;
+    editor.model_draft = None;
     editor.pending_chat = None;
     editor.chat_focus = false;
     editor.command = default();
+    super::clear_references(editor);
     let revision = editor.chat_history.revision.wrapping_add(1);
     editor.chat_history = session
         .project_root()
@@ -313,6 +318,11 @@ pub(super) fn tab_action(editor: &mut Editor, action: TabAction) {
     if previous != next {
         history.item_mut(previous).draft = std::mem::take(&mut editor.command);
         editor.command = std::mem::take(&mut history.item_mut(next).draft);
+        history.item_mut(previous).draft_references = std::mem::take(&mut editor.references);
+        editor.references = std::mem::take(&mut history.item_mut(next).draft_references);
+        editor.hunyuan_reference_index = 0;
+        editor.reference_job = None;
+        editor.reference_error = None;
         editor.chat_focus = false;
         editor.chat_epoch = editor.chat_epoch.wrapping_add(1);
     }
@@ -724,6 +734,18 @@ pub(super) struct ActivityDot(usize);
 pub(super) struct ChatOverlay;
 
 #[derive(Component)]
+pub(super) struct ReferenceReadout;
+
+#[derive(Component)]
+pub(super) struct ClearReferenceButton;
+
+#[derive(Component)]
+pub(super) struct HunyuanReferenceReadout;
+
+#[derive(Component)]
+pub(super) struct NextHunyuanReferenceButton;
+
+#[derive(Component)]
 pub(super) struct StatusFooter;
 
 const CHAT_INITIAL_HEIGHT: f32 = 320.0;
@@ -1128,6 +1150,12 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
             ))
             .with_children(|footer| {
                 footer.spawn(style.text("Working on it", 12.0, p.muted));
+                style.button(
+                    footer,
+                    "Cancel",
+                    Action::CancelAuthor,
+                    ButtonStyle::Secondary,
+                );
                 footer
                     .spawn((
                         ActivityIndicator,
@@ -1167,6 +1195,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
             ))
             .with_children(|composer| {
                 composer.spawn(super::row()).with_children(|row| {
+                    style.button(row, "↑", Action::AttachReferences, ButtonStyle::Secondary);
                     row.spawn((
                         Interaction::None,
                         FocusPolicy::Block,
@@ -1212,6 +1241,41 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                         style.button(send, "Send", Action::Author, ButtonStyle::Accent);
                     });
                 });
+                composer.spawn(super::row()).with_children(|row| {
+                    row.spawn((style.text("", 11.0, p.muted), ReferenceReadout))
+                        .insert(Node {
+                            flex_grow: 1.0,
+                            min_width: Val::ZERO,
+                            ..default()
+                        });
+                    row.spawn((ClearReferenceButton, Node::default()))
+                        .with_children(|clear| {
+                            style.button(
+                                clear,
+                                "Clear images",
+                                Action::ClearReferences,
+                                ButtonStyle::Secondary,
+                            );
+                        });
+                });
+                composer.spawn(super::row()).with_children(|row| {
+                    style.button(
+                        row,
+                        "Generate with Hunyuan",
+                        Action::GenerateHunyuan,
+                        ButtonStyle::Accent,
+                    );
+                    row.spawn((NextHunyuanReferenceButton, Node::default()))
+                        .with_children(|next| {
+                            style.button(
+                                next,
+                                "Use next image",
+                                Action::NextHunyuanReference,
+                                ButtonStyle::Secondary,
+                            );
+                        });
+                    row.spawn((style.text("", 11.0, p.muted), HunyuanReferenceReadout));
+                });
                 composer.spawn(style.text(
                     "Enter to send  ·  Shift+Enter for a new line",
                     11.0,
@@ -1219,6 +1283,90 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                 ));
             });
     });
+}
+
+pub(super) fn sync_references(
+    editor: Res<Editor>,
+    mut readout: Query<&mut Text, With<ReferenceReadout>>,
+    mut hunyuan: Query<&mut Text, (With<HunyuanReferenceReadout>, Without<ReferenceReadout>)>,
+    mut clear: Query<&mut Node, With<ClearReferenceButton>>,
+    mut next: Query<
+        &mut Node,
+        (
+            With<NextHunyuanReferenceButton>,
+            Without<ClearReferenceButton>,
+        ),
+    >,
+) {
+    let names = reference_names(editor.references.iter().map(|image| image.name.as_str()));
+    let mut label = if editor.reference_job.is_some() {
+        "Loading reference images…".to_owned()
+    } else if names.is_empty() {
+        "Drop reference images here or click ↑ to upload.".to_owned()
+    } else {
+        format!("{names} · Kept for follow-ups in this chat until cleared.")
+    };
+    if let Some(error) = &editor.reference_error {
+        label.push('\n');
+        label.push_str(error);
+    }
+    if let Some(job) = &editor.hunyuan_job {
+        label.push('\n');
+        label.push_str(&job.stage);
+    }
+    for mut text in &mut readout {
+        if text.0 != label {
+            text.0.clone_from(&label);
+        }
+    }
+    let input = super::hunyuan_generate::selected_reference(&editor).map_or_else(
+        || "Attach an image · No chat model".to_owned(),
+        |image| format!("Using {} only · Adds to scene · No chat model", image.name),
+    );
+    for mut text in &mut hunyuan {
+        if text.0 != input {
+            text.0.clone_from(&input);
+        }
+    }
+    for mut node in &mut next {
+        let display = if editor.references.len() > 1 {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+    for mut node in &mut clear {
+        let display = if editor.references.is_empty() && editor.reference_job.is_none() {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+}
+
+fn reference_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names = names
+        .into_iter()
+        .map(|name| {
+            let mut chars = name.chars().filter(|c| !c.is_control());
+            let mut short: String = chars.by_ref().take(27).collect();
+            if chars.next().is_some() {
+                short.push('…');
+            }
+            short
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("References: {}", names.join(", "))
+    }
 }
 
 #[derive(Default)]
@@ -1350,7 +1498,8 @@ pub(super) fn animate_activity(
     mut footer: Single<&mut Node, (With<StatusFooter>, Without<ActivityIndicator>)>,
     mut dots: Query<(&ActivityDot, &mut BackgroundColor)>,
 ) {
-    let active = editor.author_job.is_some()
+    let active = editor.hunyuan_job.is_some()
+        || editor.author_job.is_some()
         || editor
             .chat_history
             .turns()
@@ -1444,6 +1593,13 @@ fn render_turn(
                 true,
                 |parent| {
                     parent.spawn(style.text(&turn.prompt, 14.0, p.text));
+                    if !turn.references.is_empty() {
+                        parent.spawn(style.text(
+                            &reference_names(turn.references.iter().map(String::as_str)),
+                            11.0,
+                            p.muted,
+                        ));
+                    }
                 },
             );
             let reply = bubble(log, &style, "MAGE", p.primary, p.bg, false, |parent| {
@@ -1795,6 +1951,7 @@ mod tests {
     fn tool_activity_is_not_inserted_in_the_conversation() {
         let turn = author::Turn {
             prompt: "Look at the sky".into(),
+            references: Vec::new(),
             reply: "The sky is clear.".into(),
             tools: vec!["Inspecting scene".into(), "Screenshot complete".into()],
             screenshots: Vec::new(),

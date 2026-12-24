@@ -56,7 +56,7 @@
   },
   "then": {
     "required": ["project_files"],
-    "properties": { "project_files": { "minItems": 2, "maxItems": 3 } }
+    "properties": { "project_files": { "minItems": 2, "maxItems": 4 } }
   },
   "definitions": {
     "version": {

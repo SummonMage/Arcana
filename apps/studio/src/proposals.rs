@@ -145,6 +145,12 @@ impl ProposalReview {
 
         for change in &proposal.changes {
             match change {
+                Change::GenerateModel { asset_id, .. } => {
+                    track(format!("asset:{asset_id}"), &mut affected_objects);
+                }
+                Change::SetTerrain { .. } | Change::RemoveTerrain => {
+                    track("arcana-terrain".into(), &mut affected_objects);
+                }
                 Change::AddEntity { entity } => {
                     track(entity.id.0.clone(), &mut affected_objects);
                     // An added entity with a prefab introduces asset work.

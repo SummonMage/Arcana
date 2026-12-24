@@ -1,12 +1,16 @@
 //! Walk the current scene in Studio's existing viewport camera.
 
-use arcana_project::{EntityId, PlayerController, WalkablePlatform};
+use std::path::{Path, PathBuf};
+
+use arcana_project::terrain::TerrainRef;
+use arcana_project::{EntityId, PlayerController, Scene, WalkablePlatform};
+use arcana_runtime::terrain::TerrainGround;
 use arcana_runtime::walking::{
     FollowCameraZoom, Walker, WalkingCameraMotion, WalkingRace, CAMERA_WALK_SPEED,
 };
 use arcana_runtime::PlatformCollider;
 use arcana_studio::input::camera::SceneCameraEntity;
-use arcana_studio::session::StudioSession;
+use arcana_studio::session::{StudioError, StudioSession};
 use bevy::prelude::*;
 
 use super::{preferences::InteractionPreferences, settings, DockLayout, Editor};
@@ -20,6 +24,7 @@ pub(super) struct LiveWalk {
     edit_camera: bool,
     revision: Option<u64>,
     scene: Option<WalkScene>,
+    terrain: Option<SavedTerrain>,
     pointer: WalkingCameraMotion,
     restart: bool,
 }
@@ -70,7 +75,17 @@ impl LiveWalk {
         self.revision = Some(revision);
         let Some(scene) = session.scene() else {
             self.scene = None;
+            self.terrain = None;
             return;
+        };
+        let terrain_changed = match self.sync_terrain(session.project_root(), scene) {
+            Ok(changed) => changed,
+            Err(error) => {
+                warn!("cannot walk on the saved terrain: {error}");
+                self.scene = None;
+                self.terrain = None;
+                return;
+            }
         };
 
         let mut platforms: Vec<_> = scene
@@ -85,15 +100,19 @@ impl LiveWalk {
             .find_map(PlayerController::from_entity);
         let (spawn, speed) = player.map_or_else(
             || {
-                let spawn = platforms
-                    .first()
-                    .map_or(Vec3::ZERO, |platform| Vec3::from_array(platform.0.top));
+                let spawn = platforms.first().map_or_else(
+                    || {
+                        self.ground()
+                            .map_or(Vec3::ZERO, TerrainGround::walking_spawn)
+                    },
+                    |platform| Vec3::from_array(platform.0.top),
+                );
                 (spawn, CAMERA_WALK_SPEED)
             },
             |player| (Vec3::from_array(player.spawn), player.speed),
         );
         // Ordinary editor scenes have a ground grid but may not author a walkable surface.
-        if platforms.is_empty() {
+        if platforms.is_empty() && self.terrain.is_none() {
             platforms.push(PlatformCollider(WalkablePlatform {
                 top: spawn.to_array(),
                 size: [1000.0; 2],
@@ -112,6 +131,9 @@ impl LiveWalk {
             if walk.race.as_ref().map(race_route) != race.as_ref().map(race_route) {
                 walk.race = race;
             }
+            if terrain_changed {
+                walk.walker.restart(walk.race.as_mut());
+            }
         } else {
             self.scene = Some(WalkScene {
                 walker: Walker::new(spawn, speed),
@@ -124,10 +146,40 @@ impl LiveWalk {
             });
         }
     }
+
+    fn ground(&self) -> Option<&TerrainGround> {
+        self.terrain.as_ref().map(|saved| &saved.ground)
+    }
+
+    fn sync_terrain(&mut self, root: Option<&Path>, scene: &Scene) -> Result<bool, StudioError> {
+        let Some(reference) = scene.terrain()? else {
+            return Ok(self.terrain.take().is_some());
+        };
+        let root = root.ok_or(StudioError::NoProject)?;
+        if self
+            .terrain
+            .as_ref()
+            .is_some_and(|saved| saved.root == root && saved.reference == reference)
+        {
+            return Ok(false);
+        }
+        self.terrain = Some(SavedTerrain {
+            root: root.to_path_buf(),
+            ground: TerrainGround::load(root, &reference)?,
+            reference,
+        });
+        Ok(true)
+    }
 }
 
 fn race_route(race: &WalkingRace) -> (&[(EntityId, Vec3)], Option<std::time::Duration>) {
     (race.checkpoints(), race.limit())
+}
+
+struct SavedTerrain {
+    root: PathBuf,
+    reference: TerrainRef,
+    ground: TerrainGround,
 }
 
 struct WalkScene {
@@ -203,10 +255,11 @@ pub(super) fn drive(
     if restart {
         walk.restart();
     } else {
-        walk.walker.advance(
+        walk.walker.advance_with_terrain(
             direction,
             time.delta(),
             walk.platforms.iter(),
+            live.terrain.as_ref().map(|saved| &saved.ground),
             walk.race.as_mut(),
         );
     }

@@ -28,6 +28,7 @@ use arcana_input::camera::SceneCameraPlugin;
 use arcana_player::revalidate_package;
 use arcana_project::SkyEnvironment;
 use arcana_runtime::sky::{self, ActiveSky};
+use arcana_runtime::terrain::TerrainGround;
 use bevy::prelude::{App, DefaultPlugins, PostUpdate};
 
 /// Default number of fixed simulation steps for a headless run.
@@ -114,7 +115,12 @@ fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
             if window {
                 return run_windowed(project_dir);
             }
-            let report = HeadlessRunner::run(project_dir, ticks);
+            let report = HeadlessRunner::run_with_setup(project_dir, ticks, |app| {
+                if app.world().contains_resource::<TerrainGround>() {
+                    app.add_systems(bevy::prelude::Startup, walking::setup_headless)
+                        .add_systems(bevy::prelude::FixedUpdate, walking::walk_headless);
+                }
+            });
             println!("{}", report.render());
             if report.load_errors.is_empty() {
                 ExitCode::SUCCESS
@@ -126,15 +132,19 @@ fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
 }
 
 /// Open a Bevy window with the project's scene spawned into it.
+mod content_models;
+
 fn run_windowed(project_dir: &Path) -> ExitCode {
     let mut app = App::new();
     use arcana_runtime::{fog, materials, sun_shafts};
-    app.add_plugins(DefaultPlugins).add_plugins((
-        sky::SkyRenderPlugin,
-        materials::SceneMaterialPlugin,
-        sun_shafts::SunShaftsRenderPlugin,
-        fog::FogPlugin,
-    ));
+    app.add_plugins(content_models::ModelSource::new(project_dir))
+        .add_plugins(DefaultPlugins)
+        .add_plugins((
+            sky::SkyRenderPlugin,
+            materials::SceneMaterialPlugin,
+            sun_shafts::SunShaftsRenderPlugin,
+            fog::FogPlugin,
+        ));
     app.add_plugins(ProjectPlugin {
         project_dir: project_dir.to_path_buf(),
     });
@@ -158,12 +168,13 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
         .insert_resource(active_fog)
         .add_systems(PostUpdate, materials::sync)
         .add_systems(PostUpdate, sky::sync);
-    if app
-        .world_mut()
-        .query::<&PlatformCollider>()
-        .iter(app.world())
-        .next()
-        .is_some()
+    if app.world().contains_resource::<TerrainGround>()
+        || app
+            .world_mut()
+            .query::<&PlatformCollider>()
+            .iter(app.world())
+            .next()
+            .is_some()
         || app
             .world_mut()
             .query::<&ControlledCube>()

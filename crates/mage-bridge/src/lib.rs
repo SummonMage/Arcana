@@ -32,6 +32,7 @@
 //! assert!(session.validate().is_valid());
 //! ```
 
+use arcana_project::terrain::{TerrainEditRecipe, TerrainLayout, TerrainRef};
 use arcana_project::{
     validate_scene, AssetId, Component, Entity, EntityId, Manifest, ProjectId, Report, Scene,
     Version,
@@ -156,7 +157,7 @@ impl ToolResponse {
 ///
 /// Changes are serialized with an internally tagged `"type"` field using
 /// camelCase variant names (`"addEntity"`, `"setComponent"`,
-/// `"removeComponent"`, `"removeEntity"`).
+/// `"removeComponent"`, `"removeEntity"`, `"setTerrain"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Change {
@@ -187,6 +188,16 @@ pub enum Change {
         /// The id of the entity to remove.
         entity: EntityId,
     },
+    /// Set the singleton terrain to the output of a validated bake recipe.
+    SetTerrain {
+        layout: TerrainLayout,
+        recipe: TerrainEditRecipe,
+        origin: [f32; 3],
+    },
+    /// Remove the singleton terrain, leaving other scene entities unchanged.
+    RemoveTerrain,
+    /// Generate a model whose bytes are managed by the project host.
+    GenerateModel { asset_id: String, source: String },
 }
 
 /// A typed, reviewable change proposal made against a specific session revision.
@@ -205,6 +216,25 @@ pub struct ChangeProposal {
     pub base_revision: u64,
     /// The ordered changes to apply.
     pub changes: Vec<Change>,
+}
+
+impl ChangeProposal {
+    /// Terrain and content authoring must be explicitly approved.
+    pub fn requires_explicit_approval(&self) -> bool {
+        self.changes.iter().any(|change| match change {
+            Change::SetTerrain { .. } | Change::RemoveTerrain | Change::GenerateModel { .. } => {
+                true
+            }
+            Change::AddEntity { entity } => entity
+                .components
+                .iter()
+                .any(|component| component.kind == arcana_project::ContentModel::KIND),
+            Change::SetComponent { component, .. } => {
+                component.kind == arcana_project::ContentModel::KIND
+            }
+            _ => false,
+        })
+    }
 }
 
 impl ChangeProposal {
@@ -630,12 +660,54 @@ impl BridgeSession {
                     { "type": "setComponent", "entity": "entity id", "component": "component" },
                     { "type": "removeComponent", "entity": "entity id", "kind": "component kind" },
                     { "type": "removeEntity", "entity": "entity id" },
+                    {
+                        "type": "setTerrain",
+                        "layout": {
+                            "version": "u16",
+                            "cells_x": "u16",
+                            "cells_z": "u16",
+                            "chunk_cells": "u16",
+                            "spacing_mm": "u32",
+                        },
+                        "recipe": {
+                            "version": "u16",
+                            "source": "object tagged with kind: generated, heightmap, or baked",
+                            "operations": "ordered array of objects tagged with kind: sculpt, smooth, flatten, stamp, paint, mask, scatter, erode, spline, or sculpt_delta",
+                        },
+                        "origin": "[x, y, z] (three finite world coordinates in metres)",
+                        "example": {
+                            "type": "setTerrain",
+                            "layout": {
+                                "version": arcana_project::terrain::TERRAIN_VERSION,
+                                "cells_x": 32,
+                                "cells_z": 32,
+                                "chunk_cells": 16,
+                                "spacing_mm": 1000,
+                            },
+                            "recipe": {
+                                "version": arcana_project::terrain::TERRAIN_EDIT_VERSION,
+                                "source": {
+                                    "kind": "generated",
+                                    "recipe": {
+                                        "version": arcana_project::terrain::TERRAIN_VERSION,
+                                        "seed": 0,
+                                        "base_mm": 0,
+                                        "shape": { "kind": "flat" },
+                                    },
+                                },
+                                "operations": [],
+                            },
+                            "origin": [0.0, 0.0, 0.0],
+                        },
+                    },
                 ],
                 "rules": [
                     "addEntity: the entity id must not already exist in the scene",
                     "setComponent: the entity id must exist; an existing component of the same kind is replaced",
                     "removeComponent: the entity id and a component of the given kind on it must exist",
                     "removeEntity: the entity id must exist",
+                    "setTerrain: validates the typed layout and recipe, computes the baked terrain path, and requires explicit approval",
+                    "terrain is reserved; generic entity/component changes cannot edit Terrain or arcana-terrain",
                     "applying requires base_revision to equal the session revision, else the proposal is stale",
                 ],
             },
@@ -703,6 +775,23 @@ impl BridgeSession {
         &mut self,
         proposal: ChangeProposal,
     ) -> Result<ProposalPreview, BridgeError> {
+        if proposal
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::GenerateModel { .. }))
+        {
+            return Err(BridgeError::InvalidProposal {
+                reason: "model generation requires a project host".into(),
+            });
+        }
+        self.apply_project_proposal(proposal)
+    }
+
+    /// Commit a proposal after the project host has installed its generated assets.
+    pub fn apply_project_proposal(
+        &mut self,
+        proposal: ChangeProposal,
+    ) -> Result<ProposalPreview, BridgeError> {
         // Validate against the current state first: the changes are simulated
         // on a clone, so an invalid proposal leaves the session untouched.
         let after = self.candidate_scene(&proposal)?;
@@ -752,10 +841,21 @@ impl BridgeSession {
     /// Evaluate an ordered change batch against an immutable scene snapshot.
     /// The caller is responsible for revision checks and project validation.
     pub fn simulate_changes(scene: &Scene, changes: &[Change]) -> Result<Scene, BridgeError> {
+        const TERRAIN_KIND: &str = "Terrain";
+        const TERRAIN_ENTITY_ID: &str = "arcana-terrain";
+        let terrain_edit_error = || BridgeError::InvalidProposal {
+            reason: "terrain can only be edited through setTerrain".to_string(),
+        };
         let mut working = scene.clone();
         for change in changes {
             match change {
+                Change::GenerateModel { .. } => {}
                 Change::AddEntity { entity } => {
+                    if entity.id.0 == TERRAIN_ENTITY_ID
+                        || entity.components.iter().any(|c| c.kind == TERRAIN_KIND)
+                    {
+                        return Err(terrain_edit_error());
+                    }
                     if working.entities.iter().any(|e| e.id == entity.id) {
                         return Err(BridgeError::InvalidProposal {
                             reason: format!("entity '{}' already exists", entity.id.0),
@@ -764,6 +864,9 @@ impl BridgeSession {
                     working.entities.push(entity.clone());
                 }
                 Change::SetComponent { entity, component } => {
+                    if entity.0 == TERRAIN_ENTITY_ID || component.kind == TERRAIN_KIND {
+                        return Err(terrain_edit_error());
+                    }
                     let target = working
                         .entities
                         .iter_mut()
@@ -781,6 +884,9 @@ impl BridgeSession {
                     }
                 }
                 Change::RemoveComponent { entity, kind } => {
+                    if entity.0 == TERRAIN_ENTITY_ID || kind == TERRAIN_KIND {
+                        return Err(terrain_edit_error());
+                    }
                     let target = working
                         .entities
                         .iter_mut()
@@ -801,6 +907,9 @@ impl BridgeSession {
                     target.components.remove(index);
                 }
                 Change::RemoveEntity { entity } => {
+                    if entity.0 == TERRAIN_ENTITY_ID {
+                        return Err(terrain_edit_error());
+                    }
                     let index = working
                         .entities
                         .iter()
@@ -808,7 +917,37 @@ impl BridgeSession {
                         .ok_or_else(|| BridgeError::InvalidProposal {
                             reason: format!("entity '{}' not found", entity.0),
                         })?;
+                    if working.entities[index]
+                        .components
+                        .iter()
+                        .any(|c| c.kind == TERRAIN_KIND)
+                    {
+                        return Err(terrain_edit_error());
+                    }
                     working.entities.remove(index);
+                }
+                Change::SetTerrain {
+                    layout,
+                    recipe,
+                    origin,
+                } => {
+                    arcana_project::terrain_path(*layout, recipe)
+                        .and_then(|path| {
+                            working.set_terrain(Some(TerrainRef {
+                                path,
+                                origin: *origin,
+                            }))
+                        })
+                        .map_err(|err| BridgeError::InvalidProposal {
+                            reason: err.to_string(),
+                        })?;
+                }
+                Change::RemoveTerrain => {
+                    working
+                        .set_terrain(None)
+                        .map_err(|err| BridgeError::InvalidProposal {
+                            reason: err.to_string(),
+                        })?;
                 }
             }
         }
@@ -1253,6 +1392,189 @@ mod tests {
         assert_eq!(dispatched["revision"], session.revision());
         assert_eq!(dispatched["tools"], schema["tools"]);
         assert_eq!(dispatched["data_model"], schema["data_model"]);
+    }
+
+    fn terrain_change(session: &BridgeSession) -> serde_json::Value {
+        session.inspect_schema()["change_proposal"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["type"] == "setTerrain")
+            .expect("schema documents setTerrain")["example"]
+            .clone()
+    }
+
+    #[test]
+    fn terrain_proposal_previews_applies_and_undoes() {
+        let mut session = session_with_car();
+        let revision = session.revision();
+        let scene_before = session.current_scene_json();
+        let mut change_json = terrain_change(&session);
+        change_json["origin"] = json!([1.0, 2.0, 3.0]);
+        let change: Change = serde_json::from_value(change_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&change).unwrap(), change_json);
+
+        let Change::SetTerrain {
+            layout,
+            recipe,
+            origin,
+        } = &change
+        else {
+            panic!("expected typed terrain change");
+        };
+        let expected = TerrainRef {
+            path: arcana_project::terrain_path(*layout, recipe).unwrap(),
+            origin: *origin,
+        };
+        let proposal = ChangeProposal::new("terrain", revision, vec![change]);
+        assert!(proposal.requires_explicit_approval());
+        let preview = session.propose_change(proposal.clone()).unwrap();
+        assert_eq!(preview.added_entities, ["arcana-terrain"]);
+        assert!(preview.added_components.is_empty());
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(
+            session
+                .candidate_scene(&proposal)
+                .unwrap()
+                .terrain()
+                .unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(session.apply_proposal(proposal).unwrap(), preview);
+        assert_eq!(session.scene().unwrap().terrain().unwrap(), Some(expected));
+
+        // A second edit modifies the existing singleton; it does not add an entity.
+        change_json["recipe"]["source"]["recipe"]["base_mm"] = json!(1000);
+        let replacement = ChangeProposal::new(
+            "raise-terrain",
+            session.revision(),
+            vec![serde_json::from_value(change_json).unwrap()],
+        );
+        let preview = session.propose_change(replacement).unwrap();
+        assert!(preview.added_entities.is_empty());
+        assert_eq!(preview.modified_components, ["arcana-terrain.Terrain"]);
+
+        session.undo_last().unwrap();
+        assert_eq!(session.current_scene_json(), scene_before);
+    }
+
+    #[test]
+    fn terrain_proposal_rejects_malformed_fields_and_invalid_values() {
+        let mut session = session_with_car();
+        let change = terrain_change(&session);
+        let mut malformed = change.clone();
+        malformed["layout"]["cells_x"] = json!("32");
+        assert!(serde_json::from_value::<Change>(malformed).is_err());
+        let mut malformed = change.clone();
+        malformed["recipe"]["source"]["kind"] = json!("unknown");
+        assert!(serde_json::from_value::<Change>(malformed).is_err());
+        let mut malformed = change.clone();
+        malformed["origin"] = json!([0.0, 1.0]);
+        assert!(serde_json::from_value::<Change>(malformed).is_err());
+
+        let mut invalid_layout = change.clone();
+        invalid_layout["layout"]["spacing_mm"] = json!(0);
+        let mut invalid_recipe = change.clone();
+        invalid_recipe["recipe"]["source"]["recipe"]["base_mm"] = json!(i32::MAX);
+        let mut invalid_origin: Change = serde_json::from_value(change).unwrap();
+        if let Change::SetTerrain { origin, .. } = &mut invalid_origin {
+            origin[1] = f32::NAN;
+        }
+
+        let revision = session.revision();
+        let scene_before = session.current_scene_json();
+        for change in [
+            serde_json::from_value(invalid_layout).unwrap(),
+            serde_json::from_value(invalid_recipe).unwrap(),
+            invalid_origin,
+        ] {
+            let proposal = ChangeProposal::new("invalid-terrain", revision, vec![change]);
+            assert!(matches!(
+                session.propose_change(proposal.clone()),
+                Err(BridgeError::InvalidProposal { .. })
+            ));
+            assert!(matches!(
+                session.apply_proposal(proposal),
+                Err(BridgeError::InvalidProposal { .. })
+            ));
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert_eq!(session.undo_depth(), 0);
+    }
+
+    #[test]
+    fn generic_changes_cannot_edit_or_remove_terrain() {
+        let mut session = session_with_car();
+        // Imported scenes may use an entity ID other than the canonical slot.
+        session
+            .try_apply(&ToolRequest::new(
+                TOOL_ADD_ENTITY,
+                json!({
+                    "id": "imported-terrain",
+                    "components": [{
+                        "kind": "Terrain",
+                        "data": { "path": "terrain/old.json", "origin": [0.0, 0.0, 0.0] }
+                    }],
+                }),
+            ))
+            .unwrap();
+        let revision = session.revision();
+        let scene_before = session.current_scene_json();
+        let terrain = Component {
+            kind: "Terrain".to_string(),
+            data: json!({}),
+        };
+        let ordinary = Component {
+            kind: "Transform".to_string(),
+            data: json!({}),
+        };
+        let reserved = EntityId("arcana-terrain".to_string());
+        let imported = EntityId("imported-terrain".to_string());
+        for change in [
+            Change::AddEntity {
+                entity: Entity {
+                    id: EntityId("new-terrain".to_string()),
+                    prefab: None,
+                    components: vec![terrain.clone()],
+                },
+            },
+            Change::AddEntity {
+                entity: Entity {
+                    id: reserved.clone(),
+                    prefab: None,
+                    components: vec![],
+                },
+            },
+            Change::SetComponent {
+                entity: EntityId("car-1".to_string()),
+                component: terrain,
+            },
+            Change::SetComponent {
+                entity: reserved.clone(),
+                component: ordinary,
+            },
+            Change::RemoveComponent {
+                entity: imported.clone(),
+                kind: "Terrain".to_string(),
+            },
+            Change::RemoveComponent {
+                entity: reserved.clone(),
+                kind: "Transform".to_string(),
+            },
+            Change::RemoveEntity { entity: imported },
+            Change::RemoveEntity { entity: reserved },
+        ] {
+            let proposal = ChangeProposal::new("terrain-bypass", revision, vec![change]);
+            assert!(matches!(
+                session.apply_proposal(proposal),
+                Err(BridgeError::InvalidProposal { reason }) if reason.contains("setTerrain")
+            ));
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.current_scene_json(), scene_before);
+        assert!(!ChangeProposal::new("ordinary", revision, vec![]).requires_explicit_approval());
     }
 
     #[test]

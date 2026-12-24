@@ -10,6 +10,7 @@ sky = ["bevy/bevy_render", "bevy/bevy_core_pipeline", "dep:wgpu"]
 
 [dependencies]
 arcana-project = { workspace = true, features = ["bevy"] }
+arcana-terrain = { path = "../terrain" }
 bevy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

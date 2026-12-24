@@ -1,0 +1,1786 @@
+//! Workspace state and UI for models that have not been placed in the scene.
+#![allow(deprecated)] // Match the scene editor's Interaction-based controls.
+
+use super::{
+    chat, composer, model_preview, model_refine, modeling_gpu, reference_images, trellis_generate,
+};
+use super::{Action, Editor, StudioSession};
+use bevy::{input::keyboard::KeyboardInput, prelude::*};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{mpsc, Mutex},
+};
+use trellis_generate::Resolution;
+
+pub(super) const RAIL_WIDTH: f32 = 64.0;
+const MAX_TABS: usize = 24;
+const MAX_TURNS: usize = 24;
+const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Component)]
+pub(super) enum Command {
+    Open(bool),
+    New,
+    Select(usize),
+    Close(usize),
+    ConfirmClose(bool),
+    CancelClose,
+    Reopen,
+    Attach,
+    Import,
+    Budget,
+    SetBudget(u32),
+    SetResolution(Resolution),
+    Generate,
+    Prompt,
+    Send,
+    Cancel,
+    Add,
+}
+
+#[derive(Default)]
+pub(super) struct Tab {
+    number: u64,
+    pub(super) model: Option<PathBuf>,
+    reference: Option<reference_images::ReferenceImage>,
+    saved_reference: Option<String>,
+    history: Vec<(String, String)>,
+    draft: composer::Composer,
+    job: Option<model_refine::Job>,
+    status: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct SavedTab {
+    #[serde(default)]
+    number: u64,
+    model: Option<String>,
+    history: Vec<(String, String)>,
+    #[serde(default)]
+    draft: String,
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+impl SavedTab {
+    fn capture(tab: &Tab) -> Self {
+        Self {
+            number: tab.number,
+            model: tab
+                .model
+                .as_ref()
+                .and_then(|path| path.file_name()?.to_str().map(str::to_owned)),
+            history: tab.history.clone(),
+            draft: tab.draft.text().to_owned(),
+            reference: tab.saved_reference.clone(),
+        }
+    }
+
+    fn restore(self, root: &Path) -> Tab {
+        let asset = |name: &str, extension: &str| {
+            let path = Path::new(name);
+            (path.file_name() == Some(path.as_os_str())
+                && path.extension().is_some_and(|ext| ext == extension))
+            .then(|| root.join("generated").join(path))
+        };
+        Tab {
+            number: self.number,
+            model: self.model.and_then(|name| asset(&name, "glb")),
+            reference: self
+                .reference
+                .as_deref()
+                .and_then(|name| asset(name, "png"))
+                .and_then(|path| reference_images::ReferenceImage::load(&path).ok()),
+            saved_reference: self.reference,
+            history: self
+                .history
+                .into_iter()
+                .rev()
+                .take(MAX_TURNS)
+                .rev()
+                .collect(),
+            draft: composer::Composer::from(self.draft.as_str()),
+            ..default()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Archive {
+    tabs: Vec<SavedTab>,
+    active: usize,
+    budget: u32,
+    #[serde(default)]
+    resolution: Resolution,
+    #[serde(default)]
+    closed: Vec<SavedTab>,
+    #[serde(default)]
+    next_number: u64,
+}
+
+struct Generation {
+    tab: usize,
+    job: trellis_generate::Job,
+}
+
+enum Picked {
+    Reference(reference_images::ReferenceImage),
+    Model(PathBuf),
+}
+
+type PickResult = Result<Option<Picked>, String>;
+
+pub(super) struct Workspace {
+    pub(super) open: bool,
+    root: Option<PathBuf>,
+    tabs: Vec<Tab>,
+    closed: Vec<SavedTab>,
+    next_number: u64,
+    closing: Option<usize>,
+    close_error: String,
+    active: usize,
+    budget_preference: u32,
+    budget_limit: modeling_gpu::BudgetLimit,
+    resolution: Resolution,
+    dropdown: bool,
+    focus: bool,
+    generation: Option<Generation>,
+    picker: Option<(usize, Mutex<mpsc::Receiver<PickResult>>)>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            open: false,
+            root: None,
+            tabs: vec![Tab {
+                number: 1,
+                ..default()
+            }],
+            closed: Vec::new(),
+            next_number: 2,
+            closing: None,
+            close_error: String::new(),
+            active: 0,
+            budget_preference: 1,
+            budget_limit: modeling_gpu::BudgetLimit::default(),
+            resolution: Resolution::default(),
+            dropdown: false,
+            focus: false,
+            generation: None,
+            picker: None,
+        }
+    }
+}
+
+impl Workspace {
+    fn new_tab(&mut self) -> Tab {
+        let number = self.next_number;
+        self.next_number = number.saturating_add(1);
+        Tab {
+            number,
+            ..default()
+        }
+    }
+
+    fn request_close(&mut self, index: usize) -> Result<(), String> {
+        let Some(tab) = self.tabs.get(index) else {
+            return Ok(());
+        };
+        if self.busy(index) {
+            return Err("Wait for this tab's current operation before closing it.".into());
+        }
+        self.focus = false;
+        self.dropdown = false;
+        if tab.model.is_some()
+            || tab.reference.is_some()
+            || !tab.history.is_empty()
+            || !tab.draft.text().is_empty()
+        {
+            self.closing = Some(index);
+            self.close_error.clear();
+            Ok(())
+        } else {
+            self.close_tab(index, false)
+        }
+    }
+
+    fn close_tab(&mut self, index: usize, keep: bool) -> Result<(), String> {
+        if self.busy(index) {
+            return Err("Wait for this tab's current operation before closing it.".into());
+        }
+        let mut snapshot = SavedTab::capture(&self.tabs[index]);
+        if keep {
+            if self.closed.len() >= MAX_TABS {
+                return Err("Reopen a saved tab before saving another.".into());
+            }
+            let root = self
+                .root
+                .as_ref()
+                .ok_or("Save the project before saving a tab.")?;
+            if let (None, Some(reference)) = (&snapshot.reference, &self.tabs[index].reference) {
+                let dir = root.join("generated");
+                std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+                let path = reference.write_to(&dir, rand::random::<u32>() as usize)?;
+                snapshot.reference = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned);
+                self.tabs[index]
+                    .saved_reference
+                    .clone_from(&snapshot.reference);
+            }
+            self.closed.push(snapshot);
+        }
+        let removed = self.tabs.remove(index);
+        let active = self.active;
+        let replacement = self.tabs.is_empty();
+        if replacement {
+            let empty = self.new_tab();
+            self.tabs.push(empty);
+        }
+        self.active = if active > index {
+            active - 1
+        } else {
+            active.min(self.tabs.len() - 1)
+        };
+        if let Err(err) = self.save() {
+            if replacement {
+                self.tabs.clear();
+            }
+            self.tabs.insert(index, removed);
+            self.active = active;
+            if keep {
+                self.closed.pop();
+            }
+            return Err(err);
+        }
+        if let Some(generation) = &mut self.generation {
+            generation.tab -= usize::from(generation.tab > index);
+        }
+        if let Some((owner, _)) = &mut self.picker {
+            *owner -= usize::from(*owner > index);
+        }
+        self.closing = None;
+        self.close_error.clear();
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> Result<(), String> {
+        if self.tabs.len() == MAX_TABS {
+            return Err(format!("This project already has {MAX_TABS} model tabs."));
+        }
+        let Some(saved) = self.closed.pop() else {
+            return Ok(());
+        };
+        let Some(root) = &self.root else {
+            self.closed.push(saved);
+            return Err("Save the project before reopening a tab.".into());
+        };
+        let active = self.active;
+        self.active = self.tabs.len();
+        self.tabs.push(saved.clone().restore(root));
+        if let Err(err) = self.save() {
+            self.active = active;
+            self.tabs.pop();
+            self.closed.push(saved);
+            return Err(err);
+        }
+        self.focus = false;
+        self.dropdown = false;
+        Ok(())
+    }
+
+    fn budget(&self) -> u32 {
+        self.budget_preference.min(self.budget_limit.max_gib())
+    }
+
+    pub(super) fn active(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn active_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn archive_path(root: &Path) -> PathBuf {
+        root.join("generated/modeling.json")
+    }
+
+    fn check_project(&mut self, session: &StudioSession) {
+        let root = session.project_root();
+        if root == self.root.as_deref() {
+            return;
+        }
+        let mut next = Self {
+            open: self.open,
+            root: root.map(Path::to_owned),
+            budget_limit: self.budget_limit,
+            ..default()
+        };
+        if let Some(root) = root {
+            let path = Self::archive_path(root);
+            if let Ok(file) = std::fs::File::open(path) {
+                use std::io::Read;
+                let result = serde_json::from_reader::<_, Archive>(file.take(MAX_ARCHIVE + 1));
+                match result {
+                    Ok(saved) if !saved.tabs.is_empty() && saved.tabs.len() <= MAX_TABS => {
+                        next.tabs = saved
+                            .tabs
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, mut tab)| {
+                                if tab.number == 0 {
+                                    tab.number = index as u64 + 1;
+                                }
+                                tab.restore(root)
+                            })
+                            .collect();
+                        next.closed = saved
+                            .closed
+                            .into_iter()
+                            .rev()
+                            .take(MAX_TABS)
+                            .rev()
+                            .collect();
+                        next.next_number = next
+                            .tabs
+                            .iter()
+                            .map(|tab| tab.number)
+                            .chain(next.closed.iter().map(|tab| tab.number))
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                            .max(saved.next_number);
+                        next.active = saved.active.min(next.tabs.len() - 1);
+                        next.budget_preference = saved.budget;
+                        next.resolution = saved.resolution;
+                    }
+                    _ => next.active_mut().status = "Could not load saved model tabs.".into(),
+                }
+            }
+        }
+        *self = next;
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let dir = root.join("generated");
+        let saved = Archive {
+            tabs: self.tabs.iter().map(SavedTab::capture).collect(),
+            active: self.active,
+            budget: self.budget_preference,
+            resolution: self.resolution,
+            closed: self.closed.clone(),
+            next_number: self.next_number,
+        };
+        let bytes = serde_json::to_vec(&saved).map_err(|err| err.to_string())?;
+        if bytes.len() as u64 > MAX_ARCHIVE {
+            return Err("Model chat archive exceeds 8 MiB.".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|err| err.to_string())?;
+        file.write_all(&bytes).map_err(|err| err.to_string())?;
+        file.persist(Self::archive_path(root))
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn save_or_status(&mut self) {
+        if let Err(err) = self.save() {
+            self.active_mut().status = format!("Could not save model tabs: {err}");
+        }
+    }
+
+    fn push(tab: &mut Tab, role: &str, text: String) {
+        tab.history
+            .push((role.into(), text.chars().take(4000).collect()));
+        if tab.history.len() > MAX_TURNS {
+            tab.history.drain(..tab.history.len() - MAX_TURNS);
+        }
+    }
+
+    fn send(&mut self) -> Result<(), String> {
+        if self.busy(self.active) {
+            return Err("Wait for this model's current job.".into());
+        }
+        let output_dir = self.root.as_ref().map(|root| root.join("generated"));
+        let tab = self.active_mut();
+        let request: String = tab.draft.text().trim().chars().take(4000).collect();
+        if request.is_empty() {
+            return Ok(());
+        }
+        let job = match &tab.model {
+            Some(path) => {
+                model_refine::Job::start(path.clone(), tab.history.clone(), request.clone())
+            }
+            None => model_refine::Job::start_empty(
+                output_dir.ok_or("Save the project before creating a model.")?,
+                tab.history.clone(),
+                request.clone(),
+            ),
+        }?;
+        Self::push(tab, "user", request);
+        tab.draft = default();
+        tab.job = Some(job);
+        tab.status = "MAGE is working on this model…".into();
+        self.save_or_status();
+        Ok(())
+    }
+
+    fn busy(&self, index: usize) -> bool {
+        self.tabs[index].job.is_some()
+            || self.generation.as_ref().is_some_and(|job| job.tab == index)
+            || self.picker.as_ref().is_some_and(|(tab, _)| *tab == index)
+    }
+
+    fn pick(&mut self, model: bool) -> Result<(), String> {
+        if self.picker.is_some() || self.busy(self.active) {
+            return Err("Wait for the current model operation.".into());
+        }
+        let root = self.root.clone().ok_or("Save the project first.")?;
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("arcana-model-file".into())
+            .spawn(move || {
+                let _ = send.send(pick_file(&root, model));
+            })
+            .map_err(|err| err.to_string())?;
+        self.picker = Some((self.active, Mutex::new(receive)));
+        Ok(())
+    }
+
+    fn generate(&mut self) -> Result<(), String> {
+        if self.generation.is_some() || self.busy(self.active) {
+            return Err("Wait for the current model operation.".into());
+        }
+        if self.active().model.is_some() {
+            return Err("Use + New to generate a separate model.".into());
+        }
+        let root = self
+            .root
+            .as_ref()
+            .ok_or("Save the project before generating a model.")?;
+        let image = self
+            .active()
+            .reference
+            .clone()
+            .ok_or("Attach a transparent reference PNG first.")?;
+        let job = trellis_generate::start(
+            root,
+            image,
+            trellis_generate::Budget::gib(self.budget()),
+            self.resolution,
+        )?;
+        self.generation = Some(Generation {
+            tab: self.active,
+            job,
+        });
+        Ok(())
+    }
+}
+
+fn pick_file(root: &Path, model: bool) -> PickResult {
+    if !model {
+        return reference_images::pick_files()?
+            .first()
+            .map(|path| reference_images::ReferenceImage::load(path).map(Picked::Reference))
+            .transpose();
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Open model GLB")
+        .add_filter("GLB model", &["glb"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+    let asset = arcana_content::import_local(arcana_content::ContentFormat::Glb, &path)
+        .map_err(|err| err.to_string())?;
+    let dir = root.join("generated");
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let mut file = tempfile::Builder::new()
+        .prefix("model-import-")
+        .suffix(".glb")
+        .tempfile_in(dir)
+        .map_err(|err| err.to_string())?;
+    file.write_all(&asset.bytes)
+        .map_err(|err| err.to_string())?;
+    let (_, path) = file.keep().map_err(|err| err.to_string())?;
+    Ok(Some(Picked::Model(path)))
+}
+
+fn add_to_scene(
+    workspace: &Workspace,
+    session: &mut StudioSession,
+) -> Result<arcana_project::EntityId, String> {
+    let path = workspace
+        .active()
+        .model
+        .as_ref()
+        .ok_or("Generate or open a model first.")?;
+    let name = format!(
+        "model-{}-{:016x}",
+        workspace.active + 1,
+        rand::random::<u64>()
+    );
+    session
+        .import_local_content(path, &name, arcana_content::AssetRights::Unverified)
+        .map_err(|err| err.to_string())?;
+    let proposal = session
+        .propose_local_placement(&name, &name, [0.0; 3])
+        .map_err(|err| err.to_string())?;
+    session
+        .apply(proposal, super::EditSource::Manual)
+        .map_err(|err| err.to_string())?;
+    Ok(arcana_project::EntityId(name))
+}
+
+pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut StudioSession) {
+    let workspace = &mut editor.modeling;
+    workspace.check_project(session);
+    if let Command::Open(open) = command {
+        workspace.open = open;
+        if open {
+            workspace.budget_limit = modeling_gpu::detected_limit();
+        }
+        workspace.focus = false;
+        workspace.dropdown = false;
+        chat::dismiss(editor);
+        return;
+    }
+    if !workspace.open {
+        return;
+    }
+    if workspace.closing.is_some()
+        && !matches!(command, Command::ConfirmClose(_) | Command::CancelClose)
+    {
+        return;
+    }
+    let result = match command {
+        Command::Open(_) => unreachable!(),
+        Command::New if workspace.tabs.len() < MAX_TABS => {
+            workspace.active = workspace.tabs.len();
+            let tab = workspace.new_tab();
+            workspace.tabs.push(tab);
+            workspace.focus = false;
+            workspace.dropdown = false;
+            workspace.save_or_status();
+            Ok(())
+        }
+        Command::New => Err(format!("This project already has {MAX_TABS} model tabs.")),
+        Command::Close(index) => workspace.request_close(index),
+        Command::ConfirmClose(keep) => {
+            if let Some(index) = workspace.closing {
+                if let Err(err) = workspace.close_tab(index, keep) {
+                    workspace.close_error = err;
+                }
+            }
+            Ok(())
+        }
+        Command::CancelClose => {
+            workspace.closing = None;
+            workspace.close_error.clear();
+            Ok(())
+        }
+        Command::Reopen => workspace.reopen(),
+        Command::Select(index) => {
+            if index < workspace.tabs.len() {
+                workspace.active = index;
+                workspace.focus = false;
+                workspace.dropdown = false;
+                workspace.save_or_status();
+            }
+            Ok(())
+        }
+        Command::Attach => workspace.pick(false),
+        Command::Import if workspace.active().model.is_none() => workspace.pick(true),
+        Command::Import => Err("Use + New to open a separate model.".into()),
+        Command::Budget => {
+            workspace.dropdown = !workspace.dropdown;
+            workspace.focus = false;
+            Ok(())
+        }
+        Command::SetBudget(budget) => {
+            workspace.budget_preference = budget.min(workspace.budget_limit.max_gib());
+            workspace.dropdown = false;
+            workspace.save_or_status();
+            Ok(())
+        }
+        Command::SetResolution(resolution) => {
+            workspace.resolution = resolution;
+            workspace.focus = false;
+            workspace.save_or_status();
+            Ok(())
+        }
+        Command::Generate => workspace.generate(),
+        Command::Prompt => {
+            workspace.focus = true;
+            Ok(())
+        }
+        Command::Send => workspace.send(),
+        Command::Cancel => {
+            let index = workspace.active;
+            if let Some(job) = workspace.generation.as_mut().filter(|job| job.tab == index) {
+                job.job.cancel();
+            } else if workspace.active_mut().job.take().is_some() {
+                workspace.active_mut().status =
+                    "Refinement cancelled. The prior model is unchanged.".into();
+            }
+            Ok(())
+        }
+        Command::Add if workspace.busy(workspace.active) => {
+            Err("Wait for this model's current job before adding it.".into())
+        }
+        Command::Add => add_to_scene(workspace, session).map(|id| {
+            editor.status = format!(
+                "Added {} to the scene. Save to keep the scene change.",
+                id.0
+            );
+            editor.selected = Some(id);
+            editor.camera_request = Some(super::CameraRequest::Frame);
+            workspace.open = false;
+            workspace.focus = false;
+            workspace.dropdown = false;
+        }),
+    };
+    if let Err(err) = result {
+        workspace.active_mut().status = err;
+    }
+}
+
+pub(super) fn keyboard(
+    editor: &mut Editor,
+    event: &KeyboardInput,
+    control: bool,
+    shift: bool,
+    clipboard: &mut composer::Clipboard,
+) {
+    use bevy::input::keyboard::Key;
+    let workspace = &mut editor.modeling;
+    if event.key_code == KeyCode::Escape {
+        workspace.closing = None;
+        workspace.close_error.clear();
+        workspace.dropdown = false;
+        workspace.focus = false;
+    }
+    if !workspace.focus {
+        return;
+    }
+    let draft = &mut workspace.active_mut().draft;
+    match event.key_code {
+        KeyCode::Enter | KeyCode::NumpadEnter if !control && !shift && !event.repeat => {
+            if let Err(err) = workspace.send() {
+                workspace.active_mut().status = err;
+            }
+        }
+        KeyCode::KeyA if control => draft.select_all(),
+        KeyCode::KeyV if control && !event.repeat => {
+            if let Some(text) = clipboard.paste() {
+                draft.insert(&text);
+            }
+        }
+        KeyCode::KeyC if control && !event.repeat => {
+            if let Some(text) = draft.selected_text() {
+                clipboard.copy(text);
+            }
+        }
+        KeyCode::ArrowLeft => draft.horizontal(false, control, shift),
+        KeyCode::ArrowRight => draft.horizontal(true, control, shift),
+        KeyCode::Backspace => draft.delete(false),
+        KeyCode::Delete => draft.delete(true),
+        _ if !control => match &event.logical_key {
+            Key::Character(text) => {
+                draft.insert(text);
+            }
+            Key::Space => {
+                draft.insert(" ");
+            }
+            Key::Enter if shift => {
+                draft.insert("\n");
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+pub(super) fn insert(editor: &mut Editor, text: &str) {
+    if editor.modeling.focus {
+        editor.modeling.active_mut().draft.insert(text);
+    }
+}
+
+pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
+    let state = &mut editor.modeling;
+    state.check_project(&session);
+    let mut dirty = false;
+    if let Some(generation) = &mut state.generation {
+        if let Some(result) = generation.job.poll() {
+            let tab = &mut state.tabs[generation.tab];
+            match result {
+                Ok(result) => {
+                    tab.model = Some(result.path);
+                    tab.status = format!("Model generated at {}.", result.resolution);
+                    dirty = true;
+                }
+                Err(err) => tab.status = err,
+            }
+            state.generation = None;
+        }
+    }
+    if let Some((index, receiver)) = &mut state.picker {
+        let result = match receiver
+            .get_mut()
+            .expect("model picker receiver poisoned")
+            .try_recv()
+        {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("File picker stopped.".into())),
+        };
+        if let Some(result) = result {
+            let tab = &mut state.tabs[*index];
+            match result {
+                Ok(Some(Picked::Reference(reference))) => {
+                    tab.reference = Some(reference);
+                    tab.saved_reference = None;
+                    tab.status.clear();
+                }
+                Ok(Some(Picked::Model(path))) => {
+                    tab.model = Some(path);
+                    tab.status = "Model opened.".into();
+                    dirty = true;
+                }
+                Ok(None) => {}
+                Err(err) => tab.status = err,
+            }
+            state.picker = None;
+        }
+    }
+    for tab in &mut state.tabs {
+        if let Some(result) = tab.job.as_mut().and_then(model_refine::Job::poll) {
+            tab.job = None;
+            match result {
+                Ok((reply, model)) => {
+                    if let Some(model) = model {
+                        tab.status = if tab.model.is_some() {
+                            "New revision ready."
+                        } else {
+                            "Model created."
+                        }
+                        .into();
+                        tab.model = Some(model);
+                    } else {
+                        tab.status.clear();
+                    }
+                    Workspace::push(tab, "assistant", reply);
+                }
+                Err(err) => {
+                    tab.status = err.clone();
+                    Workspace::push(tab, "assistant", format!("No changes applied: {err}"));
+                }
+            }
+            dirty = true;
+        }
+    }
+    if dirty {
+        state.save_or_status();
+    }
+}
+
+#[derive(Component)]
+pub(super) struct SceneWorkspace;
+#[derive(Component)]
+pub(super) struct ModelWorkspace;
+#[derive(Component)]
+pub(super) struct Tabs;
+#[derive(Component)]
+pub(super) struct ClosePrompt;
+#[derive(Component)]
+pub(super) struct BudgetChoices;
+#[derive(Component)]
+pub(super) struct Messages;
+#[derive(Component)]
+pub(super) struct ScrollMessages;
+#[derive(Component)]
+pub(super) struct ScrollTools;
+#[derive(Component)]
+pub(super) struct Rail(bool);
+#[derive(Component)]
+pub(super) enum Label {
+    Budget,
+    Resolution,
+    Reference,
+    Status,
+    Prompt,
+}
+
+pub(super) struct Icons {
+    scene: Handle<Image>,
+    model: Handle<Image>,
+    memory: Handle<Image>,
+    chevron: Handle<Image>,
+}
+
+impl Icons {
+    pub(super) fn new(images: &mut Assets<Image>) -> Self {
+        let mut draw = |lines| images.add(icon_image(lines));
+        Self {
+            scene: draw(&[
+                &[(2., 3.), (22., 3.), (22., 21.), (2., 21.), (2., 3.)],
+                &[(2., 16.), (8., 10.), (13., 15.), (16., 12.), (22., 18.)],
+                &[(16., 7.), (18., 7.)],
+            ]),
+            model: draw(&[
+                &[
+                    (12., 2.),
+                    (21., 7.),
+                    (21., 17.),
+                    (12., 22.),
+                    (3., 17.),
+                    (3., 7.),
+                    (12., 2.),
+                ],
+                &[(3., 7.), (12., 12.), (21., 7.)],
+                &[(12., 12.), (12., 22.)],
+            ]),
+            memory: draw(&[
+                &[(4., 5.), (20., 5.), (20., 17.), (4., 17.), (4., 5.)],
+                &[(8., 9.), (11., 9.), (11., 13.), (8., 13.), (8., 9.)],
+                &[(14., 9.), (17., 9.), (17., 13.), (14., 13.), (14., 9.)],
+                &[(8., 17.), (8., 20.), (17., 20.), (17., 17.)],
+            ]),
+            chevron: draw(&[&[(5., 9.), (12., 16.), (19., 9.)]]),
+        }
+    }
+}
+
+fn icon_image(lines: &[&[(f32, f32)]]) -> Image {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+    let mut pixmap = Pixmap::new(48, 48).expect("valid icon extent");
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let stroke = Stroke {
+        width: 1.7,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..default()
+    };
+    for line in lines {
+        let Some((&(x, y), points)) = line.split_first() else {
+            continue;
+        };
+        let mut path = PathBuilder::new();
+        path.move_to(x, y);
+        for &(x, y) in points {
+            path.line_to(x, y);
+        }
+        if let Some(path) = path.finish() {
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &stroke,
+                Transform::from_scale(2.0, 2.0),
+                None,
+            );
+        }
+    }
+    let mut pixels = pixmap.take();
+    // tiny-skia returns premultiplied white, whereas Bevy UI expects straight alpha.
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[..3].fill(255);
+    }
+    Image::new(
+        Extent3d {
+            width: 48,
+            height: 48,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    )
+}
+
+fn icon(parent: &mut ChildSpawnerCommands, handle: &Handle<Image>, size: f32, tint: Color) {
+    parent.spawn((
+        ImageNode::new(handle.clone()).with_color(tint),
+        Node {
+            width: Val::Px(size),
+            height: Val::Px(size),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        bevy::ui::FocusPolicy::Pass,
+    ));
+}
+
+pub(super) fn rail(parent: &mut ChildSpawnerCommands, style: &chat::Style, icons: &Icons) {
+    parent
+        .spawn((
+            Node {
+                width: Val::Px(RAIL_WIDTH),
+                flex_shrink: 0.0,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(10.0),
+                padding: UiRect::vertical(Val::Px(12.0)),
+                ..default()
+            },
+            BackgroundColor(style.raised()),
+        ))
+        .with_children(|rail| {
+            for (model, glyph, label) in [
+                (false, &icons.scene, "Scene"),
+                (true, &icons.model, "Model"),
+            ] {
+                rail.spawn((
+                    Rail(model),
+                    Interaction::None,
+                    bevy::ui::FocusPolicy::Block,
+                    Action::Model(Command::Open(model)),
+                    BackgroundColor(style.canvas()),
+                    Node {
+                        width: Val::Px(51.0),
+                        height: Val::Px(51.0),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        flex_direction: FlexDirection::Column,
+                        border_radius: BorderRadius::all(Val::Px(12.0)),
+                        ..default()
+                    },
+                ))
+                .with_children(|button| {
+                    icon(button, glyph, 23.0, chat::color(style.palette.primary));
+                    button.spawn(style.body(label, 11.0));
+                });
+            }
+        });
+}
+
+fn button(
+    parent: &mut ChildSpawnerCommands,
+    style: &chat::Style,
+    text: &str,
+    command: Command,
+    kind: chat::ButtonStyle,
+) {
+    style.button(parent, text, Action::Model(command), kind);
+}
+
+fn column() -> Node {
+    Node {
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(10.0),
+        min_width: Val::ZERO,
+        ..default()
+    }
+}
+
+#[derive(Component)]
+pub(super) struct ModelInspector;
+
+#[derive(Component)]
+pub(super) struct ModelDivider;
+
+pub(super) fn build(
+    parent: &mut ChildSpawnerCommands,
+    style: &chat::Style,
+    icons: &Icons,
+    limit: modeling_gpu::BudgetLimit,
+) {
+    use chat::ButtonStyle::{Accent, Secondary};
+    parent
+        .spawn((
+            ModelWorkspace,
+            Node {
+                display: Display::None,
+                flex_grow: 1.0,
+                flex_basis: Val::ZERO,
+                min_height: Val::ZERO,
+                min_width: Val::ZERO,
+                ..default()
+            },
+        ))
+        .with_children(|page| {
+            page.spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: Val::ZERO,
+                min_width: Val::ZERO,
+                ..default()
+            })
+            .with_children(|view| {
+                model_preview::build(view, style);
+                view.spawn(Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::ZERO,
+                    left: Val::ZERO,
+                    right: Val::ZERO,
+                    padding: UiRect::horizontal(Val::Px(6.0)),
+                    overflow: Overflow::scroll_x(),
+                    ..super::row()
+                })
+                .insert((
+                    Tabs,
+                    BackgroundColor(style.surface()),
+                    super::viewport::PointerOverlay,
+                    bevy::ui::RelativeCursorPosition::default(),
+                ));
+                composer(view, style);
+                view.spawn((
+                    ClosePrompt,
+                    ZIndex(10),
+                    super::viewport::PointerOverlay,
+                    bevy::ui::RelativeCursorPosition::default(),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::ZERO,
+                        right: Val::ZERO,
+                        top: Val::ZERO,
+                        bottom: Val::ZERO,
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        display: Display::None,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.60)),
+                ));
+            });
+            page.spawn((
+                ModelDivider,
+                super::InspectorDivider,
+                bevy::ui::RelativeCursorPosition::default(),
+                Node {
+                    width: Val::Px(super::DIVIDER_WIDTH),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(style.raised()),
+            ));
+            let (mut node, fill) = super::panel(280.0, style);
+            node.overflow = Overflow::scroll_y();
+            page.spawn((
+                ModelInspector,
+                ScrollTools,
+                ScrollPosition::default(),
+                bevy::ui::RelativeCursorPosition::default(),
+                node,
+                fill,
+            ))
+            .with_children(|tools| {
+                tools.spawn(style.heading("Modeling", 17.0));
+                tools.spawn(style.quiet("TRELLIS.2 · Image to model", 12.0));
+                tools.spawn(super::row()).with_children(|row| {
+                    button(row, style, "Attach reference", Command::Attach, Secondary);
+                    button(row, style, "Generate GLB", Command::Generate, Accent);
+                });
+                tools.spawn((Label::Status, style.body("", 13.0)));
+                tools.spawn((Label::Reference, style.quiet("", 13.0)));
+                tools.spawn((Label::Resolution, style.quiet("Resolution · 512", 12.0)));
+                tools.spawn(super::row()).with_children(|row| {
+                    for resolution in Resolution::ALL {
+                        button(
+                            row,
+                            style,
+                            resolution.label(),
+                            Command::SetResolution(resolution),
+                            Secondary,
+                        );
+                    }
+                });
+                budget_control(tools, style, icons, limit);
+                tools.spawn(style.quiet("Model actions", 12.0));
+                tools.spawn(super::row()).with_children(|row| {
+                    button(row, style, "Open GLB", Command::Import, Secondary);
+                    button(row, style, "Add to scene", Command::Add, Secondary);
+                    button(row, style, "Cancel job", Command::Cancel, Secondary);
+                });
+            });
+        });
+}
+
+fn budget_control(
+    parent: &mut ChildSpawnerCommands,
+    style: &chat::Style,
+    icons: &Icons,
+    limit: modeling_gpu::BudgetLimit,
+) {
+    let kind = chat::ButtonStyle::Secondary;
+    parent
+        .spawn((
+            Interaction::None,
+            bevy::ui::FocusPolicy::Block,
+            Action::Model(Command::Budget),
+            kind,
+            Node {
+                min_height: Val::Px(32.0),
+                padding: UiRect::axes(Val::Px(9.0), Val::Px(5.0)),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(7.0),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BorderColor::all(chat::color(style.palette.border)),
+            BackgroundColor(style.button_color(kind, Interaction::None)),
+        ))
+        .with_children(|budget| {
+            let tint = chat::color(style.palette.primary);
+            icon(budget, &icons.memory, 18.0, tint);
+            budget.spawn(style.body("VRAM budget", 13.0));
+            budget.spawn(Node {
+                flex_grow: 1.0,
+                ..default()
+            });
+            budget.spawn((Label::Budget, style.body("", 13.0)));
+            icon(budget, &icons.chevron, 15.0, tint);
+        });
+    parent
+        .spawn((
+            BudgetChoices,
+            Node {
+                display: Display::None,
+                ..super::row()
+            },
+        ))
+        .with_children(|choices| {
+            for gib in 0..=limit.max_gib() {
+                button(
+                    choices,
+                    style,
+                    &trellis_generate::Budget::gib(gib).label(),
+                    Command::SetBudget(gib),
+                    kind,
+                );
+            }
+        });
+    let note = limit
+        .unavailable_reason()
+        .unwrap_or("Leaves 2 GB of dedicated VRAM for the system.");
+    parent.spawn(style.quiet(note, 12.0));
+}
+
+fn composer(parent: &mut ChildSpawnerCommands, style: &chat::Style) {
+    parent
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::ZERO,
+            right: Val::ZERO,
+            bottom: Val::Px(12.0),
+            justify_content: JustifyContent::Center,
+            padding: UiRect::axes(Val::Px(12.0), Val::ZERO),
+            ..default()
+        })
+        .with_children(|parent| {
+            parent
+                .spawn((
+                    super::viewport::PointerOverlay,
+                    bevy::ui::RelativeCursorPosition::default(),
+                    BackgroundColor(style.raised()),
+                    BorderColor::all(chat::color(style.palette.border)),
+                    Node {
+                        width: Val::Percent(100.0),
+                        max_width: Val::Px(800.0),
+                        padding: UiRect::all(Val::Px(12.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(14.0)),
+                        ..column()
+                    },
+                ))
+                .with_children(|chat| {
+                    chat.spawn(style.heading("Refine or model with MAGE", 17.0));
+                    chat.spawn((
+                        ScrollMessages,
+                        ScrollPosition::default(),
+                        bevy::ui::RelativeCursorPosition::default(),
+                        Node {
+                            max_height: Val::Px(160.0),
+                            overflow: Overflow::scroll_y(),
+                            ..column()
+                        },
+                    ))
+                    .with_children(|scroll| {
+                        scroll.spawn((
+                            Messages,
+                            Node {
+                                flex_shrink: 0.0,
+                                ..column()
+                            },
+                        ));
+                    });
+                    chat.spawn(super::row()).with_children(|row| {
+                        row.spawn((
+                            Interaction::None,
+                            bevy::ui::FocusPolicy::Block,
+                            Action::Model(Command::Prompt),
+                            BackgroundColor(style.canvas()),
+                            Node {
+                                flex_grow: 1.0,
+                                flex_basis: Val::ZERO,
+                                min_height: Val::Px(40.0),
+                                max_height: Val::Px(92.0),
+                                overflow: Overflow::clip(),
+                                padding: UiRect::all(Val::Px(8.0)),
+                                ..column()
+                            },
+                        ))
+                        .with_children(|field| {
+                            field.spawn((Label::Prompt, style.body("", 14.0)));
+                        });
+                        button(row, style, "Send", Command::Send, chat::ButtonStyle::Accent);
+                    });
+                });
+        });
+}
+
+#[derive(Default)]
+pub(super) struct Rendered {
+    tabs: Option<(usize, Vec<u64>, bool)>,
+    closing: Option<(usize, String)>,
+    messages: Option<(usize, Vec<(String, String)>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync(
+    editor: Res<Editor>,
+    style: Res<chat::Style>,
+    mut commands: Commands,
+    mut scene: Single<
+        &mut Node,
+        (
+            With<SceneWorkspace>,
+            Without<ModelWorkspace>,
+            Without<BudgetChoices>,
+        ),
+    >,
+    mut model: Single<
+        &mut Node,
+        (
+            With<ModelWorkspace>,
+            Without<SceneWorkspace>,
+            Without<BudgetChoices>,
+        ),
+    >,
+    mut choices: Single<
+        &mut Node,
+        (
+            With<BudgetChoices>,
+            Without<SceneWorkspace>,
+            Without<ModelWorkspace>,
+        ),
+    >,
+    tabs: Single<Entity, With<Tabs>>,
+    close_prompt: Single<Entity, With<ClosePrompt>>,
+    messages: Single<Entity, With<Messages>>,
+    mut rail: Query<(&Rail, &Interaction, &mut BackgroundColor)>,
+    mut labels: Query<(&Label, &mut Text)>,
+    mut scroll: Single<&mut ScrollPosition, With<ScrollMessages>>,
+    mut rendered: Local<Rendered>,
+) {
+    use chat::ButtonStyle::{ActiveTab, Secondary, Tab as InactiveTab};
+    let state = &editor.modeling;
+    let tab = state.active();
+    for (node, visible) in [
+        (&mut **scene, !state.open),
+        (&mut **model, state.open),
+        (&mut **choices, state.dropdown),
+    ] {
+        let display = if visible {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
+    for (rail, interaction, mut color) in &mut rail {
+        let kind = if rail.0 == state.open {
+            ActiveTab
+        } else {
+            Secondary
+        };
+        color.set_if_neq(BackgroundColor(style.button_color(kind, *interaction)));
+    }
+    if !state.open {
+        return;
+    }
+    let tabs_key = (
+        state.active,
+        state.tabs.iter().map(|tab| tab.number).collect(),
+        !state.closed.is_empty(),
+    );
+    if rendered.tabs.as_ref() != Some(&tabs_key) {
+        rendered.tabs = Some(tabs_key);
+        commands
+            .entity(*tabs)
+            .despawn_children()
+            .with_children(|row| {
+                for (index, tab) in state.tabs.iter().enumerate() {
+                    let kind = if state.active == index {
+                        ActiveTab
+                    } else {
+                        InactiveTab
+                    };
+                    row.spawn((
+                        Node {
+                            flex_shrink: 0.0,
+                            column_gap: Val::ZERO,
+                            border: UiRect::top(Val::Px(2.0)),
+                            ..super::row()
+                        },
+                        BorderColor::all(if index == state.active {
+                            style.button_color(chat::ButtonStyle::Accent, Interaction::None)
+                        } else {
+                            Color::NONE
+                        }),
+                    ))
+                    .with_children(|group| {
+                        button(
+                            group,
+                            &style,
+                            &format!("Model {}", tab.number),
+                            Command::Select(index),
+                            kind,
+                        );
+                        button(group, &style, "×", Command::Close(index), kind);
+                    });
+                }
+                row.spawn(Node {
+                    flex_shrink: 0.0,
+                    ..super::row()
+                })
+                .with_children(|actions| {
+                    button(actions, &style, "+", Command::New, Secondary);
+                    if !state.closed.is_empty() {
+                        button(
+                            actions,
+                            &style,
+                            "Reopen Saved Tab",
+                            Command::Reopen,
+                            Secondary,
+                        );
+                    }
+                });
+            });
+    }
+    let closing = state
+        .closing
+        .map(|index| (index, state.close_error.clone()));
+    if rendered.closing != closing {
+        let mut overlay = commands.entity(*close_prompt);
+        overlay.despawn_children();
+        let display = if let Some((index, error)) = &closing {
+            overlay.with_children(|parent| {
+                parent
+                    .spawn((
+                        Node {
+                            width: Val::Px(340.0),
+                            max_width: Val::Percent(95.0),
+                            padding: UiRect::all(Val::Px(16.0)),
+                            row_gap: Val::Px(8.0),
+                            flex_direction: FlexDirection::Column,
+                            ..default()
+                        },
+                        BackgroundColor(style.raised()),
+                    ))
+                    .with_children(|dialog| {
+                        dialog.spawn(style.heading("Save or Discard changes?", 17.0));
+                        dialog.spawn(
+                            style
+                                .body(&format!("Close Model {}?", state.tabs[*index].number), 14.0),
+                        );
+                        if !error.is_empty() {
+                            dialog.spawn(style.body(error, 13.0));
+                        }
+                        dialog.spawn(super::row()).with_children(|actions| {
+                            button(
+                                actions,
+                                &style,
+                                "Save",
+                                Command::ConfirmClose(true),
+                                chat::ButtonStyle::Accent,
+                            );
+                            button(
+                                actions,
+                                &style,
+                                "Discard",
+                                Command::ConfirmClose(false),
+                                Secondary,
+                            );
+                            button(actions, &style, "Cancel", Command::CancelClose, Secondary);
+                        });
+                    });
+            });
+            Display::Flex
+        } else {
+            Display::None
+        };
+        overlay.queue(move |mut entity: EntityWorldMut| {
+            if let Some(mut node) = entity.get_mut::<Node>() {
+                node.display = display;
+            }
+        });
+        rendered.closing = closing;
+    }
+    if rendered
+        .messages
+        .as_ref()
+        .is_none_or(|(index, history)| *index != state.active || *history != tab.history)
+    {
+        let new_tab = rendered
+            .messages
+            .as_ref()
+            .is_none_or(|(index, _)| *index != state.active);
+        rendered.messages = Some((state.active, tab.history.clone()));
+        scroll.y = if new_tab { 0.0 } else { f32::MAX };
+        commands
+            .entity(*messages)
+            .despawn_children()
+            .with_children(|list| {
+                for (role, text) in &tab.history {
+                    list.spawn(style.heading(if role == "user" { "You" } else { "MAGE" }, 13.0));
+                    list.spawn(style.body(text, 14.0));
+                }
+            });
+    }
+    for (label, mut text) in &mut labels {
+        let value = match label {
+            Label::Budget => trellis_generate::Budget::gib(state.budget()).label(),
+            Label::Resolution => format!("Resolution · {}", state.resolution.label()),
+            Label::Reference => tab.reference.as_ref().map_or_else(
+                || "Attach a reference image to start.".into(),
+                |image| format!("Reference: {}", image.name),
+            ),
+            Label::Status => state
+                .generation
+                .as_ref()
+                .filter(|job| job.tab == state.active)
+                .map_or_else(|| tab.status.clone(), |job| job.job.status()),
+            Label::Prompt if state.focus => format!("{}│", tab.draft.text()),
+            Label::Prompt if tab.draft.text().is_empty() && tab.model.is_none() => {
+                "Describe a model to create…".into()
+            }
+            Label::Prompt if tab.draft.text().is_empty() => "Describe a geometry change…".into(),
+            Label::Prompt => tab.draft.text().into(),
+        };
+        if text.0 != value {
+            text.0 = value;
+        }
+    }
+}
+
+pub(super) fn scroll(
+    editor: Res<Editor>,
+    mut mouse: MessageReader<bevy::input::mouse::MouseWheel>,
+    mut targets: Query<
+        (
+            &bevy::ui::RelativeCursorPosition,
+            &mut ScrollPosition,
+            Has<Tabs>,
+        ),
+        Or<(With<ScrollMessages>, With<ScrollTools>, With<Tabs>)>,
+    >,
+) {
+    for event in mouse.read() {
+        if !editor.modeling.open || editor.modeling.closing.is_some() {
+            continue;
+        }
+        for (cursor, mut position, horizontal) in &mut targets {
+            if !cursor.cursor_over() {
+                continue;
+            }
+            let scale = if event.unit == bevy::input::mouse::MouseScrollUnit::Line {
+                28.0
+            } else {
+                1.0
+            };
+            if horizontal {
+                let delta = if event.x == 0.0 { event.y } else { event.x };
+                position.x = (position.x - delta * scale).max(0.0);
+            } else {
+                position.y = (position.y - event.y * scale).max(0.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn closing_empty_tabs_keeps_order_and_reindexes_other_operations() {
+        let mut state = Workspace::default();
+        for _ in 0..2 {
+            let tab = state.new_tab();
+            state.tabs.push(tab);
+        }
+        let (_send, receive) = mpsc::channel();
+        state.picker = Some((2, receive.into()));
+        assert!(state.request_close(2).is_err());
+        state.active = 2;
+        state.request_close(1).unwrap();
+        assert!(state.closing.is_none());
+        assert_eq!(state.active, 1);
+        assert_eq!(state.picker.as_ref().unwrap().0, 1);
+        assert_eq!(
+            state.tabs.iter().map(|tab| tab.number).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(state.new_tab().number, 4);
+    }
+
+    #[test]
+    fn save_close_reopens_work_after_restart_but_discard_keeps_only_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let mut session = StudioSession::new();
+        session.set_scene("main").unwrap();
+        session.save_new_project(&root).unwrap();
+        let mut state = Workspace::default();
+        state.check_project(&session);
+        let generated = root.join("generated");
+        std::fs::create_dir_all(&generated).unwrap();
+        let model = generated.join("object.glb");
+        std::fs::write(&model, b"model fixture").unwrap();
+        let reference = dir.path().join("input.png");
+        image::RgbImage::new(2, 2).save(&reference).unwrap();
+        state.tabs[0].reference = Some(reference_images::ReferenceImage::load(&reference).unwrap());
+        state.tabs[0].model = Some(model.clone());
+        state.tabs[0].draft.insert("Draft for model 1");
+        Workspace::push(&mut state.tabs[0], "user", "Prior work".into());
+        state.request_close(0).unwrap();
+        assert_eq!(state.closing, Some(0));
+        state.close_tab(0, true).unwrap();
+        assert_eq!(state.active().number, 2);
+
+        let mut reopened = Workspace::default();
+        reopened.check_project(&session);
+        reopened.reopen().unwrap();
+        assert_eq!(reopened.active().number, 1);
+        assert_eq!(reopened.active().model.as_ref(), Some(&model));
+        assert_eq!(reopened.active().draft.text(), "Draft for model 1");
+        assert_eq!(reopened.active().history[0].1, "Prior work");
+        assert!(reopened.active().reference.is_some());
+        reopened.request_close(1).unwrap();
+        reopened.close_tab(1, false).unwrap();
+        assert!(reopened.closed.is_empty());
+        assert_eq!(reopened.tabs.len(), 1);
+        assert!(model.is_file());
+    }
+
+    #[test]
+    fn failed_close_save_preserves_the_open_tab_and_pending_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("generated"), b"not a directory").unwrap();
+        let mut state = Workspace {
+            root: Some(dir.path().to_owned()),
+            ..Workspace::default()
+        };
+        state.tabs[0].draft.insert("keep this");
+        state.request_close(0).unwrap();
+        assert!(state.close_tab(0, true).is_err());
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active().draft.text(), "keep this");
+        assert_eq!(state.closing, Some(0));
+        assert!(state.closed.is_empty());
+    }
+
+    #[test]
+    fn resolution_defaults_for_older_projects_and_is_saved() {
+        let old: Archive =
+            serde_json::from_str(r#"{"tabs":[{"history":[]}],"active":0,"budget":1}"#).unwrap();
+        assert_eq!(old.resolution, Resolution::R512);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let mut session = StudioSession::new();
+        session.set_scene("main").unwrap();
+        session.save_new_project(&root).unwrap();
+        let mut editor = Editor::default();
+        editor.modeling.check_project(&session);
+        editor.modeling.open = true;
+        execute(
+            Command::SetResolution(Resolution::R1536),
+            &mut editor,
+            &mut session,
+        );
+        let archive: Archive =
+            serde_json::from_slice(&std::fs::read(Workspace::archive_path(&root)).unwrap())
+                .unwrap();
+        assert_eq!(archive.resolution, Resolution::R1536);
+        let mut reopened = Workspace::default();
+        reopened.check_project(&session);
+        assert_eq!(reopened.resolution, Resolution::R1536);
+    }
+
+    #[test]
+    fn unsaved_empty_tab_preserves_its_draft() {
+        let mut workspace = Workspace::default();
+        assert!(workspace.active().model.is_none());
+        assert_eq!(workspace.send(), Ok(()));
+        workspace.active_mut().draft.insert("Make a box");
+        assert_eq!(
+            workspace.send().unwrap_err(),
+            "Save the project before creating a model."
+        );
+        assert_eq!(workspace.active().draft.text(), "Make a box");
+        assert!(workspace.active().history.is_empty());
+    }
+
+    #[test]
+    fn add_places_only_the_current_revision_and_returns_to_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let mut session = StudioSession::new();
+        session.set_scene("main").unwrap();
+        session.save_new_project(&root).unwrap();
+        let mut editor = Editor::default();
+        execute(Command::Open(true), &mut editor, &mut session);
+        execute(Command::New, &mut editor, &mut session);
+
+        let recipe = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "shape": {"kind": "assembly", "parts": [
+                {"shape": {"kind": "box", "size": [1.0, 2.0, 3.0]}},
+            ]},
+        }))
+        .unwrap();
+        let original = arcana_content::generate(&recipe).unwrap();
+        let bytes = arcana_studio::session::refine_model_mesh(
+            &original.bytes,
+            "local x,y,z = get_vertex(1); set_vertex(1,x+0.25,y,z)",
+        )
+        .unwrap()
+        .bytes;
+        let path = root.join("generated/current.glb");
+        std::fs::write(&path, &bytes).unwrap();
+        editor.modeling.active_mut().model = Some(path);
+        assert!(session.scene().unwrap().entities.is_empty());
+        execute(Command::Add, &mut editor, &mut session);
+        assert!(!editor.modeling.open, "{}", editor.modeling.active().status);
+        assert_eq!(session.scene().unwrap().entities.len(), 1);
+        let id = editor.selected.unwrap().0;
+        assert_eq!(session.content_model_bytes(&id).unwrap(), bytes);
+    }
+
+    #[test]
+    fn model_tabs_keep_separate_meshes_and_chat_when_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let mut session = StudioSession::from_scene(&arcana_project::Scene {
+            name: "Modeling test".into(),
+            entities: vec![],
+        })
+        .unwrap();
+        session.save_new_project(&root).unwrap();
+        let mut editor = Editor::default();
+        editor.modeling.open = true;
+        editor.modeling.budget_limit =
+            modeling_gpu::BudgetLimit::from_vram_bytes(Some(48 * modeling_gpu::GIB));
+        let path = root.join("generated/first.glb");
+        editor.modeling.check_project(&session);
+        editor.modeling.active_mut().model = Some(path.clone());
+        Workspace::push(editor.modeling.active_mut(), "user", "Make it wider".into());
+        execute(Command::New, &mut editor, &mut session);
+        execute(Command::SetBudget(u32::MAX), &mut editor, &mut session);
+        assert_eq!(editor.modeling.budget(), 46);
+        assert!(editor.modeling.active().model.is_none());
+        assert!(editor.modeling.active().history.is_empty());
+
+        let mut reopened = Workspace::default();
+        reopened.check_project(&session);
+        assert_eq!(reopened.budget(), 0);
+        reopened.budget_limit =
+            modeling_gpu::BudgetLimit::from_vram_bytes(Some(24 * modeling_gpu::GIB));
+        assert_eq!(reopened.budget(), 22);
+        assert_eq!(reopened.active, 1);
+        assert_eq!(reopened.tabs[0].model.as_ref(), Some(&path));
+        assert_eq!(reopened.tabs[0].history[0].1, "Make it wider");
+        assert!(reopened.tabs[1].history.is_empty());
+        execute(Command::SetBudget(0), &mut editor, &mut session);
+        reopened = Workspace {
+            budget_limit: editor.modeling.budget_limit,
+            ..default()
+        };
+        reopened.check_project(&session);
+        assert_eq!(reopened.budget(), 0);
+    }
+
+    #[test]
+    fn workspace_renders_capped_vram_choices_and_switches_pages() {
+        let mut world = World::new();
+        world.init_resource::<Editor>();
+        world.init_resource::<Assets<Font>>();
+        world.init_resource::<Assets<Image>>();
+        world.run_system_once(chat::load_style).unwrap();
+        world
+            .run_system_once(
+                |mut commands: Commands,
+                 style: Res<chat::Style>,
+                 mut images: ResMut<Assets<Image>>| {
+                    let icons = Icons::new(&mut images);
+                    commands.spawn(Node::default()).with_children(|root| {
+                        rail(root, &style, &icons);
+                        root.spawn((SceneWorkspace, Node::default()));
+                        build(
+                            root,
+                            &style,
+                            &icons,
+                            modeling_gpu::BudgetLimit::Available(6),
+                        );
+                    });
+                },
+            )
+            .unwrap();
+
+        world.run_system_once(sync).unwrap();
+        world.resource_mut::<Editor>().modeling.open = true;
+        world.resource_mut::<Editor>().modeling.dropdown = true;
+        world.run_system_once(sync).unwrap();
+        let scene = world
+            .query_filtered::<&Node, With<SceneWorkspace>>()
+            .single(&world)
+            .unwrap();
+        assert_eq!(scene.display, Display::None);
+        let model = world
+            .query_filtered::<&Node, With<ModelWorkspace>>()
+            .single(&world)
+            .unwrap();
+        assert_eq!(model.display, Display::Flex);
+        let mut options: Vec<_> = world
+            .query::<&Action>()
+            .iter(&world)
+            .filter_map(|action| match action {
+                Action::Model(Command::SetBudget(value)) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        options.sort_unstable();
+        assert_eq!(options, (0..=6).collect::<Vec<_>>());
+        let resolutions: Vec<_> = world
+            .query::<&Action>()
+            .iter(&world)
+            .filter_map(|action| match action {
+                Action::Model(Command::SetResolution(value)) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resolutions.len(), Resolution::ALL.len());
+        assert!(Resolution::ALL.iter().all(|v| resolutions.contains(v)));
+        assert!(world
+            .query::<&Text>()
+            .iter(&world)
+            .any(|text| text.0 == "Refine or model with MAGE"));
+        assert_eq!(world.query::<&ImageNode>().iter(&world).count(), 4);
+    }
+}

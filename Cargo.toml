@@ -8,6 +8,9 @@ members = [
     "crates/runtime",
     "crates/input",
     "crates/project",
+    "crates/terrain",
+    "crates/asset-jobs",
+    "crates/content",
     "crates/storage",
     "crates/inference",
     "crates/mage-bridge",
@@ -56,6 +59,8 @@ arcana-foreign-plugin = { path = "crates/native-loader/foreign" }
 arcana-runtime = { path = "crates/runtime" }
 arcana-input = { path = "crates/input" }
 arcana-project = { path = "crates/project" }
+arcana-asset-jobs = { path = "crates/asset-jobs" }
+arcana-content = { path = "crates/content" }
 arcana-storage = { path = "crates/storage" }
 arcana-inference = { path = "crates/inference" }
 arcana-mage-bridge = { path = "crates/mage-bridge" }

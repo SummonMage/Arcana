@@ -3,15 +3,31 @@
 mod author;
 mod chat;
 mod composer;
+mod content_tools;
 mod game_capture;
+mod hunyuan_generate;
+mod hunyuan_setup;
 mod live;
 mod material_tools;
+mod model_preview;
+mod model_refine;
+mod model_review;
+mod modeling;
+mod modeling_examples;
+mod modeling_gpu;
 mod preferences;
 mod project_lifecycle;
+mod reference_images;
 mod scene_tools;
 mod scene_tree;
+mod trellis_background;
+mod trellis_generate;
+mod trellis_mesh;
+mod trellis_setup;
+mod trellis_shape_decoder;
 pub(super) use project_lifecycle::untitled;
 mod settings;
+mod terrain_tools;
 mod viewport;
 
 use std::process::{ExitCode, Termination};
@@ -29,7 +45,7 @@ use arcana_studio::session::StudioSession;
 use arcana_studio::spawn_targeting::SpawnTargeting;
 use bevy::prelude::*;
 use bevy::ui::{DeprecatedInteraction as Interaction, FocusPolicy, RelativeCursorPosition};
-use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
+use bevy::window::{CursorIcon, FileDragAndDrop, PrimaryWindow, SystemCursorIcon};
 use bevy::{ecs::system::NonSendMarker, input::keyboard::KeyboardInput};
 use serde_json::json;
 
@@ -75,11 +91,12 @@ impl DockLayout {
     }
 
     fn left_width(&self) -> f32 {
-        if self.scene_tree_open {
-            scene_tree::WIDTH
-        } else {
-            0.0
-        }
+        modeling::RAIL_WIDTH
+            + if self.scene_tree_open {
+                scene_tree::WIDTH
+            } else {
+                0.0
+            }
     }
 }
 
@@ -96,13 +113,20 @@ struct InspectorRestore;
 struct Editor {
     selected: Option<EntityId>,
     command: composer::Composer,
+    references: Vec<reference_images::ReferenceImage>,
+    hunyuan_reference_index: usize,
+    reference_job: Option<ReferenceJob>,
+    reference_error: Option<String>,
     chat_open: bool,
     chat_focus: bool,
     status: String,
     pending: Option<Pending>,
     pending_chat: Option<u64>,
     author_job: Option<author::Job>,
+    hunyuan_job: Option<hunyuan_generate::Job>,
+    modeling: modeling::Workspace,
     author_revision: u64,
+    model_draft: Option<model_review::LiveDraft>,
     author_conversation: u64,
     chat_history: chat::History,
     chat_epoch: u64,
@@ -125,6 +149,8 @@ struct Pending {
     proposal: ChangeProposal,
     race: scene_tools::RaceUpdate,
     candidate: arcana_project::Scene,
+    generated_models: arcana_studio::session::GeneratedModels,
+    terrain: Option<std::sync::Arc<terrain_tools::PendingTerrain>>,
     source: EditSource,
     review: String,
 }
@@ -147,7 +173,6 @@ enum Action {
     Author,
     Previous,
     Next,
-    Nudge(usize, f32),
     Frame,
     Follow,
     Release,
@@ -155,11 +180,17 @@ enum Action {
     Redo,
     File(project_lifecycle::Command),
     Compose,
+    AttachReferences,
+    GenerateHunyuan,
+    Model(modeling::Command),
+    NextHunyuanReference,
+    ClearReferences,
     OpenChat,
     ToggleInspector,
     ToggleSceneTree,
     Apply,
     Reject,
+    CancelAuthor,
     AssetPrevious,
     AssetNext,
     AssetRefresh,
@@ -188,6 +219,8 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         ..default()
     };
     App::new()
+        .add_plugins(content_tools::ProjectModelSourcePlugin)
+        .add_plugins(model_preview::ModelPreviewPlugin)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             close_when_requested: false,
             exit_condition: bevy::window::ExitCondition::OnPrimaryClosed,
@@ -212,12 +245,17 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             sun_shafts::SunShaftsRenderPlugin,
             fog::FogPlugin,
         ))
-        .add_plugins(settings::SettingsPlugin)
+        .add_plugins((
+            settings::SettingsPlugin,
+            hunyuan_setup::SetupPlugin,
+            trellis_setup::SetupPlugin,
+        ))
         .insert_resource(session)
         .insert_resource(editor)
         .insert_resource(preferences)
         .insert_resource(layout)
         .init_resource::<project_lifecycle::FileMenu>()
+        .init_resource::<terrain_tools::TerrainRender>()
         .add_message::<project_lifecycle::Command>()
         .init_resource::<live::LiveWalk>()
         .init_resource::<SpawnTargeting>()
@@ -236,6 +274,10 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             (chat::load_style, build_ui, viewport::setup).chain(),
         )
         .add_systems(
+            Update,
+            (modeling::sync, modeling::scroll, model_preview::update),
+        )
+        .add_systems(
             PreUpdate,
             viewport::route_focus
                 .after(bevy::input::InputSystems)
@@ -248,8 +290,14 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
                 (project_lifecycle::update, project_lifecycle::render).chain(),
                 keyboard,
                 chat::sync_visibility,
-                dropped_proposals,
-                (author::poll, game_capture::update).chain(),
+                (dropped_proposals, poll_references, chat::sync_references).chain(),
+                (
+                    author::poll,
+                    hunyuan_generate::poll,
+                    modeling::poll,
+                    game_capture::update,
+                )
+                    .chain(),
                 sync_inspector_visibility,
                 (scene_tree::select, scene_tree::sync, scene_tree::scroll).chain(),
                 resize_inspector,
@@ -273,7 +321,11 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         )
         .add_systems(
             PostUpdate,
-            viewport::show_spawn_markers
+            (
+                viewport::show_spawn_markers,
+                content_tools::scene_models.after(terrain_tools::render),
+                terrain_tools::render,
+            )
                 .after(live::drive)
                 .before(bevy::transform::TransformSystems::Propagate)
                 .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
@@ -327,12 +379,14 @@ struct EditorBody;
 
 fn build_ui(
     mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
     style: Res<chat::Style>,
     editor: Res<Editor>,
     layout: Res<DockLayout>,
 ) {
     use chat::ButtonStyle::Secondary;
 
+    let modeling_icons = modeling::Icons::new(&mut images);
     commands.insert_resource(ClearColor(style.canvas()));
     commands.spawn((
         Camera2d,
@@ -405,107 +459,111 @@ fn build_ui(
                 },
             ))
             .with_children(|body| {
-                scene_tree::build(body, &style);
-                body.spawn(Node {
-                    flex_grow: 1.0,
-                    flex_basis: Val::ZERO,
-                    min_width: Val::ZERO,
-                    padding: UiRect::all(Val::Px(12.0)),
-                    flex_direction: FlexDirection::Column,
-                    ..default()
-                })
-                .with_children(|view| {
-                    chat::build(view, &style, editor.chat_open);
-                    scene_tree::build_launcher(view, &style);
-                    view.spawn((
-                        InspectorRestore,
-                        viewport::PointerOverlay,
-                        RelativeCursorPosition::default(),
-                        chat::visibility(!layout.inspector_open),
-                        Node {
-                            position_type: PositionType::Absolute,
-                            top: Val::Px(12.0),
-                            right: Val::Px(12.0),
-                            ..default()
-                        },
-                    ))
-                    .with_children(|launcher| {
-                        style.button(launcher, "Inspector", Action::ToggleInspector, Secondary);
-                    });
-                });
+                modeling::rail(body, &style, &modeling_icons);
+                modeling::build(
+                    body,
+                    &style,
+                    &modeling_icons,
+                    modeling_gpu::detected_limit(),
+                );
                 body.spawn((
-                    InspectorDivider,
-                    RelativeCursorPosition::default(),
+                    modeling::SceneWorkspace,
                     Node {
-                        display: dock_display(layout.inspector_open),
-                        width: Val::Px(DIVIDER_WIDTH),
-                        flex_shrink: 0.0,
+                        flex_grow: 1.0,
+                        flex_basis: Val::ZERO,
+                        min_width: Val::ZERO,
                         ..default()
                     },
-                    BackgroundColor(style.raised()),
-                ));
-                let (mut inspector_node, background) = panel(layout.inspector, &style);
-                inspector_node.display = dock_display(layout.inspector_open);
-                body.spawn((Inspector, inspector_node, background))
-                    .with_children(|inspector| {
-                        inspector
-                            .spawn(Node {
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
+                ))
+                .with_children(|body| {
+                    scene_tree::build(body, &style);
+                    body.spawn(Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::ZERO,
+                        min_width: Val::ZERO,
+                        padding: UiRect::all(Val::Px(12.0)),
+                        flex_direction: FlexDirection::Column,
+                        ..default()
+                    })
+                    .with_children(|view| {
+                        chat::build(view, &style, editor.chat_open);
+                        scene_tree::build_launcher(view, &style);
+                        view.spawn((
+                            InspectorRestore,
+                            viewport::PointerOverlay,
+                            RelativeCursorPosition::default(),
+                            chat::visibility(!layout.inspector_open),
+                            Node {
+                                position_type: PositionType::Absolute,
+                                top: Val::Px(12.0),
+                                right: Val::Px(12.0),
                                 ..default()
-                            })
-                            .with_children(|header| {
-                                header.spawn(style.heading("Inspector", 23.0));
-                                style.button(header, "Hide", Action::ToggleInspector, Secondary);
-                            });
-                        inspector.spawn(row()).with_children(|buttons| {
-                            style.button(buttons, "Previous", Action::Previous, Secondary);
-                            style.button(buttons, "Next", Action::Next, Secondary);
+                            },
+                        ))
+                        .with_children(|launcher| {
+                            style.button(launcher, "Inspector", Action::ToggleInspector, Secondary);
                         });
-                        readout(inspector, &style, Readout::Inspector, 15.0);
-                        inspector.spawn(style.quiet("Translation · 1 unit", 14.0));
-                        inspector.spawn(row()).with_children(|buttons| {
-                            for (axis, names) in [["−X", "+X"], ["−Y", "+Y"], ["−Z", "+Z"]]
-                                .into_iter()
-                                .enumerate()
-                            {
-                                style.button(
-                                    buttons,
-                                    names[0],
-                                    Action::Nudge(axis, -1.0),
-                                    Secondary,
-                                );
-                                style.button(
-                                    buttons,
-                                    names[1],
-                                    Action::Nudge(axis, 1.0),
-                                    Secondary,
-                                );
-                            }
-                        });
-                        inspector.spawn(row()).with_children(|buttons| {
-                            style.button(buttons, "Frame", Action::Frame, Secondary);
-                            style.button(buttons, "Follow", Action::Follow, Secondary);
-                            style.button(buttons, "Release", Action::Release, Secondary);
-                        });
-                        inspector.spawn(row()).with_children(|buttons| {
-                            style.button(buttons, "Undo", Action::Undo, Secondary);
-                            style.button(buttons, "Redo", Action::Redo, Secondary);
-                            style.button(
-                                buttons,
-                                "Save",
-                                Action::File(project_lifecycle::Command::Save),
-                                Secondary,
-                            );
-                        });
-                        inspector.spawn(style.heading("Assets", 18.0));
-                        inspector.spawn(row()).with_children(|buttons| {
-                            style.button(buttons, "Prev", Action::AssetPrevious, Secondary);
-                            style.button(buttons, "Next", Action::AssetNext, Secondary);
-                        });
-                        style.button(inspector, "Refresh", Action::AssetRefresh, Secondary);
-                        readout(inspector, &style, Readout::Assets, 13.0);
                     });
+                    body.spawn((
+                        InspectorDivider,
+                        RelativeCursorPosition::default(),
+                        Node {
+                            display: dock_display(layout.inspector_open),
+                            width: Val::Px(DIVIDER_WIDTH),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(style.raised()),
+                    ));
+                    let (mut inspector_node, background) = panel(layout.inspector, &style);
+                    inspector_node.display = dock_display(layout.inspector_open);
+                    body.spawn((Inspector, inspector_node, background))
+                        .with_children(|inspector| {
+                            inspector
+                                .spawn(Node {
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    align_items: AlignItems::Center,
+                                    ..default()
+                                })
+                                .with_children(|header| {
+                                    header.spawn(style.heading("Inspector", 23.0));
+                                    style.button(
+                                        header,
+                                        "Hide",
+                                        Action::ToggleInspector,
+                                        Secondary,
+                                    );
+                                });
+                            inspector.spawn(row()).with_children(|buttons| {
+                                style.button(buttons, "Previous", Action::Previous, Secondary);
+                                style.button(buttons, "Next", Action::Next, Secondary);
+                            });
+                            readout(inspector, &style, Readout::Inspector, 15.0);
+                            inspector.spawn(style.quiet("Position & rotation locked", 14.0));
+                            inspector.spawn(row()).with_children(|buttons| {
+                                style.button(buttons, "Frame", Action::Frame, Secondary);
+                                style.button(buttons, "Follow", Action::Follow, Secondary);
+                                style.button(buttons, "Release", Action::Release, Secondary);
+                            });
+                            inspector.spawn(row()).with_children(|buttons| {
+                                style.button(buttons, "Undo", Action::Undo, Secondary);
+                                style.button(buttons, "Redo", Action::Redo, Secondary);
+                                style.button(
+                                    buttons,
+                                    "Save",
+                                    Action::File(project_lifecycle::Command::Save),
+                                    Secondary,
+                                );
+                            });
+                            inspector.spawn(style.heading("Assets", 18.0));
+                            inspector.spawn(row()).with_children(|buttons| {
+                                style.button(buttons, "Prev", Action::AssetPrevious, Secondary);
+                                style.button(buttons, "Next", Action::AssetNext, Secondary);
+                            });
+                            style.button(inspector, "Refresh", Action::AssetRefresh, Secondary);
+                            readout(inspector, &style, Readout::Assets, 13.0);
+                        });
+                });
             });
         });
 }
@@ -661,22 +719,31 @@ fn resize_inspector(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     window: Single<(Entity, &Window, Option<&CursorIcon>), With<PrimaryWindow>>,
-    divider: Single<(&RelativeCursorPosition, &mut BackgroundColor), With<InspectorDivider>>,
-    mut inspector: Single<&mut Node, With<Inspector>>,
+    mut dividers: Query<
+        (
+            &RelativeCursorPosition,
+            &mut BackgroundColor,
+            Has<modeling::ModelDivider>,
+        ),
+        With<InspectorDivider>,
+    >,
+    mut inspectors: Query<&mut Node, Or<(With<Inspector>, With<modeling::ModelInspector>)>>,
     mut layout: ResMut<DockLayout>,
+    editor: Res<Editor>,
     settings: Res<settings::SettingsView>,
     style: Res<chat::Style>,
 ) {
     let (entity, window, icon) = *window;
-    let (hit, mut color) = divider.into_inner();
     let cursor = window.cursor_position();
-    let hovered =
-        layout.inspector_open && !settings.is_open() && cursor.is_some() && hit.cursor_over();
-    if !layout.inspector_open
-        || settings.is_open()
-        || !window.focused
-        || !mouse.pressed(MouseButton::Left)
-    {
+    let model_open = editor.modeling.open;
+    let dock_open = model_open || layout.inspector_open;
+    let hovered = dock_open
+        && !settings.is_open()
+        && cursor.is_some()
+        && dividers
+            .iter_mut()
+            .any(|(hit, _, model)| model == model_open && hit.cursor_over());
+    if !dock_open || settings.is_open() || !window.focused || !mouse.pressed(MouseButton::Left) {
         if layout.drag.is_some() {
             layout.drag = None;
         }
@@ -690,8 +757,10 @@ fn resize_inspector(
         }
     }
     let width = Val::Px(layout.inspector_width(window.width()));
-    if inspector.width != width {
-        inspector.width = width;
+    for mut inspector in &mut inspectors {
+        if inspector.width != width {
+            inspector.width = width;
+        }
     }
     let resize = CursorIcon::System(SystemCursorIcon::EwResize);
     let has_resize = matches!(icon, Some(CursorIcon::System(SystemCursorIcon::EwResize)));
@@ -706,8 +775,10 @@ fn resize_inspector(
     } else {
         style.raised()
     };
-    if color.0 != fill {
-        color.0 = fill;
+    for (_, mut color, model) in &mut dividers {
+        if model == model_open && color.0 != fill {
+            color.0 = fill;
+        }
     }
 }
 
@@ -789,6 +860,16 @@ fn keyboard(
         let control = modifiers[0] || modifiers[1];
         let shift = modifiers[2] || modifiers[3];
         let super_key = modifiers[4] || modifiers[5];
+        if editor.modeling.open {
+            modeling::keyboard(
+                &mut editor,
+                event,
+                control || super_key,
+                shift,
+                &mut clipboard,
+            );
+            continue;
+        }
         let history_paste = if chat::history_open(&editor)
             && control
             && !event.repeat
@@ -894,27 +975,62 @@ fn keyboard(
     }
     for event in paste.read() {
         if let bevy::window::Ime::Commit { window, value } = event {
-            if *window == *primary && editor.chat_focus && !settings.is_open() {
-                editor.command.insert(value);
+            if *window == *primary && !settings.is_open() {
+                if editor.modeling.open {
+                    modeling::insert(&mut editor, value);
+                } else if editor.chat_focus {
+                    editor.command.insert(value);
+                }
             }
         }
     }
 }
 
 fn dropped_proposals(
-    mut events: MessageReader<bevy::window::FileDragAndDrop>,
+    mut events: MessageReader<FileDragAndDrop>,
     mut editor: ResMut<Editor>,
     session: Res<StudioSession>,
     settings: Res<settings::SettingsView>,
+    primary: Query<(Entity, &Window), With<PrimaryWindow>>,
+    panel: Query<(&ComputedNode, &bevy::ui::UiGlobalTransform), With<chat::ChatOverlay>>,
 ) {
     const MAX_PROPOSAL_BYTES: u64 = 256 * 1024;
+    let over_chat = !editor.modeling.open
+        && editor.chat_open
+        && primary.single().ok().is_some_and(|(_, window)| {
+            panel.single().ok().is_some_and(|(node, transform)| {
+                window
+                    .physical_cursor_position()
+                    .is_some_and(|position| node.contains_point(*transform, position))
+            })
+        });
+    let mut images = Vec::new();
     for event in events.read() {
         if settings.is_open() {
             continue;
         }
-        let bevy::window::FileDragAndDrop::DroppedFile { path_buf, .. } = event else {
+        let FileDragAndDrop::DroppedFile { window, path_buf } = event else {
             continue;
         };
+        if !primary
+            .single()
+            .ok()
+            .is_some_and(|(entity, _)| entity == *window)
+        {
+            continue;
+        }
+        // Some window backends send the file drop without moving the tracked
+        // cursor. Recognized image files can target an open chat in that case.
+        let extension = path_buf.extension().and_then(std::ffi::OsStr::to_str);
+        let image_extension = extension.is_some_and(|extension| {
+            ["png", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        });
+        if editor.chat_open && (image_extension || (over_chat && extension != Some("json"))) {
+            images.push(path_buf.clone());
+            continue;
+        }
         let result = (|| -> Result<Pending, String> {
             use std::io::Read;
 
@@ -938,6 +1054,103 @@ fn dropped_proposals(
         editor.chat_focus = false;
         stage_review(&mut editor, result);
     }
+    if !images.is_empty() {
+        editor.chat_focus = true;
+        load_references(&mut editor, Some(images));
+    }
+}
+
+type LoadedReferences = (Vec<reference_images::ReferenceImage>, Vec<String>);
+
+struct ReferenceJob(std::sync::Mutex<std::sync::mpsc::Receiver<LoadedReferences>>);
+
+fn load_references(editor: &mut Editor, paths: Option<Vec<std::path::PathBuf>>) {
+    use reference_images::{pick_files, ReferenceImage, MAX_IMAGES};
+    let remaining = MAX_IMAGES.saturating_sub(editor.references.len());
+    if remaining == 0 {
+        editor.reference_error = Some(format!("Attach up to {MAX_IMAGES} images per message."));
+        return;
+    }
+    if editor.reference_job.is_some() {
+        editor.reference_error = Some("Wait for the current reference selection to finish.".into());
+        return;
+    }
+    editor.reference_error = None;
+    let (send, receive) = std::sync::mpsc::channel();
+    editor.reference_job = Some(ReferenceJob(std::sync::Mutex::new(receive)));
+    std::thread::spawn(move || {
+        let mut images = Vec::new();
+        let mut errors = Vec::new();
+        match paths.map_or_else(pick_files, Ok) {
+            Ok(paths) => {
+                for path in paths {
+                    if images.len() == remaining {
+                        errors.push(format!("Attach up to {MAX_IMAGES} images per message."));
+                        break;
+                    }
+                    match ReferenceImage::load(&path) {
+                        Ok(image) => images.push(image),
+                        Err(error) => {
+                            if errors.is_empty() {
+                                errors.push(error);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+        let _ = send.send((images, errors));
+    });
+}
+
+fn poll_references(mut editor: ResMut<Editor>) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(job) = &editor.reference_job else {
+        return;
+    };
+    let result = job.0.lock().expect("reference receiver").try_recv();
+    match result {
+        Ok((images, errors)) => {
+            editor.reference_job = None;
+            editor.references.extend(images);
+            editor.reference_error = (!errors.is_empty()).then(|| errors.join(" "));
+        }
+        Err(TryRecvError::Disconnected) => {
+            editor.reference_job = None;
+            editor.reference_error = Some("Could not load reference images.".into());
+        }
+        Err(TryRecvError::Empty) => {}
+    }
+}
+
+fn clear_references(editor: &mut Editor) {
+    editor.references.clear();
+    editor.hunyuan_reference_index = 0;
+    editor.reference_job = None;
+    editor.reference_error = None;
+}
+
+fn record_chat_submission(editor: &mut Editor) {
+    let conversation = editor.chat_history.active_id();
+    editor.author_conversation = conversation;
+    let prompt = editor.command.text().trim().to_owned();
+    let references = editor
+        .references
+        .iter()
+        .map(|image| image.name.clone())
+        .collect();
+    editor.reference_error = None;
+    editor.command.submitted(prompt.clone());
+    editor
+        .chat_history
+        .turns_mut(conversation)
+        .push(author::Turn {
+            prompt,
+            references,
+            streaming: true,
+            ..default()
+        });
 }
 
 fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
@@ -954,6 +1167,34 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
         | Action::ToggleSceneTree
         | Action::File(_) => {}
         Action::ChatTab(action) => chat::tab_action(editor, action),
+        Action::CancelAuthor => {
+            if editor.hunyuan_job.take().is_some() {
+                editor.reference_error = Some("Hunyuan generation cancelled.".into());
+            } else {
+                author::cancel(editor);
+            }
+        }
+        Action::GenerateHunyuan => {
+            if let Err(error) = hunyuan_generate::start(editor, session) {
+                editor.reference_error = Some(error);
+            }
+        }
+        Action::Model(command) => modeling::execute(command, editor, session),
+        Action::NextHunyuanReference => {
+            if !editor.references.is_empty() {
+                editor.hunyuan_reference_index =
+                    (editor.hunyuan_reference_index + 1) % editor.references.len();
+                editor.reference_error = None;
+            }
+        }
+        Action::AttachReferences => {
+            editor.chat_focus = true;
+            load_references(editor, None);
+        }
+        Action::ClearReferences => {
+            editor.chat_focus = true;
+            clear_references(editor);
+        }
         Action::Compose | Action::OpenChat => {
             editor.chat_open = true;
             editor.chat_focus = true;
@@ -1006,44 +1247,25 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
                 Err(err) => err.to_string(),
             };
         }
-        Action::Nudge(axis, delta) => {
-            let Some(entity) = selected_entity(session, editor) else {
-                return;
-            };
-            let mut xyz = translation(entity);
-            xyz[axis] += delta;
-            let proposal = ChangeProposal::new(
-                "inspector-translation",
-                session.revision(),
-                vec![move_entity(entity, xyz)],
-            );
-            editor.status = match session.apply(proposal, EditSource::Manual) {
-                Ok(report) => report.edit.summary,
-                Err(err) => err.to_string(),
-            };
-        }
         Action::Author => {
+            if editor.hunyuan_job.is_some() {
+                editor.reference_error =
+                    Some("Wait for model generation or cancel it first.".into());
+                return;
+            }
             if editor.author_job.is_some() {
                 editor.status = "MAGE is already replying.".into();
             } else if editor.pending.is_some() {
                 editor.status = "Apply or discard the pending proposal before sending.".into();
+            } else if editor.reference_job.is_some() {
+                editor.reference_error =
+                    Some("Wait for the reference images before sending.".into());
             } else {
                 match author::start(editor, session) {
                     Ok(job) => {
                         editor.author_job = Some(job);
                         editor.author_revision = session.revision();
-                        let conversation = editor.chat_history.active_id();
-                        editor.author_conversation = conversation;
-                        let prompt = editor.command.text().trim().to_owned();
-                        editor.command.submitted(prompt.clone());
-                        editor
-                            .chat_history
-                            .turns_mut(conversation)
-                            .push(author::Turn {
-                                prompt,
-                                streaming: true,
-                                ..default()
-                            });
+                        record_chat_submission(editor);
                         editor.status = "Working on it".into();
                         chat::persist(editor);
                     }
@@ -1052,6 +1274,19 @@ fn execute(action: Action, editor: &mut Editor, session: &mut StudioSession) {
             }
         }
         Action::Apply if editor.has_visible_proposal() => {
+            if session.project_root().is_none()
+                && editor.pending.as_ref().is_some_and(|pending| {
+                    pending.proposal.changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            Change::SetTerrain { .. } | Change::GenerateModel { .. }
+                        )
+                    })
+                })
+            {
+                editor.status = "Save the project, then Apply the proposal again.".into();
+                return;
+            }
             let pending = editor.pending.take().unwrap();
             editor.pending_chat = None;
             editor.status =
@@ -1087,7 +1322,12 @@ fn apply_pending(
         Vec::new()
     };
     let report = session
-        .apply_with_race(pending.proposal, pending.source, pending.race)
+        .apply_reviewed_models(
+            pending.proposal,
+            pending.source,
+            pending.race,
+            pending.generated_models,
+        )
         .map_err(|error| error.to_string())?;
     if !requested.is_empty() {
         editor.camera_request = Some(CameraRequest::Spawn(requested));
@@ -1133,33 +1373,6 @@ fn translation(entity: &SceneEntity) -> [f32; 3] {
         .unwrap_or_default()
 }
 
-fn move_entity(entity: &SceneEntity, xyz: [f32; 3]) -> Change {
-    if let Some(mut player) = arcana_project::PlayerController::from_entity(entity) {
-        player.spawn = [xyz[0], xyz[1] - player.size / 2.0, xyz[2]];
-        return Change::SetComponent {
-            entity: entity.id.clone(),
-            component: SceneComponent {
-                kind: arcana_project::PlayerController::KIND.into(),
-                data: json!(player),
-            },
-        };
-    }
-    let mut data = entity
-        .components
-        .iter()
-        .find(|component| component.kind == "Transform")
-        .and_then(|component| component.data.as_object().cloned())
-        .unwrap_or_default();
-    data.insert("translation".into(), json!(xyz));
-    Change::SetComponent {
-        entity: entity.id.clone(),
-        component: SceneComponent {
-            kind: "Transform".into(),
-            data: data.into(),
-        },
-    }
-}
-
 fn review_proposal(
     session: &StudioSession,
     proposal: ChangeProposal,
@@ -1174,11 +1387,27 @@ fn review_with_race(
     source: EditSource,
     race: scene_tools::RaceUpdate,
 ) -> Result<Pending, String> {
-    let diff = session
-        .preview_with_race(proposal.clone(), race.clone())
-        .map_err(|err| err.to_string())?;
-    let candidate = session
-        .candidate_scene(&proposal)
+    review_with_models(session, proposal, source, race, None)
+}
+
+fn review_with_models(
+    session: &StudioSession,
+    proposal: ChangeProposal,
+    source: EditSource,
+    race: scene_tools::RaceUpdate,
+    models: Option<arcana_studio::session::GeneratedModels>,
+) -> Result<Pending, String> {
+    let arcana_studio::session::PreparedProposal {
+        preview: diff,
+        scene: candidate,
+        generated_models,
+        terrain_bytes,
+    } = match models {
+        Some(models) => session.prepare_preview_with_models(proposal.clone(), race.clone(), models),
+        None => session.prepare_preview(proposal.clone(), race.clone()),
+    }
+    .map_err(|err| err.to_string())?;
+    let terrain = terrain_tools::PendingTerrain::new(session, &candidate, terrain_bytes)
         .map_err(|err| err.to_string())?;
     let review = session.review(&proposal).map_err(|err| err.to_string())?;
     let description = format!(
@@ -1193,17 +1422,22 @@ fn review_with_race(
         review.export_compat.verdict,
     );
     let mut description = format!("{description}\nGreen: new or changed · Red: deleted");
+    if terrain.is_some() {
+        description.push_str("\nTerrain: candidate shown in viewport");
+    }
     if let Some(current) = session.scene() {
         use std::fmt::Write;
         const MAX_DETAIL: usize = 5000;
         let affected: std::collections::BTreeSet<_> = proposal
             .changes
             .iter()
-            .map(|change| match change {
-                Change::AddEntity { entity } => entity.id.0.as_str(),
+            .filter_map(|change| match change {
+                Change::GenerateModel { .. } => None,
+                Change::SetTerrain { .. } | Change::RemoveTerrain => Some("arcana-terrain"),
+                Change::AddEntity { entity } => Some(entity.id.0.as_str()),
                 Change::RemoveEntity { entity }
                 | Change::SetComponent { entity, .. }
-                | Change::RemoveComponent { entity, .. } => entity.0.as_str(),
+                | Change::RemoveComponent { entity, .. } => Some(entity.0.as_str()),
             })
             .collect();
         'entities: for id in affected {
@@ -1255,6 +1489,8 @@ fn review_with_race(
         proposal,
         race,
         candidate,
+        generated_models,
+        terrain,
         source,
         review: description,
     })
@@ -1411,6 +1647,77 @@ mod tests {
         let editor = app.world().resource::<Editor>();
         assert!(editor.chat_focus);
         assert_eq!(editor.command.text(), "draft ");
+    }
+
+    #[test]
+    fn dropped_image_becomes_a_chat_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let image = temp.path().join("concept.PNG");
+        image::RgbImage::new(2, 2).save(&image).unwrap();
+        let mut app = App::new();
+        app.insert_resource(Editor {
+            chat_open: true,
+            ..default()
+        })
+        .insert_resource(StudioSession::new())
+        .init_resource::<settings::SettingsView>()
+        .add_message::<FileDragAndDrop>()
+        .add_systems(Update, (dropped_proposals, poll_references).chain());
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: image,
+        });
+        app.update();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.world().resource::<Editor>().reference_job.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update();
+        }
+        let editor = app.world().resource::<Editor>();
+        assert!(editor.chat_focus);
+        assert_eq!(editor.references.len(), 1, "{:?}", editor.reference_error);
+        assert_eq!(editor.references[0].name, "concept.PNG");
+    }
+
+    #[test]
+    fn submitted_reference_stays_with_its_chat_for_followups_until_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("concept.png");
+        let pixels = image::RgbImage::from_pixel(2, 2, image::Rgb([48, 120, 230]));
+        pixels.save(&source).unwrap();
+        let mut editor = Editor {
+            command: "Model this".into(),
+            references: vec![reference_images::ReferenceImage::load(&source).unwrap()],
+            ..default()
+        };
+        let original = editor.chat_history.active_id();
+        record_chat_submission(&mut editor);
+        std::fs::remove_file(&source).unwrap();
+
+        chat::tab_action(&mut editor, chat::TabAction::New);
+        assert!(editor.references.is_empty());
+        chat::tab_action(&mut editor, chat::TabAction::Open(original));
+
+        editor.command = "Fix the proportions".into();
+        record_chat_submission(&mut editor);
+        assert_eq!(editor.references.len(), 1);
+        let staged = editor.references[0].write_to(temp.path(), 0).unwrap();
+        assert_eq!(image::open(staged).unwrap().to_rgb8(), pixels);
+        let turns = editor.chat_history.turns_mut(original);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].references, ["concept.png"]);
+        assert_eq!(turns[1].references, ["concept.png"]);
+        assert_eq!(turns[1].prompt, "Fix the proportions");
+
+        clear_references(&mut editor);
+        chat::tab_action(&mut editor, chat::TabAction::New);
+        chat::tab_action(&mut editor, chat::TabAction::Open(original));
+        assert!(editor.references.is_empty());
     }
 
     #[test]

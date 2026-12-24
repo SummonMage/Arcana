@@ -1,0 +1,11 @@
+[package]
+name = "arcana-terrain"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Offline terrain baking and heightfield derivation for Arcana"
+
+[dependencies]
+arcana-project.workspace = true
+png = "0.18"
+thiserror.workspace = true

@@ -23,13 +23,166 @@ use arcana_studio::session::StudioSession;
 use arcana_studio::spawn_targeting::{SpawnResult, SpawnTargeting};
 
 #[test]
+fn full_density_indexed_glb_survives_placement_and_export() {
+    use arcana_content::{AssetInfo, AssetRights};
+    use arcana_project::ContentModel;
+
+    let dir = tempfile::tempdir().unwrap();
+    // The default fixture exceeds the previous byte and geometry limits.
+    // Set this path to exercise the same workflow with the original provider output.
+    let (source, vertices, triangles) = match std::env::var_os("ARCANA_TEST_TRELLIS_GLB") {
+        Some(path) => (std::path::PathBuf::from(path), 620_295, 1_418_924),
+        None => {
+            let path = dir.path().join("dense.glb");
+            let vertices = 800_000;
+            let triangles = 2_100_000;
+            std::fs::write(&path, dense_glb(vertices, triangles, 1)).unwrap();
+            (path, vertices, triangles)
+        }
+    };
+    let original = std::fs::read(&source).unwrap();
+    let root = dir.path().join("project");
+    let mut session = seeded_session();
+    session.save_new_project(&root).unwrap();
+
+    let entry = session
+        .import_local_content(&source, "dense-model", AssetRights::ProjectOwned)
+        .unwrap();
+    assert_eq!(
+        entry.info,
+        AssetInfo::Glb {
+            meshes: 1,
+            vertices,
+            triangles,
+            textures: 0,
+        }
+    );
+    let proposal = session
+        .propose_local_placement("dense-model", "placed-dense-model", [1.0, 0.0, 2.0])
+        .unwrap();
+    session.apply(proposal, EditSource::Manual).unwrap();
+    session.save().unwrap();
+
+    let reopened = StudioSession::from_project(&root).unwrap();
+    let entity = reopened
+        .scene()
+        .unwrap()
+        .entities
+        .iter()
+        .find(|entity| entity.id.0 == "placed-dense-model")
+        .unwrap();
+    assert_eq!(
+        ContentModel::from_entity(entity).unwrap().asset_id,
+        "dense-model"
+    );
+    assert!(reopened.content_model_bytes("dense-model").unwrap() == original);
+    assert!(reopened
+        .content_preview("dense-model")
+        .unwrap()
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let release = dir.path().join("release");
+    let manifest = arcana_export::export_independent(&root, &release).unwrap();
+    let exported = manifest
+        .assets
+        .iter()
+        .find(|asset| asset.id == "dense-model")
+        .unwrap();
+    assert!(std::fs::read(release.join(&exported.path)).unwrap() == original);
+    assert!(arcana_package::verify(&release).is_valid());
+}
+
+#[test]
+fn full_density_indexed_glb_keeps_scene_instancing_bounded() {
+    use arcana_content::{validate, ContentError, ContentFormat, MAX_GLB_TRIANGLES};
+
+    let glb = dense_glb(4, MAX_GLB_TRIANGLES / 2 + 1, 2);
+    assert!(matches!(
+        validate(ContentFormat::Glb, &glb),
+        Err(ContentError::Limit("GLB scene instancing budget"))
+    ));
+}
+
+fn dense_glb(vertices: usize, triangles: usize, instances: usize) -> Vec<u8> {
+    let position_len = vertices * 12;
+    let index_len = triangles * 3 * 4;
+    let bin_len = position_len + index_len;
+    let mut json = serde_json::to_vec(&serde_json::json!({
+        "asset": { "version": "2.0" },
+        "scene": 0,
+        "scenes": [{ "nodes": (0..instances).collect::<Vec<_>>() }],
+        "nodes": vec![serde_json::json!({ "mesh": 0 }); instances],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+        "buffers": [{ "byteLength": bin_len }],
+        "bufferViews": [
+            { "buffer": 0, "byteLength": position_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": position_len, "byteLength": index_len, "target": 34963 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": vertices, "type": "VEC3",
+              "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] },
+            { "bufferView": 1, "componentType": 5125, "count": triangles * 3, "type": "SCALAR" }
+        ]
+    }))
+    .unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let total = 28 + json.len() + bin_len;
+    let mut glb = Vec::with_capacity(total);
+    glb.extend(b"glTF");
+    glb.extend(2u32.to_le_bytes());
+    glb.extend((total as u32).to_le_bytes());
+    glb.extend((json.len() as u32).to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(json);
+    glb.extend((bin_len as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    let positions = glb.len();
+    glb.resize(positions + position_len, 0);
+    // Use the final u32 index on every triangle; no normal attribute is supplied.
+    for component in [3, 7, (vertices - 1) * 3 + 2] {
+        glb[positions + component * 4..][..4].copy_from_slice(&1.0f32.to_le_bytes());
+    }
+    for _ in 0..triangles {
+        glb.extend(1u32.to_le_bytes());
+        glb.extend(2u32.to_le_bytes());
+        glb.extend(((vertices - 1) as u32).to_le_bytes());
+    }
+    glb
+}
+
+#[test]
 fn windowed_load_rejects_missing_project_before_opening_a_window() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_arcana-studio"))
+        .env_remove("PATH")
+        .env("ARCANA_SCULTA", "/missing-build-time-sculta")
         .args(["--window", "missing-studio-test-project"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("studio: project load failed"));
+}
+
+#[test]
+fn startup_stops_before_project_load_or_export_if_bundled_sculta_cannot_run() {
+    let not_a_directory = tempfile::NamedTempFile::new().unwrap();
+    for args in [
+        &["--window", "missing-studio-test-project"][..],
+        &["missing-studio-test-project"][..],
+        &["--export-cosmos", "missing-studio-test-project", "unused"][..],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arcana-studio"))
+            .env("TMPDIR", not_a_directory.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("could not prepare bundled sculta 0.4.7"),
+            "{args:?}: {stderr}"
+        );
+    }
 }
 
 fn component(kind: &str) -> Component {

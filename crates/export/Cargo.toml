@@ -12,4 +12,5 @@ thiserror.workspace = true
 toml.workspace = true
 arcana-package.workspace = true
 arcana-project.workspace = true
+arcana-terrain = { path = "../terrain" }
 arcana-storage.workspace = true

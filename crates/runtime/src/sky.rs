@@ -385,7 +385,24 @@ fn draw_sky(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arcana_project::{CloudPreset, CloudSettings, SkyClouds};
+    use crate::terrain::TerrainGround;
+    use arcana_project::{
+        terrain::{TerrainLayout, TERRAIN_VERSION},
+        CloudPreset, CloudSettings, SkyClouds,
+    };
+    use arcana_terrain::Heightfield;
+    use bevy::{
+        app::PluginsState,
+        camera::{RenderTarget, ScalingMode},
+        core_pipeline::tonemapping::Tonemapping,
+        render::{
+            gpu_readback::{Readback, ReadbackComplete},
+            pipelined_rendering::PipelinedRenderingPlugin,
+        },
+        time::TimeUpdateStrategy,
+        window::ExitCondition,
+        winit::WinitPlugin,
+    };
     use std::time::Duration;
 
     const CLOUDY: SkyEnvironment = SkyEnvironment {
@@ -518,38 +535,26 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires a wgpu adapter; runs headless with a software Vulkan adapter"]
-    fn offscreen_sky_renders_layered_and_volumetric_clouds() {
-        use bevy::{
-            app::PluginsState,
-            camera::RenderTarget,
-            core_pipeline::tonemapping::Tonemapping,
-            render::{
-                gpu_readback::{Readback, ReadbackComplete},
-                pipelined_rendering::PipelinedRenderingPlugin,
-            },
-            time::TimeUpdateStrategy,
-            window::ExitCondition,
-            winit::WinitPlugin,
-        };
+    #[derive(Resource, Default)]
+    struct Frame(Vec<u8>);
 
-        #[derive(Resource, Default)]
-        struct Frame(Vec<u8>);
+    const IMAGE_SIZE: u32 = 256;
 
-        const IMAGE_SIZE: u32 = 256;
-        fn capture(app: &mut App) -> Vec<u8> {
-            for _ in 0..12 {
-                app.update();
-                app.sub_app(RenderApp)
-                    .world()
-                    .resource::<RenderDevice>()
-                    .poll(PollType::wait_indefinitely())
-                    .expect("wait for sky readback");
-            }
-            app.world().resource::<Frame>().0.clone()
+    fn capture(app: &mut App) -> Vec<u8> {
+        for _ in 0..12 {
+            app.update();
+            app.sub_app(RenderApp)
+                .world()
+                .resource::<RenderDevice>()
+                .poll(PollType::wait_indefinitely())
+                .expect("wait for frame readback");
         }
+        let frame = &app.world().resource::<Frame>().0;
+        assert_eq!(frame.len(), (IMAGE_SIZE * IMAGE_SIZE * 4) as usize);
+        frame.clone()
+    }
 
+    fn offscreen_app() -> App {
         let mut app = App::new();
         app.add_plugins(
             DefaultPlugins
@@ -565,7 +570,6 @@ mod tests {
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             200,
         )))
-        .insert_resource(ActiveSky(Some(CLOUDY)))
         .init_resource::<Frame>()
         .add_systems(PostUpdate, sync);
 
@@ -574,8 +578,11 @@ mod tests {
         }
         app.finish();
         app.cleanup();
+        app
+    }
 
-        // 64 BGRA pixels occupy one fully aligned wgpu readback row.
+    fn readback_target(app: &mut App) -> RenderTarget {
+        // Each 256-pixel BGRA row is aligned for wgpu readback.
         let mut image = Image::new_fill(
             Extent3d {
                 width: IMAGE_SIZE,
@@ -590,24 +597,103 @@ mod tests {
         image.texture_descriptor.usage |=
             TextureUsages::COPY_SRC | TextureUsages::RENDER_ATTACHMENT;
         let image = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        app.world_mut()
+            .spawn(Readback::texture(image.clone()))
+            .observe(|event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+                frame.0.clone_from(&event.event().data);
+            });
+        RenderTarget::from(image)
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; runs headless with a software Vulkan adapter"]
+    fn offscreen_terrain_sky_fill_lights_slopes_without_ambient() {
+        let mut app = offscreen_app();
+        let target = readback_target(&mut app);
+        app.world_mut().spawn((
+            Camera3d::default(),
+            target,
+            Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical {
+                    viewport_height: 16.0,
+                },
+                ..OrthographicProjection::default_3d()
+            }),
+            Transform::from_xyz(8.0, 16.0, 8.0).looking_to(Vec3::NEG_Y, Vec3::NEG_Z),
+        ));
+        let layout = TerrainLayout {
+            version: TERRAIN_VERSION,
+            cells_x: 16,
+            cells_z: 16,
+            chunk_cells: 16,
+            spacing_mm: 1000,
+        };
+        let samples = (0..=layout.cells_z)
+            .flat_map(|z| [i32::from(z.min(layout.cells_z - z)) * 500; 17])
+            .collect();
+        let heightfield = Heightfield::new(layout, samples).unwrap();
+        let terrain = TerrainGround::from_heightfield(heightfield, [0.0; 3]);
+        let mesh = terrain.render_chunks().next().unwrap();
+        let world = app.world_mut();
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let mut unfilled_material = terrain.render_material();
+        unfilled_material.emissive = LinearRgba::BLACK;
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(unfilled_material);
+        world.spawn((Mesh3d(mesh), MeshMaterial3d(material.clone())));
+        assert_eq!(world.resource::<GlobalAmbientLight>().brightness, 0.0);
+
+        let without_fill = capture(&mut app);
+        *app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&material)
+            .unwrap() = terrain.render_material();
+        // Compare interior patches of the same slopes, away from the ridge seam.
+        fn green_patch(frame: &[u8], center_y: usize) -> f32 {
+            let size = IMAGE_SIZE as usize;
+            let sum: u32 = (center_y - 8..center_y + 8)
+                .flat_map(|y| (size / 2 - 8..size / 2 + 8).map(move |x| (y * size + x) * 4 + 1))
+                .map(|i| u32::from(frame[i]))
+                .sum();
+            sum as f32 / 256.0
+        }
+        let slopes = |frame: &[u8]| (green_patch(frame, 64), green_patch(frame, 192));
+        let (sun, shade) = slopes(&without_fill);
+        // Allow the changed material to reach the render world.
+        let (filled_sun, filled_shade) = (0..12)
+            .map(|_| slopes(&capture(&mut app)))
+            .find(|(_, lower)| {
+                // A clear sky pixel (~140) while the mesh pipeline compiles is not terrain.
+                *lower < 110.0 && *lower > shade + 5.0
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "fill must visibly lift the shaded slope; baseline {sun}/{shade}, final {:?}",
+                    slopes(&capture(&mut app))
+                )
+            });
+        eprintln!("green (upper, lower): no fill ({sun:.1}, {shade:.1}), fill ({filled_sun:.1}, {filled_shade:.1})");
+        assert!(filled_sun >= sun, "fill must not darken the other slope");
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter; runs headless with a software Vulkan adapter"]
+    fn offscreen_sky_renders_layered_and_volumetric_clouds() {
+        let mut app = offscreen_app();
+        app.world_mut().insert_resource(ActiveSky(Some(CLOUDY)));
+        let target = readback_target(&mut app);
         let camera = app
             .world_mut()
             .spawn((
                 Camera3d::default(),
-                RenderTarget::from(image.clone()),
+                target,
                 Msaa::Sample4,
                 Tonemapping::None,
                 Transform::from_rotation(Quat::from_rotation_x(0.7)),
             ))
             .id();
-        app.world_mut().spawn(Readback::texture(image)).observe(
-            |event: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
-                frame.0.clone_from(&event.event().data);
-            },
-        );
-
         let animated = capture(&mut app);
-        assert_eq!(animated.len(), (IMAGE_SIZE * IMAGE_SIZE * 4) as usize);
         assert_ne!(animated, capture(&mut app));
 
         app.world_mut().resource_mut::<ActiveSky>().0 = Some(authored(CloudSettings {

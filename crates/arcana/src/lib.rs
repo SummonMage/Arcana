@@ -29,6 +29,10 @@
 pub use arcana_project as project;
 pub use arcana_runtime as runtime;
 
+// Optional headless authoring API, without bundled providers.
+#[cfg(feature = "asset-jobs")]
+pub use arcana_asset_jobs as asset_jobs;
+
 // Project data model (canonical source: `arcana_project`).
 pub use arcana_project::{
     default_scene_path, edit_preserves_progress, load_project, validate_race, validate_scene,

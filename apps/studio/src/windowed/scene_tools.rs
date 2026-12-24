@@ -3,15 +3,20 @@
 
 use super::*;
 use arcana_mage_bridge::BridgeSession;
+use arcana_project::terrain::{
+    TerrainBrush, TerrainEditRecipe, TerrainFalloff, TerrainLayout, TerrainOperation,
+    TerrainRecipe, TerrainShape, TerrainSource, TERRAIN_VERSION,
+};
 use arcana_project::{
     CloudSettings, ParticleEmitter, PlayerController, PlayerCustomization, PlayerVisual, Race,
     Scene, SkyClouds, SkyEnvironment, SunShafts, WalkablePlatform, WaterSurface,
 };
 use arcana_runtime::scene::{parse_transform, BoxMesh};
 use arcana_storage::AssetRecord;
+use arcana_terrain::TerrainBake;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 pub(super) const FENCE: &str = "```arcana-edits";
@@ -57,7 +62,7 @@ const COMPONENTS: &[ComponentSpec] = &[
     },
     ComponentSpec {
         kind: PlayerController::KIND,
-        describe: r#"{"spawn":[footX,footY,footZ],"size":1,"speed":4}; all required. Creates the walking player with gravity, platform collision and a follow camera. Put spawn on the floor, use a separate entity, and add at most one controller. Edit its appearance with PlayerVisual. Default controls: WASD moves and R resets the player."#,
+        describe: r#"{"spawn":[footX,footY,footZ],"size":1,"speed":4}; all required. Creates the walking player with gravity, platform collision and a follow camera. Put spawn on the floor, use a separate entity, and add at most one controller. Use setPlayerModel for a modeled avatar or setPlayerVisual for built-in parts. Default controls: WASD moves and R resets the player."#,
         validate: |data| {
             object_keys(data, &["spawn", "size", "speed"])
                 && serde_json::from_value::<PlayerController>(data.clone())
@@ -122,6 +127,14 @@ const COMPONENTS: &[ComponentSpec] = &[
         kind: arcana_project::Fog::KIND,
         describe: r#"{"enabled":true,"color":[0.55,0.63,0.72],"density":0.06,"start_distance":3}; defaults shown. Scene-wide distance fog on geometry, no Transform needed. Linear RGB 0..1, density 0..4 per world unit, start distance 0..10000 world units."#,
         validate: |data| arcana_project::Fog::from_data(data).is_some(),
+    },
+    ComponentSpec {
+        kind: arcana_project::ContentModel::KIND,
+        describe: r#"{"asset_id":"exact-glb-asset-id"}; display a registered GLB or one declared by generateModel in this batch at the entity's Transform. For a walking avatar use setPlayerModel instead, which mounts the GLB at the controller's feet."#,
+        validate: |data| {
+            serde_json::from_value::<arcana_project::ContentModel>(data.clone())
+                .is_ok_and(|model| !model.asset_id.trim().is_empty())
+        },
     },
 ];
 
@@ -283,6 +296,16 @@ fn default_limit() -> usize {
 pub(super) struct Inspection {
     entities: Vec<Value>,
     assets: Vec<Value>,
+    terrain: Result<
+        Option<(
+            arcana_project::terrain::TerrainRef,
+            arcana_terrain::TerrainVisualBake,
+        )>,
+        String,
+    >,
+    terrain_recipe: Result<Option<(TerrainLayout, TerrainEditRecipe)>, String>,
+    content: Result<arcana_content::ContentCatalog, String>,
+    pub(super) project_root: Option<std::path::PathBuf>,
 }
 
 impl Inspection {
@@ -295,7 +318,151 @@ impl Inspection {
             .collect();
         entities.sort_by(|a, b| record_id(a).cmp(record_id(b)));
         assets.sort_by(|a, b| record_id(a).cmp(record_id(b)));
-        Self { entities, assets }
+        Self {
+            entities,
+            assets,
+            terrain: StudioSession::terrain_visual_for(session.project_root(), scene)
+                .map_err(|e| e.to_string()),
+            terrain_recipe: StudioSession::terrain_recipe_for(session.project_root(), scene)
+                .map_err(|e| e.to_string()),
+            content: session.content_catalog().map_err(|e| e.to_string()),
+            project_root: session.project_root().map(std::path::Path::to_path_buf),
+        }
+    }
+
+    pub(super) fn terrain(&self, query: TerrainQuery) -> Result<Value, String> {
+        match query {
+            TerrainQuery::Generate { settings } => settings.draft()?.preview(),
+            TerrainQuery::Draft { draft } => draft.preview(),
+            TerrainQuery::Inspect => match self.terrain.as_ref().map_err(Clone::clone)? {
+                Some((reference, baked)) => Ok(json!({
+                    "present": true, "origin": reference.origin, "layout": baked.heightfield.layout(),
+                    "layers": baked.paint.keys().collect::<Vec<_>>(),
+                    "masks": baked.masks.keys().collect::<Vec<_>>(),
+                    "biomes": baked.biomes, "water": baked.water, "scatterCount": baked.scatter.len(),
+                })),
+                None => Ok(json!({"present": false})),
+            },
+            TerrainQuery::Sample { points } => {
+                if points.is_empty()
+                    || points.len() > 32
+                    || !points.iter().flatten().all(|p| p.is_finite())
+                {
+                    return Err("Terrain sampling requires 1–32 finite [x,z] world points".into());
+                }
+                let Some((reference, baked)) = self.terrain.as_ref().map_err(Clone::clone)? else {
+                    return Ok(json!({"present": false}));
+                };
+                let heights: Vec<_> = points
+                    .iter()
+                    .map(|[x, z]| {
+                        baked
+                            .heightfield
+                            .ground_height(x - reference.origin[0], z - reference.origin[2])
+                            .map(|y| y + reference.origin[1])
+                    })
+                    .collect();
+                Ok(json!({"present": true, "heights": heights}))
+            }
+            TerrainQuery::Operations { offset } => {
+                let Some((_, recipe)) = self.terrain_recipe.as_ref().map_err(Clone::clone)? else {
+                    return Ok(json!({"present": false}));
+                };
+                let operations = recipe
+                    .operations
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(8)
+                    .map(|(index, op)| {
+                        let data = if bounded_len(op, 1024).is_some() {
+                            json!(op)
+                        } else {
+                            json!({"truncated": true})
+                        };
+                        json!({"index": index, "operation": data})
+                    })
+                    .collect::<Vec<_>>();
+                Ok(
+                    json!({"total": recipe.operations.len(), "offset": offset, "operations": operations}),
+                )
+            }
+            TerrainQuery::Edit { edit } => {
+                let origin = self
+                    .terrain
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .as_ref()
+                    .ok_or("There is no active terrain to edit")?
+                    .0
+                    .origin;
+                let draft = edit.resolve(
+                    self.terrain_recipe.as_ref().map_err(Clone::clone)?.as_ref(),
+                    origin,
+                )?;
+                let bake = StudioSession::preview_terrain_for(
+                    self.project_root.as_deref(),
+                    draft.layout,
+                    &draft.recipe,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(json!({
+                    "layout": draft.layout, "origin": draft.origin, "operationCount": draft.recipe.operations.len(),
+                    "minimumMm": bake.heightfield.samples_mm().iter().min(),
+                    "maximumMm": bake.heightfield.samples_mm().iter().max(),
+                    "proposal": {"version":1,"operations":[{"op":"editTerrain","edit":edit}]}
+                }))
+            }
+            TerrainQuery::Remove => {
+                if self.terrain.as_ref().map_err(Clone::clone)?.is_none() {
+                    return Err("There is no active terrain to remove".into());
+                }
+                Ok(json!({"proposal":{"version":1,"operations":[{"op":"removeTerrain"}]}}))
+            }
+        }
+    }
+
+    pub(super) fn content(&self, query: ContentQuery) -> Result<Value, String> {
+        let catalog = || self.content.as_ref().map_err(Clone::clone);
+        let summarize = |entry: &arcana_content::CatalogEntry| {
+            json!({
+                "id": entry.asset_id, "label": entry.label, "format": entry.format,
+                "info": entry.info, "redistributable": entry.rights.redistributable(),
+            })
+        };
+        match query {
+            ContentQuery::Inspect { id } => catalog()?
+                .get(&arcana_project::AssetId(id))
+                .map(summarize)
+                .ok_or_else(|| "Unknown catalog asset".into()),
+            ContentQuery::ModelSource { id } => {
+                let source =
+                    StudioSession::content_model_source_for(self.project_root.as_deref(), &id)
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "No saved Sculta source for that asset".to_string())?;
+                Ok(json!({"id": id, "source": source}))
+            }
+            ContentQuery::Search {
+                text,
+                format,
+                redistributable_only,
+            } => {
+                if text.len() > 160 {
+                    return Err("Catalog search text is too long".into());
+                }
+                let entries: Vec<_> = catalog()?
+                    .search(&arcana_content::CatalogQuery {
+                        text,
+                        format,
+                        redistributable_only,
+                        limit: 16,
+                    })
+                    .into_iter()
+                    .map(summarize)
+                    .collect();
+                Ok(json!({"entries": entries}))
+            }
+        }
     }
 
     pub(super) fn query(&self, args: Value) -> Result<Value, String> {
@@ -433,11 +600,30 @@ Operations run in order as one reviewed batch, at most 64. Additional operation 
 {"op":"setComponent","entity":"id","component":{"kind":"Transform","data":{"translation":[1,0,0]}}}
 {"op":"setClouds","settings":{"enabled":true,"mode":"volumetric"}}
 {"op":"setPlayerVisual","visual":{"mode":"preset","preset":"robot"}}
+{"op":"generateModel","assetId":"stone-lantern","candidate":1}
+{"op":"setPlayerModel","assetId":"modeled-human"}
+{"op":"createEntity","id":"lantern-by-path","components":[{"kind":"Transform","data":{"translation":[2,0,1]}},{"kind":"ContentModel","data":{"asset_id":"stone-lantern"}}]}
 {"op":"removeComponent","entity":"id","kind":"Transform"}
 {"op":"setRace","checkpoints":["id1","id2","id3"],"timeLimitMs":null}
 {"op":"clearRace"}
 setComponent adds or replaces the ENTIRE component. Preserve any fields and objects unrelated to
 the request. Reference exact existing IDs or create new unique IDs before referring to them.
+For props, buildings or decorations, design new GLB models with generateModel, then place them
+with createEntity + Transform + ContentModel in the same block. Build a recognizable silhouette
+and colored details from the description, not a placeholder box.
+Pass a self-contained Sculta v0.4.7 pipe script to model_review as the source string, with escaped JSON
+newlines and quotes. Studio evaluates with --no-fs --strict --scene: no file reads or imports.
+Use named assignments for scene parts and pipe operations with |, e.g.
+`base = box(0.5,0.5,0.1,z0=0) | mat("stone", color=(0.35,0.37,0.4), roughness=0.9)`.
+Sculta works in metres and is Z-up; model the base at Z=0. GLB export converts to Y-up,
+so Studio Transform placement still uses Y for height. Language reference:
+https://github.com/wrong-nebula/sculta/blob/v0.4.7/docs/reference/language-and-formats.md
+Make at most four models per proposal and reuse asset IDs for repeated placements. Choose unique
+IDs for new or revised models. To replace a placed model, set its ContentModel component to
+the revised asset's new ID (preserve any other fields). Inspect the surface height or sample
+terrain before choosing Y. GLBs are visual; add a collider when the prop needs collision.
+Studio bakes and previews the models, and writes the assets and their sources only on Accept.
+Do not claim an external model service ran.
 Use setClouds for cloud requests, with only the requested settings from the SkyEnvironment
 catalog. No entity ID is needed; this edits the existing sky or creates a blue one if absent.
 For a first request to add 3D clouds, emit only {"enabled":true,"mode":"volumetric"}
@@ -451,8 +637,16 @@ Use enabled:true when adding or showing clouds, enabled:false to hide them witho
 their settings, and animated:false to freeze motion.
 For sky color, edit SkyEnvironment, preserving its clouds; create it first if setting both
 a custom sky color and clouds in a scene without a sky.
-For walking character changes, use setPlayerVisual on the actual PlayerController, never a
-separate decorative entity. It replaces the whole visual; preserve unrelated colors and parts.
+When asked to model a walking character (including replacing the player with a newly modeled
+human), use Sculta and model_review, not a preset or Studio's built-in character parts.
+Use the existing PlayerController size as the avatar's height in metres. Model feet at Sculta
+Z=0, centered horizontally, and check the proportions, feet and height in the review.
+In the final batch put generateModel with the accepted candidate first, then setPlayerModel
+with the same assetId. Studio attaches it to the active PlayerController without changing
+movement, collision or spawn. Do not create a decorative entity for the avatar.
+Use setPlayerVisual only for built-in parts or presets; it replaces the whole visual and
+switches away from a GLB avatar. Preserve unrelated colors and parts when editing it.
+Both player operations target the active controller automatically; omit entity.
 If a controller doesn't exist, create one first in the same ordered batch.
 For in-game appearance selection or character creation, set PlayerCustomization on that same
 controller with named choices (including custom parts and colors when requested); preserve
@@ -517,13 +711,299 @@ enum Operation {
         reset_to_baseline: bool,
     },
     SetPlayerVisual {
+        entity: Option<EntityId>,
         visual: PlayerVisual,
+    },
+    SetPlayerModel {
+        #[serde(rename = "assetId")]
+        asset_id: String,
     },
     SetRace {
         checkpoints: Vec<EntityId>,
         time_limit_ms: Option<u64>,
     },
     ClearRace,
+    SetTerrain {
+        draft: TerrainDraft,
+    },
+    EditTerrain {
+        edit: TerrainEdit,
+    },
+    RemoveTerrain,
+    GenerateModel {
+        #[serde(rename = "assetId")]
+        asset_id: String,
+        source: String,
+    },
+}
+
+/// The same typed inputs are accepted by terrainDraft preview and final edits.
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TerrainDraft {
+    pub(super) layout: TerrainLayout,
+    pub(super) recipe: TerrainEditRecipe,
+    pub(super) origin: [f32; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum TerrainQuery {
+    Inspect,
+    Sample {
+        points: Vec<[f32; 2]>,
+    },
+    Draft {
+        draft: TerrainDraft,
+    },
+    Generate {
+        settings: TerrainGeneration,
+    },
+    Operations {
+        #[serde(default)]
+        offset: usize,
+    },
+    Edit {
+        edit: TerrainEdit,
+    },
+    Remove,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TerrainEdit {
+    #[serde(default)]
+    append: Vec<TerrainOperation>,
+    #[serde(default)]
+    replace: BTreeMap<usize, TerrainOperation>,
+    #[serde(default)]
+    remove: Vec<usize>,
+    origin: Option<[f32; 3]>,
+}
+
+impl TerrainEdit {
+    fn resolve(
+        &self,
+        active: Option<&(TerrainLayout, TerrainEditRecipe)>,
+        origin: [f32; 3],
+    ) -> Result<TerrainDraft, String> {
+        let (layout, recipe) = active.ok_or("There is no active terrain to edit")?;
+        let remove: BTreeSet<_> = self.remove.iter().copied().collect();
+        if self.append.is_empty()
+            && self.replace.is_empty()
+            && remove.is_empty()
+            && self.origin.is_none()
+        {
+            return Err("Provide at least one terrain edit".into());
+        }
+        if remove.len() != self.remove.len()
+            || remove.iter().any(|i| self.replace.contains_key(i))
+            || remove
+                .iter()
+                .chain(self.replace.keys())
+                .any(|i| *i >= recipe.operations.len())
+        {
+            return Err("Use distinct existing operation indices; do not remove and replace the same operation".into());
+        }
+        let origin = self.origin.unwrap_or(origin);
+        if !origin.iter().all(|coord| coord.is_finite()) {
+            return Err("Terrain origin must be finite".into());
+        }
+        let mut recipe = recipe.clone();
+        recipe.operations = recipe
+            .operations
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !remove.contains(index))
+            .map(|(index, op)| self.replace.get(&index).cloned().unwrap_or(op))
+            .chain(self.append.iter().cloned())
+            .collect();
+        recipe
+            .validate(*layout)
+            .map_err(|error| error.to_string())?;
+        Ok(TerrainDraft {
+            layout: *layout,
+            recipe,
+            origin,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TerrainGeneration {
+    style: TerrainStyle,
+    center: Option<[f32; 3]>,
+    size: Option<[u16; 2]>,
+    relief: Option<u16>,
+    feature_size: Option<u16>,
+    seed: Option<u32>,
+    clearing: Option<TerrainClearing>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TerrainStyle {
+    Flat,
+    Hills,
+    Ridges,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerrainClearing {
+    center: [f32; 3],
+    radius: f32,
+}
+
+impl TerrainGeneration {
+    fn draft(self) -> Result<TerrainDraft, String> {
+        let [x, y, z] = self.center.unwrap_or([0.0; 3]);
+        let [width, depth] = self.size.unwrap_or([96; 2]);
+        let relief = self.relief.unwrap_or(20);
+        let feature_cells = self.feature_size.unwrap_or(12);
+        if ![x, y, z].into_iter().all(|v| v.abs() <= 10_000.0) {
+            return Err("Terrain center must be within ±10,000 m on each axis".into());
+        }
+        if ![width, depth].into_iter().all(|v| (16..=512).contains(&v))
+            || relief > 128
+            || !(2..=256).contains(&feature_cells)
+        {
+            return Err(
+                "Terrain size must be 16–512 m per axis, relief 0–128 m, feature_size 2–256 m"
+                    .into(),
+            );
+        }
+        let amplitude_mm = i32::from(relief) * 1000;
+        let shape = match self.style {
+            TerrainStyle::Flat => TerrainShape::Flat,
+            TerrainStyle::Hills => TerrainShape::Hills {
+                amplitude_mm,
+                feature_cells,
+            },
+            TerrainStyle::Ridges => TerrainShape::Ridges {
+                amplitude_mm,
+                feature_cells,
+            },
+        };
+        let layout = TerrainLayout {
+            version: TERRAIN_VERSION,
+            cells_x: width,
+            cells_z: depth,
+            spacing_mm: 1000,
+            chunk_cells: 32,
+        };
+        let origin = [x - f32::from(width) / 2.0, y, z - f32::from(depth) / 2.0];
+        let mut operations = Vec::new();
+        if let Some(TerrainClearing {
+            center: [cx, cy, cz],
+            radius,
+        }) = self.clearing
+        {
+            let [lx, lz] = [cx - origin[0], cz - origin[2]];
+            let height = cy - y;
+            // Include the nearest grid vertices outside the requested circle so
+            // interpolation stays at the requested elevation at its edge.
+            let padded = radius + 1.5;
+            if !(1.0..=256.0).contains(&radius)
+                || !lx.is_finite()
+                || !lz.is_finite()
+                || !(padded..=f32::from(width) - padded).contains(&lx)
+                || !(padded..=f32::from(depth) - padded).contains(&lz)
+                || !(-1000.0..=1000.0).contains(&height)
+            {
+                return Err(
+                    "The clearing must fit inside the terrain with 1.5 m of room beyond its radius (1–256 m); its Y must be within 1000 m of the terrain base. Enlarge or recenter the terrain if needed."
+                        .into(),
+                );
+            }
+            operations.push(TerrainOperation::Flatten {
+                brush: TerrainBrush {
+                    center_mm: [(lx * 1000.0).round() as i32, (lz * 1000.0).round() as i32],
+                    radius_mm: (padded * 1000.0).ceil() as u32,
+                    falloff: TerrainFalloff::Constant,
+                },
+                target_mm: (height * 1000.0).round() as i32,
+                strength: arcana_project::terrain::MAX_TERRAIN_WEIGHT,
+            });
+        }
+        Ok(TerrainDraft {
+            layout,
+            recipe: TerrainEditRecipe {
+                version: TERRAIN_VERSION,
+                source: TerrainSource::Generated {
+                    recipe: TerrainRecipe {
+                        version: TERRAIN_VERSION,
+                        seed: self.seed.unwrap_or(42),
+                        base_mm: 0,
+                        shape,
+                    },
+                },
+                operations,
+            },
+            origin,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ContentQuery {
+    Inspect {
+        id: String,
+    },
+    ModelSource {
+        id: String,
+    },
+    Search {
+        #[serde(default)]
+        text: String,
+        format: Option<arcana_content::ContentFormat>,
+        #[serde(default)]
+        redistributable_only: bool,
+    },
+}
+
+impl TerrainDraft {
+    fn preview(&self) -> Result<Value, String> {
+        let baked = self.bake()?;
+        let samples = baked.heightfield.samples_mm();
+        Ok(json!({
+            "layout": self.layout,
+            "origin": self.origin,
+            "minimumMm": samples.iter().min(),
+            "maximumMm": samples.iter().max(),
+            "changedChunks": baked.changed_height_chunks().len(),
+            "proposal": { "version": 1, "operations": [{ "op": "setTerrain", "draft": self }] },
+            "applied": false
+        }))
+    }
+
+    pub(super) fn change(&self) -> Change {
+        Change::SetTerrain {
+            layout: self.layout,
+            recipe: self.recipe.clone(),
+            origin: self.origin,
+        }
+    }
+
+    /// The author worker cannot resolve external inputs. Only asset-free
+    /// generated drafts are previewable here, even if an asset ID is known.
+    pub(super) fn bake(&self) -> Result<TerrainBake, String> {
+        if !self.origin.iter().all(|coord| coord.is_finite()) {
+            return Err("Terrain origin must be finite".into());
+        }
+        if !matches!(self.recipe.source, TerrainSource::Generated { .. })
+            || self
+                .recipe
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, TerrainOperation::Scatter { .. }))
+        {
+            return Err("MAGE terrain drafts require a generated source and cannot use asset references yet.".into());
+        }
+        TerrainBake::bake(self.layout, &self.recipe, |_| None).map_err(|error| error.to_string())
+    }
 }
 
 fn validate_id(id: &EntityId) -> Result<(), String> {
@@ -622,7 +1102,17 @@ fn cloud_change(
     }
 }
 
+#[cfg(test)]
 pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, String> {
+    plan_at(text, revision, scene, None)
+}
+
+pub(super) fn plan_at(
+    text: &str,
+    revision: u64,
+    scene: &Scene,
+    project_root: Option<&std::path::Path>,
+) -> Result<Draft, String> {
     let Batch {
         version,
         operations,
@@ -635,6 +1125,7 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
     }
     let mut changes = Vec::new();
     let mut race = None;
+    let mut terrain = false;
     for (index, operation) in operations.into_iter().enumerate() {
         let result = (|| {
             let change = match operation {
@@ -689,7 +1180,7 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
                         .map_err(|error| error.to_string())?;
                     cloud_change(&current, settings, sky_color, reset_to_baseline)?
                 }
-                Operation::SetPlayerVisual { visual } => {
+                Operation::SetPlayerVisual { entity, visual } => {
                     if !visual.is_valid() {
                         return Err("Invalid PlayerVisual settings".into());
                     }
@@ -700,6 +1191,18 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
                         .iter()
                         .find(|entity| PlayerController::from_entity(entity).is_some())
                         .ok_or("Add a PlayerController before setting the player appearance")?;
+                    if entity.as_ref().is_some_and(|id| id != &player.id) {
+                        return Err(format!(
+                            "setPlayerVisual targets the active PlayerController ({})",
+                            player.id.0
+                        ));
+                    }
+                    if arcana_project::ContentModel::from_entity(player).is_some() {
+                        changes.push(Change::RemoveComponent {
+                            entity: player.id.clone(),
+                            kind: arcana_project::ContentModel::KIND.into(),
+                        });
+                    }
                     if let Some(mut customization) = PlayerCustomization::from_entity(player) {
                         let index = customization.default_index();
                         customization.presets[index].visual = visual.clone();
@@ -719,6 +1222,24 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
                             data: serde_json::to_value(&visual)
                                 .map_err(|error| error.to_string())?,
                         },
+                    }
+                }
+                Operation::SetPlayerModel { asset_id } => {
+                    let current = BridgeSession::simulate_changes(scene, &changes)
+                        .map_err(|error| error.to_string())?;
+                    let player = current
+                        .entities
+                        .iter()
+                        .find(|entity| PlayerController::from_entity(entity).is_some())
+                        .ok_or("Add a PlayerController before attaching a player model")?;
+                    let component = ComponentInput {
+                        kind: arcana_project::ContentModel::KIND.into(),
+                        data: serde_json::json!({ "asset_id": asset_id }),
+                    };
+                    validate_component(&component)?;
+                    Change::SetComponent {
+                        entity: player.id.clone(),
+                        component: component.into(),
                     }
                 }
                 Operation::SetRace {
@@ -755,6 +1276,50 @@ pub(super) fn plan(text: &str, revision: u64, scene: &Scene) -> Result<Draft, St
                     race = Some(None);
                     return Ok(());
                 }
+                Operation::GenerateModel { asset_id, source } => {
+                    Change::GenerateModel { asset_id, source }
+                }
+                Operation::SetTerrain { draft } => {
+                    if terrain {
+                        return Err("Draft terrain at most once".into());
+                    }
+                    draft.bake()?;
+                    terrain = true;
+                    draft.change()
+                }
+                Operation::EditTerrain { edit } => {
+                    if terrain {
+                        return Err("Edit terrain at most once per batch".into());
+                    }
+                    let origin = scene
+                        .terrain()
+                        .map_err(|error| error.to_string())?
+                        .ok_or("There is no active terrain to edit")?
+                        .origin;
+                    let active = StudioSession::terrain_recipe_for(project_root, scene)
+                        .map_err(|error| error.to_string())?;
+                    terrain = true;
+                    let draft = edit.resolve(active.as_ref(), origin)?;
+                    Change::SetTerrain {
+                        layout: draft.layout,
+                        recipe: draft.recipe,
+                        origin: draft.origin,
+                    }
+                }
+                Operation::RemoveTerrain => {
+                    if terrain {
+                        return Err("Edit terrain at most once per batch".into());
+                    }
+                    if scene
+                        .terrain()
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                    {
+                        return Err("There is no active terrain to remove".into());
+                    }
+                    terrain = true;
+                    Change::RemoveTerrain
+                }
             };
             changes.push(change);
             Ok(())
@@ -780,6 +1345,62 @@ mod tests {
                 entities: vec![],
             },
         )
+    }
+
+    #[test]
+    fn generate_model_plans_source_without_running_sculta() {
+        let source = "base = box(0.5,0.5,0.1,z0=0)\npost = cyl(0.1,1,z0=0.1)";
+        let batch = json!({
+            "version": 1,
+            "operations": [{"op":"generateModel","assetId":"trail-lantern","source":source}],
+        });
+        let (proposal, _) = plan(&batch.to_string(), 0).unwrap();
+        assert_eq!(
+            proposal.changes,
+            vec![Change::GenerateModel {
+                asset_id: "trail-lantern".into(),
+                source: source.into(),
+            }]
+        );
+        assert!(proposal.requires_explicit_approval());
+
+        let legacy_batch = json!({
+            "version": 1,
+            "operations": [{"op":"generateModel","assetId":"trail-lantern","recipe":{}}],
+        });
+        assert!(plan(&legacy_batch.to_string(), 0).is_err());
+        let non_string_batch = json!({
+            "version": 1,
+            "operations": [{"op":"generateModel","assetId":"trail-lantern","source":{}}],
+        });
+        assert!(plan(&non_string_batch.to_string(), 0).is_err());
+    }
+
+    #[test]
+    fn player_visual_accepts_the_active_entity_and_replaces_a_model() {
+        let scene = Scene::from_json(
+            r#"{"name":"test","entities":[{"id":"hero","components":[
+                {"kind":"PlayerController","data":{"spawn":[2,0,1],"size":1,"speed":4}},
+                {"kind":"ContentModel","data":{"asset_id":"modeled-human"}}
+            ]}]}"#,
+        )
+        .unwrap();
+        let batch = |entity: &str| {
+            json!({"version":1,"operations":[
+                {"op":"setPlayerVisual","entity":entity,"visual":{"mode":"preset","preset":"robot"}}
+            ]})
+            .to_string()
+        };
+        let (proposal, _) = super::plan(&batch("hero"), 0, &scene).unwrap();
+        let after = BridgeSession::simulate_changes(&scene, &proposal.changes).unwrap();
+        let player = &after.entities[0];
+        assert!(arcana_project::ContentModel::from_entity(player).is_none());
+        assert!(PlayerVisual::from_entity(player).is_some());
+        assert_eq!(
+            PlayerController::from_entity(player),
+            PlayerController::from_entity(&scene.entities[0])
+        );
+        assert!(super::plan(&batch("not-hero"), 0, &scene).is_err());
     }
 
     fn apply_cloud_edits(session: &mut StudioSession, operations: Value) -> SkyEnvironment {

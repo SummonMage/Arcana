@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod terrain;
+
 /// A data-only scene plugin that replaces its host entity's marker with a
 /// horizontal platform. `top` is the walkable surface, not the mesh center.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -477,6 +479,41 @@ pub struct Entity {
     pub components: Vec<Component>,
 }
 
+/// A placed, project-owned GLB referenced by its inventory ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentModel {
+    pub asset_id: String,
+}
+
+impl ContentModel {
+    pub const KIND: &'static str = "ContentModel";
+
+    pub fn from_entity(entity: &Entity) -> Option<Self> {
+        let component = entity.components.iter().find(|c| c.kind == Self::KIND)?;
+        let model: Self = serde_json::from_value(component.data.clone()).ok()?;
+        (!model.asset_id.trim().is_empty()).then_some(model)
+    }
+}
+
+/// Stable address for a validated bake recipe and its immutable input IDs.
+pub fn terrain_path(
+    layout: terrain::TerrainLayout,
+    recipe: &terrain::TerrainEditRecipe,
+) -> Result<String, ProjectError> {
+    use sha2::{Digest, Sha256};
+
+    recipe
+        .validate(layout)
+        .map_err(|e| ProjectError::Scene(e.to_string()))?;
+    let inputs =
+        serde_json::to_vec(&(layout, recipe)).map_err(|e| ProjectError::Scene(e.to_string()))?;
+    Ok(format!(
+        "assets/terrain/{:x}.arcterrain",
+        Sha256::digest(inputs)
+    ))
+}
+
 mod materials;
 pub use materials::{MaterialId, MaterialKind, ParticleEffect, ParticleEmitter, WaterSurface};
 
@@ -494,6 +531,69 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Read the singleton terrain authored with this scene.
+    pub fn terrain(&self) -> Result<Option<terrain::TerrainRef>, ProjectError> {
+        let mut terrain = self
+            .entities
+            .iter()
+            .flat_map(|e| &e.components)
+            .filter(|c| c.kind == "Terrain");
+        let Some(component) = terrain.next() else {
+            return Ok(None);
+        };
+        if terrain.next().is_some() {
+            return Err(ProjectError::Scene("multiple Terrain components".into()));
+        }
+        let reference: terrain::TerrainRef = serde_json::from_value(component.data.clone())
+            .map_err(|e| ProjectError::Scene(format!("Terrain: {e}")))?;
+        reference.validate()?;
+        Ok(Some(reference))
+    }
+
+    /// Replace the singleton terrain without altering unrelated components.
+    pub fn set_terrain(
+        &mut self,
+        reference: Option<terrain::TerrainRef>,
+    ) -> Result<(), ProjectError> {
+        const ID: &str = "arcana-terrain";
+        let component = reference
+            .map(|reference| -> Result<Component, ProjectError> {
+                reference.validate()?;
+                Ok(Component {
+                    kind: "Terrain".into(),
+                    data: serde_json::to_value(reference)
+                        .map_err(|e| ProjectError::Scene(e.to_string()))?,
+                })
+            })
+            .transpose()?;
+        if self.entities.iter().any(|entity| {
+            entity.id.0 == ID
+                && (entity.components.len() != 1 || entity.components[0].kind != "Terrain")
+        }) {
+            return Err(ProjectError::Scene(format!(
+                "entity ID {ID} is reserved for terrain"
+            )));
+        }
+        self.entities.retain_mut(|entity| {
+            let was_terrain = entity
+                .components
+                .iter()
+                .any(|component| component.kind == "Terrain");
+            entity
+                .components
+                .retain(|component| component.kind != "Terrain");
+            !was_terrain || !entity.components.is_empty()
+        });
+        if let Some(component) = component {
+            self.entities.push(Entity {
+                id: EntityId(ID.into()),
+                prefab: None,
+                components: vec![component],
+            });
+        }
+        Ok(())
+    }
+
     /// Parse a scene from JSON text (the on-disk `*.scene.json` shape).
     pub fn from_json(text: &str) -> Result<Self, ProjectError> {
         serde_json::from_str(text).map_err(|e| ProjectError::Scene(e.to_string()))
@@ -591,6 +691,9 @@ pub enum ProjectError {
 /// Validate a scene: unique entity IDs, non-empty names, components present.
 pub fn validate_scene(scene: &Scene) -> Report {
     let mut report = Report::default();
+    if let Err(error) = scene.terrain() {
+        report.push(None, error.to_string());
+    }
     if scene.name.trim().is_empty() {
         report.push(None, "scene name must not be empty");
     }

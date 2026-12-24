@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arcana_export::{
-    default_release_version, export_commercial_sample, export_cosmos_stub, export_independent,
-    CosmosManifest, COSMOS_MANIFEST_FILE, COSMOS_MANIFEST_KIND, PROJECT_MANIFEST_FILE,
+    default_release_version, export_commercial_sample, export_cosmos, export_cosmos_stub,
+    export_independent, CosmosManifest, COSMOS_MANIFEST_FILE, COSMOS_MANIFEST_KIND,
+    PROJECT_MANIFEST_FILE,
 };
 use arcana_package::{GuestProfile, ReleaseManifest};
 use arcana_project::{Manifest, ProjectId, Version};
@@ -94,6 +95,85 @@ fn project_fixture() -> PathBuf {
     .expect("write record");
 
     project_dir
+}
+
+#[test]
+fn player_exports_copy_only_the_referenced_terrain() {
+    const TERRAIN: &str = "assets/terrain/track.arcterrain";
+    const UNUSED: &str = "assets/terrain/unused.arcterrain";
+    const TERRAIN_BYTES: &[u8] = b"baked terrain fixture";
+
+    let project = project_fixture();
+    let mut scene =
+        arcana_project::Scene::from_json(r#"{"name":"main","entities":[]}"#).expect("load scene");
+    scene
+        .set_terrain(Some(arcana_project::terrain::TerrainRef {
+            path: TERRAIN.into(),
+            origin: [0.0; 3],
+        }))
+        .expect("set terrain");
+    fs::write(
+        project.join("scenes/main.scene.json"),
+        serde_json::to_vec(&scene).expect("serialize scene"),
+    )
+    .expect("write scene");
+    fs::create_dir_all(project.join("assets/terrain")).expect("create terrain directory");
+    fs::write(project.join(TERRAIN), TERRAIN_BYTES).expect("write referenced terrain");
+    fs::write(project.join(UNUSED), b"unreferenced").expect("write unreferenced terrain");
+
+    let native_dir = temp_dir("terrain-native");
+    let cosmos_dir = temp_dir("terrain-cosmos");
+    let stub_dir = temp_dir("terrain-stub");
+    let native = export_independent(&project, &native_dir).expect("export native");
+    let cosmos = export_cosmos(&project, &cosmos_dir).expect("export metered Cosmos");
+    export_cosmos_stub(&project, &stub_dir).expect("export legacy Cosmos stub");
+
+    for dir in [&native_dir, &cosmos_dir, &stub_dir] {
+        assert_eq!(
+            fs::read(dir.join(TERRAIN)).expect("copied terrain"),
+            TERRAIN_BYTES
+        );
+        assert!(!dir.join(UNUSED).exists());
+    }
+    for manifest in [native, cosmos] {
+        let terrain = manifest
+            .project_files
+            .iter()
+            .find(|file| file.path == TERRAIN)
+            .expect("indexed terrain");
+        assert_eq!(terrain.digest, Digest::of(TERRAIN_BYTES));
+        assert_eq!(terrain.byte_count, TERRAIN_BYTES.len() as u64);
+    }
+
+    let native_report = arcana_package::verify(&native_dir);
+    assert!(
+        native_report.is_valid(),
+        "issues: {:?}",
+        native_report.issues
+    );
+    let metered = ReleaseManifest::load(&cosmos_dir).expect("load metered release");
+    let strict_report = arcana_package::verify_cosmos_manifest(&cosmos_dir, &metered);
+    assert!(
+        strict_report.is_valid(),
+        "issues: {:?}",
+        strict_report.issues
+    );
+    let mut tampered = TERRAIN_BYTES.to_vec();
+    tampered[0] ^= 1;
+    fs::write(cosmos_dir.join(TERRAIN), tampered).expect("alter copied terrain");
+    let strict_report = arcana_package::verify_cosmos_manifest(&cosmos_dir, &metered);
+    assert!(
+        strict_report
+            .issues
+            .iter()
+            .any(|issue| issue.path.as_deref() == Some(TERRAIN) && issue.message.contains("digest")),
+        "issues: {:?}",
+        strict_report.issues
+    );
+
+    for dir in [&project, &native_dir, &cosmos_dir, &stub_dir] {
+        cleanup(dir);
+    }
 }
 
 #[test]

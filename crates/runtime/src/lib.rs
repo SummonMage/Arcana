@@ -44,6 +44,7 @@ pub mod scene;
 pub mod sky;
 #[cfg(feature = "sky")]
 pub mod sun_shafts;
+pub mod terrain;
 pub mod walking;
 
 pub use arcana_project::{
