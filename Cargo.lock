@@ -468,6 +468,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcana-codebench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gltf",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "ureq 3.6.0",
+]
+
+[[package]]
 name = "arcana-content"
 version = "0.1.0"
 dependencies = [

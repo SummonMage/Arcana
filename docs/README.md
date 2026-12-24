@@ -161,6 +161,20 @@ different directory for both installation and Studio use. This uses Arcana's Scu
 not BlenderRAG's Python scripts or dataset. Launch with `ARCANA_MODEL_RETRIEVAL=keyword` to
 compare drafts using the same examples but keyword ranking instead.
 
+Optionally import visual examples from the pinned, MIT-licensed 3DCodeData release:
+
+```sh
+cargo run --locked -p arcana-codebench -- import hf "$HOME/.local/share/arcana/3dcode-data" \
+  ArmChair_000 CoffeeTable_000 Cabinet_000 PlantPot_000
+ARCANA_3DCODEDATA_DIR="$HOME/.local/share/arcana/3dcode-data" arcana-studio --window
+```
+
+Studio reads the local library on demand. It does not download data or execute dataset
+scripts. It sends Mage only the selected captions and a labeled image sheet, alongside
+the user's references. Missing or unusable previews do not disable the built-in recipes.
+See the [Rust benchmark CLI](../bench/codebench/README.md) for the import format, dataset
+provenance, and local GLB evaluation.
+
 ## Previewing sky shaders in Studio
 
 In MAGE chat, switch to **Build** mode and ask for a shader change, for example:

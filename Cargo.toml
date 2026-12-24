@@ -26,6 +26,7 @@ members = [
     "crates/export",
     "crates/publish",
     "apps/server",
+    "bench/codebench",
     "bench/isolation",
     "adapters/storage",
     "adapters/inference",
