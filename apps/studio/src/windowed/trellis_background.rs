@@ -20,15 +20,24 @@ pub(super) fn prepare(
     image: &Path,
     locate: impl FnOnce() -> io::Result<Option<PathBuf>>,
 ) -> io::Result<RgbImage> {
+    let image = prepare_rgba(image, locate)?;
+    crop_masked(&image).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, UNCLEAR_SUBJECT))
+}
+
+/// Keep the alpha mask for backends that do their own framing.
+pub(super) fn prepare_rgba(
+    image: &Path,
+    locate: impl FnOnce() -> io::Result<Option<PathBuf>>,
+) -> io::Result<RgbaImage> {
     let mut image = image::open(image)
-        .with_context(|| format!("opening TRELLIS reference image {}", image.display()))
+        .with_context(|| format!("opening reference image {}", image.display()))
         .map_err(io::Error::other)?
         .into_rgba8();
     if image.pixels().all(|pixel| pixel[3] == 255) {
         let model = locate()?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "opaque TRELLIS references need the U²-Net background model or an image with transparent background",
+                "opaque references need the U²-Net background model or an image with transparent background",
             )
         })?;
         let mask = infer_mask(&image, &model).map_err(io::Error::other)?;
@@ -41,10 +50,8 @@ pub(super) fn prepare(
         for (pixel, alpha) in image.pixels_mut().zip(mask.pixels()) {
             pixel[3] = alpha[0];
         }
-        return crop_masked(&image)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, UNCLEAR_SUBJECT));
     }
-    crop_masked(&image)
+    Ok(image)
 }
 
 const UNCLEAR_SUBJECT: &str =

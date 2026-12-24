@@ -1,42 +1,25 @@
-//! Consent and local checkpoint installation for TRELLIS.2 geometry and matting.
+//! On-demand consent and local checkpoint installation for image-to-3D models.
 
 use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, Context, Result};
-use bevy::{
-    ecs::schedule::common_conditions::resource_exists,
-    prelude::{
-        default, AlignItems, App, BackgroundColor, BorderRadius, Changed, ChildSpawnerCommands,
-        Commands, Component, Display, Entity, FlexDirection, FlexWrap, GlobalZIndex,
-        IntoScheduleConfigs, Name, Node, Plugin, PositionType, Query, Res, ResMut, Resource,
-        Startup, Text, UiRect, Update, Val,
-    },
-    ui::{DeprecatedInteraction as Interaction, FocusPolicy, RelativeCursorPosition},
-};
 use sha2::{Digest, Sha256};
 use trellis2::gguf::{Gguf, Kind};
-
-use super::{
-    chat::{ButtonStyle, Style},
-    viewport::PointerOverlay,
-};
 
 const BASE_URL: &str = "https://huggingface.co/ilintar/trellis2-gguf/resolve/b351a711f70feb136c98297c501a69b28586e594/q4";
 const BACKGROUND_URL: &str =
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx";
 const MODEL_DIR: &str = "arcana/models/trellis2-gguf-q4";
 const ENV: &str = "ARCANA_TRELLIS_MODELS";
+const TRIPOSG_DIR: &str = "arcana/models/triposg-2c1c516";
+const TRIPOSG_URL: &str =
+    "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06";
 use trellis2::generation::CHECKPOINTS as FILES;
 const BASE_FILES: usize = 5;
 
@@ -86,14 +69,93 @@ const BACKGROUND: Artifact = Artifact {
     sha256: "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
 };
 
+// The native TripoSG snapshot. Weight digests are upstream LFS OIDs; JSON
+// SHA-256s were computed from local files matching upstream Git blob IDs.
+const TRIPOSG: &[Artifact] = &[
+    Artifact {
+        name: "model_index.json",
+        bytes: 525,
+        sha256: "750af638d10fc67a5f43d19ef0a0d1d3d446174e24b73bddd0a49226016c80c2",
+    },
+    Artifact {
+        name: "image_encoder_dinov2/config.json",
+        bytes: 1_104,
+        sha256: "8ed81b0d5ffd2c8b2cecd7dc1326d3eefa409bc9d525537b6b2a3c70a992fd02",
+    },
+    Artifact {
+        name: "image_encoder_dinov2/model.safetensors",
+        bytes: 1_217_522_888,
+        sha256: "399fba97a95f22c36834418bc69373364a99af3a1153da1c0fb31db567c92e23",
+    },
+    Artifact {
+        name: "transformer/config.json",
+        bytes: 191,
+        sha256: "54ad779e68f9bc7303122cdf291f6db48dec7c67e41d28c05ac359daf914128a",
+    },
+    Artifact {
+        name: "transformer/diffusion_pytorch_model.safetensors",
+        bytes: 5_758_280_104,
+        sha256: "9192b5923f7b605b394192809aa2ceb73bf0f4009674d8e3b999b45bb97d4bf2",
+    },
+    Artifact {
+        name: "vae/config.json",
+        bytes: 335,
+        sha256: "2fb6ba9b364d42c9681879dca0f7edcb978f2db974a1ca4b15d28f9b15a5baed",
+    },
+    Artifact {
+        name: "vae/diffusion_pytorch_model.safetensors",
+        bytes: 970_685_468,
+        sha256: "a2e667c24927a5a35e5f19fcb4c75890e9399aa966b6db8131d7df733a750c8b",
+    },
+];
+
 fn artifacts(high: bool) -> &'static [Artifact] {
     &ARTIFACTS[..if high { FILES.len() } else { BASE_FILES }]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Model {
+    Trellis { high: bool },
+    TripoSg,
+    Background,
+}
+
+impl Model {
+    fn manifest(self) -> &'static [Artifact] {
+        match self {
+            Self::Trellis { high } => artifacts(high),
+            Self::TripoSg => TRIPOSG,
+            Self::Background => std::slice::from_ref(&BACKGROUND),
+        }
+    }
+
+    fn path(self, dir: &Path) -> PathBuf {
+        match self {
+            Self::Background => dir.join(BACKGROUND.name),
+            _ => dir.to_owned(),
+        }
+    }
+
+    fn url(self, artifact: Artifact) -> String {
+        let base = match self {
+            Self::Trellis { .. } => BASE_URL,
+            Self::TripoSg => TRIPOSG_URL,
+            Self::Background => return BACKGROUND_URL.to_owned(),
+        };
+        format!("{base}/{}?download=true", artifact.name)
+    }
+}
+
+pub(super) enum Availability {
+    Ready(PathBuf),
+    Missing(InstallOffer),
 }
 
 #[derive(Clone)]
 pub(super) struct Paths {
     external: Option<PathBuf>,
     managed: PathBuf,
+    triposg: PathBuf,
 }
 
 impl Paths {
@@ -108,6 +170,7 @@ impl Paths {
         Self {
             external: external.filter(|path| !path.is_empty()).map(PathBuf::from),
             managed: cache.join(MODEL_DIR),
+            triposg: cache.join(TRIPOSG_DIR),
         }
     }
 
@@ -139,142 +202,231 @@ impl Paths {
         })
     }
 
-    /// An explicit, compatible local directory wins. The Studio installer never writes
-    /// to it. The managed set, by contrast, must match the pinned artifact bytes.
-    /// 512 generation does not require the additional high-resolution checkpoint.
-    pub(super) fn ready(
-        &self,
-        high: bool,
-        mut progress: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Option<&Path>> {
-        if let Some(external) = self.external(high) {
-            return Ok(Some(external));
-        }
-        for &artifact in artifacts(high) {
-            if !correct_size(&self.managed.join(artifact.name), artifact)? {
-                return Ok(None);
-            }
-        }
-        for &artifact in artifacts(high) {
-            if !verified(&self.managed, artifact, &mut progress)? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(&self.managed))
-    }
-
-    /// Matting is independent of geometry readiness and is only needed for
-    /// inputs without a usable alpha mask.
-    pub(super) fn background(
-        &self,
-        mut progress: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Option<PathBuf>> {
-        if let Some(path) = self
-            .external
-            .as_deref()
+    fn external_background(&self) -> Option<PathBuf> {
+        self.external
+            .as_ref()
             .map(|dir| dir.join(BACKGROUND.name))
-        {
-            if fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() != 0) {
-                return Ok(Some(path));
-            }
-        }
-        Ok(verified(&self.managed, BACKGROUND, &mut progress)?
-            .then(|| self.managed.join(BACKGROUND.name)))
+            .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() != 0))
     }
 
-    fn startup_check(
+    /// Discover only the model needed by this run. Missing checkpoints are
+    /// offered only when the cache has enough available space for staging.
+    pub(super) fn availability(
         &self,
-        mut progress: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Option<InstallOffer>> {
-        let mut offer = if self.external(true).is_some() {
-            InstallOffer {
-                missing: Vec::new(),
-                base_ready: true,
-                background_missing: false,
+        model: Model,
+        progress: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Availability> {
+        let dir = match model {
+            Model::Trellis { high } => {
+                if let Some(dir) = self.external(high) {
+                    return Ok(Availability::Ready(dir.to_owned()));
+                }
+                &self.managed
             }
-        } else {
-            let mut offer = InstallOffer::check(&self.managed, &ARTIFACTS, &mut progress)?;
-            offer.base_ready |= self.external(false).is_some();
-            offer
+            Model::Background => {
+                if let Some(path) = self.external_background() {
+                    return Ok(Availability::Ready(path));
+                }
+                &self.managed
+            }
+            Model::TripoSg => &self.triposg,
         };
-        offer.background_missing = self.background(progress)?.is_none();
-        Ok((!offer.missing.is_empty() || offer.background_missing).then_some(offer))
+        InstallOffer::check(dir, model, model.manifest(), progress)
     }
 }
 
-struct InstallOffer {
+pub(super) struct InstallOffer {
+    dir: PathBuf,
+    model: Model,
+    manifest: &'static [Artifact],
     missing: Vec<Artifact>,
-    base_ready: bool,
-    background_missing: bool,
 }
 
 impl InstallOffer {
-    fn unchecked() -> Self {
-        Self {
-            missing: ARTIFACTS.to_vec(),
-            base_ready: false,
-            background_missing: true,
-        }
-    }
-
     fn check(
         dir: &Path,
-        artifacts: &[Artifact],
+        model: Model,
+        manifest: &'static [Artifact],
         mut progress: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Self> {
-        let mut missing = Vec::new();
-        let mut base_ready = true;
-        for (index, &artifact) in artifacts.iter().enumerate() {
-            if !verified(dir, artifact, &mut progress)? {
-                missing.push(artifact);
-                base_ready &= index >= BASE_FILES;
-            }
+    ) -> Result<Availability> {
+        let missing = missing_artifacts(dir, manifest, &mut progress)?;
+        if missing.is_empty() {
+            return Ok(Availability::Ready(model.path(dir)));
         }
-        Ok(Self {
+        let offer = Self {
+            dir: dir.to_owned(),
+            model,
+            manifest,
             missing,
-            base_ready,
-            background_missing: false,
-        })
+        };
+        ensure_space(dir, offer.missing_bytes())?;
+        Ok(Availability::Missing(offer))
     }
 
-    fn downloads(&self, geometry: bool, include_background: bool) -> Vec<Artifact> {
-        let mut downloads = if geometry {
-            self.missing.clone()
-        } else {
-            Vec::new()
-        };
-        if self.background_missing && include_background {
-            downloads.push(BACKGROUND);
-        }
-        downloads
+    pub(super) fn missing_bytes(&self) -> u64 {
+        artifact_bytes(&self.missing)
     }
 
-    fn description(&self) -> String {
-        let bytes: u64 = self.missing.iter().map(|artifact| artifact.bytes).sum();
-        let background = "Automatic background removal is optional (up to 4.58 MB from the rembg release on GitHub). It is not needed for images with a usable alpha mask.";
-        if self.missing.is_empty() {
-            return background.into();
-        }
-        // Round up so the prompt always shows an upper bound.
-        let gib = (bytes * 100).div_ceil(1024 * 1024 * 1024) as f64 / 100.0;
-        let purpose = if self.base_ready {
-            "512 generation is already available. Enable higher resolutions?"
-        } else {
-            "Enable local TRELLIS.2 generation at all resolutions?"
+    pub(super) fn description(&self) -> String {
+        let (purpose, source) = match self.model {
+            Model::Trellis { high: false } => (
+                "the TRELLIS.2 512 model",
+                "Hugging Face (ilintar/trellis2-gguf)",
+            ),
+            Model::Trellis { high: true } => (
+                "the higher-resolution TRELLIS.2 model",
+                "Hugging Face (ilintar/trellis2-gguf)",
+            ),
+            Model::TripoSg => ("TripoSG", "Hugging Face (VAST-AI/TripoSG)"),
+            Model::Background => ("background removal", "the rembg release on GitHub"),
         };
-        let geometry = format!(
-            "{purpose} Download up to {gib:.2} GiB of verified Q4 checkpoints from Hugging Face (ilintar/trellis2-gguf). Generation stays on this computer."
-        );
-        if self.background_missing {
-            format!("{geometry}\n{background}")
-        } else {
-            geometry
+        format!(
+            "Download {} of verified files for {purpose} from {source}? Processing stays on this computer.",
+            display_bytes(self.missing_bytes())
+        )
+    }
+
+    /// Call only after consent. Recheck for concurrent downloads or cache
+    /// changes, without expanding the set of files the user approved.
+    pub(super) fn download(&self, mut progress: impl FnMut(&str) -> Result<()>) -> Result<PathBuf> {
+        let missing = missing_artifacts(&self.dir, self.manifest, &mut progress)?;
+        if missing.iter().any(|artifact| {
+            !self
+                .missing
+                .iter()
+                .any(|offered| offered.name == artifact.name)
+        }) {
+            bail!("The model cache changed; request the download again for an updated estimate");
         }
+        if !missing.is_empty() {
+            ensure_space(&self.dir, artifact_bytes(&missing))?;
+            install(&self.dir, self.model, &missing, progress)?;
+        }
+        Ok(self.model.path(&self.dir))
     }
 }
 
-fn correct_size(path: &Path, artifact: Artifact) -> Result<bool> {
-    Ok(checkpoint_metadata(path, artifact)?.is_some())
+fn missing_artifacts(
+    dir: &Path,
+    manifest: &[Artifact],
+    progress: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<Vec<Artifact>> {
+    let mut missing = Vec::new();
+    for &artifact in manifest {
+        if !verified(dir, artifact, progress)? {
+            missing.push(artifact);
+        }
+    }
+    Ok(missing)
+}
+
+fn artifact_bytes(artifacts: &[Artifact]) -> u64 {
+    artifacts.iter().map(|artifact| artifact.bytes).sum()
+}
+
+fn display_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let (unit, divisor) = if bytes >= GIB {
+        ("GiB", GIB)
+    } else {
+        ("MiB", MIB)
+    };
+    format!(
+        "{:.2} {unit} ({bytes} bytes)",
+        bytes as f64 / divisor as f64
+    )
+}
+
+fn ensure_space(dir: &Path, required: u64) -> Result<()> {
+    if required == 0 {
+        return Ok(());
+    }
+    // The cache need not exist yet. Query the closest existing directory,
+    // without creating any directories while preparing a consent prompt.
+    let mut existing = dir;
+    loop {
+        match fs::metadata(existing) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => bail!(
+                "Model cache path is not a directory: {}",
+                existing.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                existing = existing
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Inspect {}", existing.display()));
+            }
+        }
+    }
+    let available = available_space(existing)
+        .with_context(|| format!("Check disk space for {}", dir.display()))?;
+    if available < required {
+        bail!(
+            "Not enough disk space for {}: need {}, have {} available",
+            dir.display(),
+            display_bytes(required),
+            display_bytes(available),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn available_space(dir: &Path) -> io::Result<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: valid NUL-terminated input path and writable statvfs output.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statvfs initialized the output on success.
+    let stats = unsafe { stats.assume_init() };
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn available_space(dir: &Path) -> io::Result<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_for_user: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    // A canonical path makes the probe independent of the current directory.
+    let path: Vec<_> = dir
+        .canonicalize()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut free = 0;
+    // SAFETY: valid NUL-terminated input path and writable free-space output.
+    if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, ptr::null_mut(), ptr::null_mut()) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_space(_: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "disk-space checks are unsupported",
+    ))
 }
 
 fn checkpoint_metadata(path: &Path, artifact: Artifact) -> Result<Option<fs::Metadata>> {
@@ -312,7 +464,11 @@ fn verification_stamp(_: Artifact, _: &fs::Metadata) -> Option<String> {
 }
 
 fn stamp_path(dir: &Path, artifact: Artifact) -> PathBuf {
-    dir.join(format!(".{}.verified", artifact.name))
+    let path = dir.join(artifact.name);
+    let mut name = OsString::from(".");
+    name.push(path.file_name().expect("artifact has a filename"));
+    name.push(".verified");
+    path.with_file_name(name)
 }
 
 fn stamp_matches(path: &Path, expected: &str) -> bool {
@@ -407,10 +563,11 @@ fn copy_verified(
 
 fn install(
     dir: &Path,
+    model: Model,
     missing: &[Artifact],
     mut progress: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    // This is the only routine that creates the cache directory or makes a network request.
+    // This is the only routine that creates model directories or makes a network request.
     progress("Preparing the local checkpoint directory…")?;
     fs::create_dir_all(dir).with_context(|| format!("Create {}", dir.display()))?;
     let agent = ureq::Agent::config_builder()
@@ -426,16 +583,18 @@ fn install(
         if verified(dir, artifact, &mut progress)? {
             continue;
         }
+        let target = dir.join(artifact.name);
+        let parent = target
+            .parent()
+            .context("Missing checkpoint parent directory")?;
+        fs::create_dir_all(parent).with_context(|| format!("Create {}", parent.display()))?;
+        ensure_space(parent, artifact.bytes)?;
         progress(&format!("Connecting to download {}…", artifact.name))?;
-        let url = if artifact.name == BACKGROUND.name {
-            BACKGROUND_URL.to_owned()
-        } else {
-            format!("{BASE_URL}/{}?download=true", artifact.name)
-        };
+        let url = model.url(artifact);
         let get = |url: &str| agent.get(url).header("accept-encoding", "identity").call();
         let mut response = match get(&url) {
             // An expired cached CDN signature can return Forbidden. Vary only the query.
-            Err(ureq::Error::StatusCode(403)) if artifact.name != BACKGROUND.name => {
+            Err(ureq::Error::StatusCode(403)) if !matches!(model, Model::Background) => {
                 progress(&format!("Retrying {}…", artifact.name))?;
                 let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
                 get(&format!("{url}&arcana={nonce}"))
@@ -451,8 +610,8 @@ fn install(
             );
         }
         let mut temp = tempfile::Builder::new()
-            .prefix(".arcana-trellis-")
-            .tempfile_in(dir)
+            .prefix(".arcana-model-")
+            .tempfile_in(parent)
             .with_context(|| format!("Stage {}", artifact.name))?;
         if !copy_verified(
             response.body_mut().as_reader(),
@@ -471,7 +630,7 @@ fn install(
         temp.as_file().sync_all()?;
         progress(&format!("Saving {}…", artifact.name))?;
         let file = temp
-            .persist(dir.join(artifact.name))
+            .persist(target)
             .with_context(|| format!("Save {}", artifact.name))?;
         if let Some(stamp) = file
             .metadata()
@@ -482,406 +641,6 @@ fn install(
         }
     }
     Ok(())
-}
-
-pub(super) struct SetupPlugin;
-
-impl Plugin for SetupPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(Startup, check.after(super::build_ui))
-            .add_systems(
-                Update,
-                (actions, poll).chain().run_if(resource_exists::<Setup>),
-            );
-    }
-}
-
-#[derive(Component, Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Download {
-        geometry: bool,
-        include_background: bool,
-    },
-    Dismiss,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Checking,
-    Offer,
-    Downloading,
-    Failed,
-    Ready,
-    Dismissed,
-}
-
-impl Phase {
-    fn allows(self, action: Action) -> bool {
-        match action {
-            Action::Download { .. } => matches!(self, Self::Offer | Self::Failed),
-            Action::Dismiss => !matches!(self, Self::Checking | Self::Dismissed),
-        }
-    }
-}
-
-struct Worker {
-    shared: Arc<Shared>,
-    thread: JoinHandle<Result<Option<InstallOffer>>>,
-}
-
-#[derive(Default)]
-struct Shared {
-    cancelled: AtomicBool,
-    status: Mutex<Option<String>>,
-}
-
-impl Worker {
-    fn start(paths: Paths, missing: Option<Vec<Artifact>>) -> Result<Self> {
-        let shared = Arc::new(Shared::default());
-        let state = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("trellis-setup".into())
-            .spawn(move || {
-                let progress = |text: &str| {
-                    if state.cancelled.load(Ordering::Relaxed) {
-                        bail!("Checkpoint setup cancelled.");
-                    }
-                    *state.status.lock().unwrap() = Some(text.to_string());
-                    Ok(())
-                };
-                match missing {
-                    Some(missing) => install(&paths.managed, &missing, progress).map(|()| None),
-                    None => paths.startup_check(progress),
-                }
-            })?;
-        Ok(Self { shared, thread })
-    }
-}
-
-#[derive(Resource)]
-struct Setup {
-    paths: Paths,
-    offer: InstallOffer,
-    phase: Phase,
-    worker: Option<Worker>,
-    card: Option<Entity>,
-    status: Option<Entity>,
-    download_button: Option<Entity>,
-    checkpoints_only_button: Option<Entity>,
-    background_only_button: Option<Entity>,
-    dismiss_label: Option<Entity>,
-}
-
-impl Drop for Setup {
-    fn drop(&mut self) {
-        if let Some(worker) = &self.worker {
-            worker.shared.cancelled.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-fn check(mut commands: Commands, style: Res<Style>) {
-    let paths = Paths::current();
-    let worker = Worker::start(paths.clone(), None);
-    let mut setup = Setup {
-        paths,
-        offer: InstallOffer::unchecked(),
-        phase: Phase::Checking,
-        worker: None,
-        card: None,
-        status: None,
-        download_button: None,
-        checkpoints_only_button: None,
-        background_only_button: None,
-        dismiss_label: None,
-    };
-    match worker {
-        Ok(worker) => setup.worker = Some(worker),
-        Err(error) => {
-            setup.phase = Phase::Failed;
-            offer(
-                &mut commands,
-                &style,
-                &mut setup,
-                &format!("Could not check local models: {error}"),
-            );
-        }
-    }
-    commands.insert_resource(setup);
-}
-
-fn actions(
-    mut commands: Commands,
-    mut setup: ResMut<Setup>,
-    style: Res<Style>,
-    mut buttons: Query<
-        (&Interaction, &Action, &ButtonStyle, &mut BackgroundColor),
-        Changed<Interaction>,
-    >,
-    mut nodes: Query<&mut Node>,
-    mut texts: Query<&mut Text>,
-) {
-    for (interaction, action, kind, mut background) in &mut buttons {
-        background.0 = style.button_color(*kind, *interaction);
-        if *interaction != Interaction::Pressed || !setup.phase.allows(*action) {
-            continue;
-        }
-        match action {
-            Action::Dismiss => {
-                if let Some(card) = setup.card {
-                    commands.entity(card).despawn();
-                }
-                setup.phase = Phase::Dismissed;
-                break;
-            }
-            Action::Download {
-                geometry,
-                include_background,
-            } => {
-                let downloads = setup.offer.downloads(*geometry, *include_background);
-                match Worker::start(setup.paths.clone(), Some(downloads)) {
-                    Ok(worker) => {
-                        setup.phase = Phase::Downloading;
-                        setup.worker = Some(worker);
-                        text(&mut texts, setup.status, "Preparing the local download…");
-                        text(&mut texts, setup.dismiss_label, "Cancel");
-                        display(&mut nodes, setup.download_button, Display::None);
-                        display(&mut nodes, setup.checkpoints_only_button, Display::None);
-                        display(&mut nodes, setup.background_only_button, Display::None);
-                    }
-                    Err(error) => text(
-                        &mut texts,
-                        setup.status,
-                        &format!("Could not start the download: {error}"),
-                    ),
-                }
-            }
-        }
-    }
-}
-
-fn poll(
-    mut commands: Commands,
-    style: Res<Style>,
-    mut setup: ResMut<Setup>,
-    mut texts: Query<&mut Text>,
-    mut nodes: Query<&mut Node>,
-) {
-    if setup.phase == Phase::Dismissed {
-        commands.remove_resource::<Setup>();
-        return;
-    }
-    let Some(worker) = &setup.worker else { return };
-    if let Some(status) = worker
-        .shared
-        .status
-        .try_lock()
-        .ok()
-        .and_then(|mut status| status.take())
-    {
-        text(&mut texts, setup.status, &status);
-    }
-    if !worker.thread.is_finished() {
-        return;
-    }
-    let worker = setup.worker.take().unwrap();
-    let result = worker
-        .thread
-        .join()
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("Checkpoint worker stopped.")));
-    match (setup.phase, result) {
-        (Phase::Checking, Ok(None)) => commands.remove_resource::<Setup>(),
-        (Phase::Checking, result) => {
-            let message = match result {
-                Err(error) => format!("Could not check local models: {error:#}"),
-                Ok(Some(checked)) => {
-                    setup.offer = checked;
-                    if setup.paths.external.is_some() {
-                        format!(
-                            "{ENV} will not be changed. Downloads go into the managed directory."
-                        )
-                    } else {
-                        "Files that passed verification will be reused.".into()
-                    }
-                }
-                Ok(None) => unreachable!(),
-            };
-            setup.phase = Phase::Offer;
-            offer(&mut commands, &style, &mut setup, &message);
-        }
-        (_, Ok(_)) => {
-            setup.phase = Phase::Ready;
-            text(
-                &mut texts,
-                setup.status,
-                "Selected checkpoints were verified and installed.",
-            );
-            text(&mut texts, setup.dismiss_label, "Close");
-        }
-        (_, Err(error)) => {
-            setup.phase = Phase::Failed;
-            text(
-                &mut texts,
-                setup.status,
-                &format!("Download failed: {error:#}"),
-            );
-            text(&mut texts, setup.dismiss_label, "Skip");
-            display(&mut nodes, setup.download_button, Display::Flex);
-            display(&mut nodes, setup.checkpoints_only_button, Display::Flex);
-            display(&mut nodes, setup.background_only_button, Display::Flex);
-        }
-    }
-}
-
-fn text(texts: &mut Query<&mut Text>, entity: Option<Entity>, value: &str) {
-    if let Some(mut text) = entity.and_then(|id| texts.get_mut(id).ok()) {
-        text.0 = value.into();
-    }
-}
-
-fn display(nodes: &mut Query<&mut Node>, entity: Option<Entity>, value: Display) {
-    if let Some(mut node) = entity.and_then(|id| nodes.get_mut(id).ok()) {
-        node.display = value;
-    }
-}
-
-fn offer(commands: &mut Commands, style: &Style, setup: &mut Setup, message: &str) {
-    let description = setup.offer.description();
-    setup.card = Some(
-        commands
-            .spawn((
-                Name::new("TRELLIS.2 checkpoint setup"),
-                PointerOverlay,
-                RelativeCursorPosition::default(),
-                FocusPolicy::Block,
-                GlobalZIndex(91),
-                Node {
-                    position_type: PositionType::Absolute,
-                    top: Val::Px(super::TITLE_HEIGHT + 12.0),
-                    left: Val::Px(12.0),
-                    width: Val::Px(470.0),
-                    max_width: Val::Percent(95.0),
-                    padding: UiRect::all(Val::Px(14.0)),
-                    row_gap: Val::Px(8.0),
-                    flex_direction: FlexDirection::Column,
-                    border_radius: BorderRadius::all(Val::Px(8.0)),
-                    ..default()
-                },
-                BackgroundColor(style.surface()),
-            ))
-            .with_children(|parent| {
-                parent.spawn(style.text("Set up local TRELLIS.2", 19.0, style.palette.text));
-                parent.spawn(style.text(description, 14.0, style.palette.text));
-                parent.spawn(style.text(
-                    format!("Save to: {}", setup.paths.managed.display()),
-                    13.0,
-                    style.palette.muted,
-                ));
-                setup.status = Some(
-                    parent
-                        .spawn(style.text(message, 14.0, style.palette.text))
-                        .id(),
-                );
-                parent
-                    .spawn(Node {
-                        column_gap: Val::Px(8.0),
-                        row_gap: Val::Px(8.0),
-                        flex_wrap: FlexWrap::Wrap,
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        setup.download_button = Some(
-                            button(
-                                row,
-                                style,
-                                match (
-                                    setup.offer.missing.is_empty(),
-                                    setup.offer.background_missing,
-                                ) {
-                                    (true, _) => "Download background removal",
-                                    (false, true) => "Download both",
-                                    (false, false) => "Download",
-                                },
-                                Action::Download {
-                                    geometry: true,
-                                    include_background: true,
-                                },
-                                ButtonStyle::Accent,
-                            )
-                            .0,
-                        );
-                        if !setup.offer.missing.is_empty() && setup.offer.background_missing {
-                            setup.checkpoints_only_button = Some(
-                                button(
-                                    row,
-                                    style,
-                                    "Geometry only",
-                                    Action::Download {
-                                        geometry: true,
-                                        include_background: false,
-                                    },
-                                    ButtonStyle::Secondary,
-                                )
-                                .0,
-                            );
-                            if setup.offer.base_ready {
-                                setup.background_only_button = Some(
-                                    button(
-                                        row,
-                                        style,
-                                        "Background only",
-                                        Action::Download {
-                                            geometry: false,
-                                            include_background: true,
-                                        },
-                                        ButtonStyle::Secondary,
-                                    )
-                                    .0,
-                                );
-                            }
-                        }
-                        setup.dismiss_label = Some(
-                            button(row, style, "Skip", Action::Dismiss, ButtonStyle::Secondary).1,
-                        );
-                    });
-            })
-            .id(),
-    );
-}
-
-fn button(
-    row: &mut ChildSpawnerCommands,
-    style: &Style,
-    label: &str,
-    action: Action,
-    kind: ButtonStyle,
-) -> (Entity, Entity) {
-    let mut label_id = None;
-    let id = row
-        .spawn((
-            action,
-            kind,
-            Interaction::None,
-            FocusPolicy::Block,
-            Node {
-                padding: UiRect::axes(Val::Px(9.0), Val::Px(5.0)),
-                min_height: Val::Px(28.0),
-                align_items: AlignItems::Center,
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(style.button_color(kind, Interaction::None)),
-        ))
-        .with_children(|parent| {
-            let color = if matches!(kind, ButtonStyle::Accent) {
-                style.palette.on_chip
-            } else {
-                style.palette.text
-            };
-            label_id = Some(parent.spawn(style.text(label, 14.0, color)).id());
-        })
-        .id();
-    (id, label_id.unwrap())
 }
 
 #[cfg(test)]
@@ -905,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_does_not_hide_external_512_while_high_is_missing() -> Result<()> {
+    fn external_512_is_ready_without_high_or_background() -> Result<()> {
         let external = tempfile::tempdir()?;
         let cache = tempfile::tempdir()?;
         let paths = Paths::new(
@@ -921,31 +680,31 @@ mod tests {
         ]) {
             gguf(&external.path().join(file), name, width)?;
         }
-        assert_eq!(paths.ready(false, |_| Ok(()))?, Some(external.path()));
-        assert_eq!(paths.ready(true, |_| Ok(()))?, None);
-        let offer = paths.startup_check(|_| Ok(()))?.unwrap();
-        assert!(offer.base_ready);
-        assert_eq!(offer.missing.len(), FILES.len());
+        assert!(matches!(
+            paths.availability(Model::Trellis { high: false }, |_| Ok(()))?,
+            Availability::Ready(path) if path == external.path()
+        ));
+        assert!(paths.external(true).is_none());
         assert!(!paths.managed.exists());
 
         let high = external.path().join(FILES[5]);
         gguf(&high, "input_layer.weight", 8)?;
-        assert_eq!(paths.ready(true, |_| Ok(()))?, None);
+        assert!(paths.external(true).is_none());
         gguf(&high, "input_layer.weight", 32)?;
-        assert_eq!(paths.ready(true, |_| Ok(()))?, Some(external.path()));
-        let offer = paths.startup_check(|_| Ok(()))?.unwrap();
-        assert!(offer.missing.is_empty());
-        assert_eq!(offer.downloads(true, true)[0].name, BACKGROUND.name);
-        assert!(offer.downloads(true, false).is_empty());
-        assert!(offer.description().contains("up to 4.58 MB"));
-        assert_eq!(paths.background(|_| Ok(()))?, None);
+        assert!(matches!(
+            paths.availability(Model::Trellis { high: true }, |_| Ok(()))?,
+            Availability::Ready(path) if path == external.path()
+        ));
+        assert_eq!(paths.external_background(), None);
 
         let background = external.path().join(BACKGROUND.name);
         fs::write(&background, [])?;
-        assert_eq!(paths.background(|_| Ok(()))?, None);
+        assert_eq!(paths.external_background(), None);
         fs::write(&background, b"trusted external ONNX")?;
-        assert_eq!(paths.background(|_| Ok(()))?, Some(background));
-        assert!(paths.startup_check(|_| Ok(()))?.is_none());
+        assert!(matches!(
+            paths.availability(Model::Background, |_| Ok(()))?,
+            Availability::Ready(path) if path == background
+        ));
         assert!(!paths.managed.exists());
         Ok(())
     }
@@ -958,28 +717,34 @@ mod tests {
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             ..artifact
         });
+        let manifest = Box::leak(Box::new(manifest));
         for artifact in &manifest[..BASE_FILES] {
             fs::write(dir.path().join(artifact.name), b"abc")?;
         }
-        let mut seen = InstallOffer::check(dir.path(), &manifest, |_| Ok(()))?;
-        assert!(seen.base_ready);
+        let model = Model::Trellis { high: true };
+        let Availability::Missing(seen) =
+            InstallOffer::check(dir.path(), model, manifest, |_| Ok(()))?
+        else {
+            panic!("high checkpoint is missing");
+        };
         assert_eq!(seen.missing.len(), 1);
         assert_eq!(seen.missing[0].name, FILES[5]);
-        seen.missing[0] = ARTIFACTS[5];
-        seen.background_missing = true;
-        assert!(seen
-            .description()
-            .contains("512 generation is already available"));
-        assert!(seen.description().contains("up to 0.69 GiB"));
-        assert_eq!(seen.downloads(true, true)[1].name, BACKGROUND.name);
-        assert_eq!(seen.downloads(true, false).len(), 1);
-        assert_eq!(seen.downloads(false, true).len(), 1);
-        assert_eq!(seen.downloads(false, true)[0].name, BACKGROUND.name);
+        assert_eq!(seen.missing_bytes(), 3);
+        assert!(seen.description().contains("3 bytes"));
 
         // A same-sized file with the wrong hash must not be reused.
         fs::write(dir.path().join(FILES[0]), b"bad")?;
-        let seen = InstallOffer::check(dir.path(), &manifest, |_| Ok(()))?;
-        assert!(!seen.base_ready);
+        assert!(seen
+            .download(|_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("cache changed"));
+        let Availability::Missing(seen) =
+            InstallOffer::check(dir.path(), model, manifest, |_| Ok(()))?
+        else {
+            panic!("high and corrupt checkpoints are missing");
+        };
+        assert_eq!(seen.missing_bytes(), 6);
         assert_eq!(
             seen.missing
                 .iter()
@@ -987,6 +752,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [FILES[0], FILES[5]]
         );
+        // Files installed after the offer do not get downloaded again.
+        fs::write(dir.path().join(FILES[0]), b"abc")?;
+        fs::write(dir.path().join(FILES[5]), b"abc")?;
+        assert_eq!(seen.download(|_| Ok(()))?, dir.path());
+        Ok(())
+    }
+
+    #[test]
+    fn insufficient_space_prevents_offer_without_creating_directories() -> Result<()> {
+        const HUGE: &[Artifact] = &[Artifact {
+            name: "large",
+            bytes: u64::MAX,
+            sha256: BACKGROUND.sha256,
+        }];
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("not-yet-created").join("cache");
+        let Err(error) = InstallOffer::check(&cache, Model::TripoSg, HUGE, |_| Ok(())) else {
+            panic!("a download cannot be offered when it will not fit");
+        };
+        assert!(error.to_string().contains("Not enough disk space"));
+        assert!(!cache.parent().unwrap().exists());
         Ok(())
     }
 
@@ -995,12 +781,13 @@ mod tests {
     fn managed_verification_reuses_only_unchanged_checkpoints() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let artifact = Artifact {
-            name: "test.gguf",
+            name: "nested/test.gguf",
             bytes: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         };
         let path = dir.path().join(artifact.name);
         let receipt = stamp_path(dir.path(), artifact);
+        fs::create_dir(path.parent().unwrap())?;
         fs::write(&path, b"abc")?;
 
         let mut checked = false;

@@ -97,27 +97,30 @@ Studio reports whether Hunyuan generated a seed or whether it fell back to
 direct Sculta. After approval, a Hunyuan-backed model also has a
 `assets/content/<id>.seed.obj` file alongside its Sculta source.
 
-### Local TRELLIS.2 generation
-
-If TRELLIS.2 checkpoints aren't installed, Studio offers to download them at
-startup. To use your own files instead, set `ARCANA_TRELLIS_MODELS` to a
-directory containing `dinov3.gguf`, `ss_flow.gguf`, `ss_dec.gguf`,
-`shape_flow_512.gguf`, and `shape_dec.gguf`. The 1024 and 1536 presets
-also require `shape_flow_1024.gguf`. You can skip that download and still
-generate at 512 if the base checkpoints are installed.
+### Local mesh generation
 
 Save the project and open **Model** from the left rail. In the right sidebar,
-attach a reference image, choose **Resolution** (512, 1024, or 1536), then choose
-**Generate GLB**. Studio uses an existing transparency mask or removes an opaque
+attach a reference image, select **TRELLIS.2** or **TripoSG** from the **Model**
+dropdown, choose a resolution (512, 1024, 1536, or 2048), and select
+**Generate GLB**. If a required checkpoint is missing, Studio checks available
+disk space before asking whether to download it. Accept to download and continue
+generation automatically, or decline to skip generation.
+
+To use your own TRELLIS.2 files, set `ARCANA_TRELLIS_MODELS` to a
+directory containing `dinov3.gguf`, `ss_flow.gguf`, `ss_dec.gguf`,
+`shape_flow_512.gguf`, and `shape_dec.gguf`. Presets above 512 also require
+`shape_flow_1024.gguf`.
+
+Studio uses an existing transparency mask or removes an opaque
 image's background locally with the optional [U²-Net](https://github.com/xuebinqin/U-2-Net)
-checkpoint (`u2netp.onnx`, from rembg), also offered at startup. Background
+checkpoint (`u2netp.onnx`, from rembg), offered only when needed. Background
 removal uses the same ONNX Runtime as Hunyuan; transparent images do not need
 it. No reference images are uploaded.
 
-The 1024 and 1536 presets refine a coarse 512 shape in a second pass and need more
-time and system memory. The 1536 preset may step down for especially complex shapes;
-Studio reports the resolution it actually generated. Studio repairs small
-boundary holes without reducing mesh density and saves the untextured GLB in
+Higher TRELLIS.2 presets refine a coarse 512 shape in a second pass and may step
+down for complex shapes. Studio reports the resolution actually generated.
+Higher TripoSG presets use a finer surface extraction grid; they can produce much
+larger meshes without changing the underlying shape. Studio saves untextured GLBs in
 the project's `generated/` folder. You can also use **Open GLB** to open an
 existing model. The tabs at the top of the viewport open left to right. Closing
 a tab with work offers **Save**, **Discard**, or **Cancel**; saved tabs can be
@@ -126,7 +129,7 @@ reopened, and discarding a tab leaves its model files on disk.
 The **VRAM budget** dropdown offers **CPU only** and whole-GB options up to the
 selected card's dedicated VRAM minus 2 GB. Lower budgets split work into smaller
 GPU batches or fall back to CPU without changing resolution or quantization.
-The budget applies to TRELLIS.2 working buffers, not the viewport or driver.
+The budget applies to inference working buffers, not the viewport or driver.
 
 Use **+ New** to work on another model. Each tab has its own mesh and bottom
 chat bar. Describe a model in **Refine or model with MAGE** to build geometry

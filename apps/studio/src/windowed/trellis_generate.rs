@@ -1,5 +1,8 @@
 use super::{
-    modeling_gpu, reference_images::ReferenceImage, trellis_background, trellis_setup::Paths,
+    modeling_gpu,
+    reference_images::ReferenceImage,
+    trellis_background,
+    trellis_setup::{Availability, Model, Paths},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +20,24 @@ use trellis2::{generation, gpu::Vulkan, mesh};
 const STEPS: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub(super) enum Backend {
+    #[default]
+    Trellis,
+    TripoSg,
+}
+
+impl Backend {
+    pub(super) const ALL: [Self; 2] = [Self::Trellis, Self::TripoSg];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Trellis => "TRELLIS.2",
+            Self::TripoSg => "TripoSG",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub(super) enum Resolution {
     #[default]
     #[serde(rename = "512")]
@@ -25,16 +46,28 @@ pub(super) enum Resolution {
     R1024,
     #[serde(rename = "1536")]
     R1536,
+    #[serde(rename = "2048")]
+    R2048,
 }
 
 impl Resolution {
-    pub(super) const ALL: [Self; 3] = [Self::R512, Self::R1024, Self::R1536];
+    pub(super) const ALL: [Self; 4] = [Self::R512, Self::R1024, Self::R1536, Self::R2048];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::R512 => "512",
             Self::R1024 => "1024",
             Self::R1536 => "1536",
+            Self::R2048 => "2048",
+        }
+    }
+
+    fn side(self) -> usize {
+        match self {
+            Self::R512 => 512,
+            Self::R1024 => 1024,
+            Self::R1536 => 1536,
+            Self::R2048 => 2048,
         }
     }
 
@@ -80,6 +113,7 @@ impl Budget {
 enum Event {
     Status(String),
     Phase(Phase, String),
+    Download(String, mpsc::Sender<bool>),
     Done(Result<Generated, String>),
 }
 
@@ -129,15 +163,35 @@ pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     stage: String,
     phase: Phase,
+    backend: Backend,
+    download: Option<Mutex<mpsc::Sender<bool>>>,
     resolution: Resolution,
     started: Instant,
     phase_started: Instant,
 }
 
 impl Job {
+    pub(super) fn awaiting_download(&self) -> bool {
+        self.download.is_some() && !self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn answer_download(&mut self, accepted: bool) {
+        if let Some(sender) = self.download.take() {
+            self.stage = if accepted {
+                "Starting download…".into()
+            } else {
+                "Declining download…".into()
+            };
+            if let Ok(sender) = sender.into_inner() {
+                let _ = sender.send(accepted);
+            }
+        }
+    }
+
     pub(super) fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.stage = "Cancelling TRELLIS.2…".into();
+        self.download = None;
+        self.stage = format!("Cancelling {}…", self.backend.label());
     }
 
     pub(super) fn status(&self) -> String {
@@ -145,7 +199,12 @@ impl Job {
         let frame = ["|", "/", "-", "\\"][(elapsed.as_millis() / 140 % 4) as usize];
         let total = elapsed_label(elapsed);
         let stage = &self.stage;
-        if self.cancel.load(Ordering::Relaxed) || self.phase == Phase::Checkpoints {
+        if self.awaiting_download() {
+            stage.clone()
+        } else if self.cancel.load(Ordering::Relaxed)
+            || self.phase == Phase::Checkpoints
+            || self.backend == Backend::TripoSg
+        {
             format!("{frame}  {total} elapsed\n{stage}")
         } else {
             let percent = self.phase.percent(self.resolution.cascade());
@@ -169,6 +228,7 @@ impl Drop for Job {
 pub(super) fn start(
     root: &Path,
     image: ReferenceImage,
+    backend: Backend,
     budget: Budget,
     resolution: Resolution,
 ) -> Result<Job, String> {
@@ -179,7 +239,7 @@ pub(super) fn start(
     let worker_cancel = cancel.clone();
     let started = Instant::now();
     std::thread::Builder::new()
-        .name("arcana-trellis".into())
+        .name("arcana-local-mesh".into())
         .spawn(move || {
             // Nice is per-thread on Linux. Keep CPU-side model staging and
             // mesh work below the interactive Studio/compositor threads.
@@ -188,39 +248,47 @@ pub(super) fn start(
                 libc::nice(5);
             }
             let run = || -> Result<Generated, String> {
-                let models = paths
-                    .ready(resolution.cascade(), |stage| {
-                        if worker_cancel.load(Ordering::Relaxed) {
-                            anyhow::bail!("Generation cancelled.");
-                        }
-                        let _ = send.send(Event::Status(stage.to_owned()));
-                        Ok(())
-                    })
-                    .map_err(|error| format!("Could not check TRELLIS.2 checkpoints: {error:#}"))?
-                    .ok_or_else(|| format!(
-                        "TRELLIS.2 {} checkpoints are missing or incomplete. Reopen Studio to install them or set ARCANA_TRELLIS_MODELS to a complete GGUF directory.",
-                        resolution.label(),
-                    ))?;
+                let progress = |event| {
+                    let _ = send.send(event);
+                };
+                let model = match backend {
+                    Backend::Trellis => Model::Trellis {
+                        high: resolution.cascade(),
+                    },
+                    Backend::TripoSg => Model::TripoSg,
+                };
+                let models = ensure_model(&paths, model, &worker_cancel, &progress)
+                    .map_err(|err| err.to_string())?;
                 let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
                 let image = image.write_to(temp.path(), 0)?;
-                generate(
-                    &paths, models, &image, &output, budget, resolution, rand::random(), &worker_cancel,
-                    |event| { let _ = send.send(event); },
-                )
+                let seed = rand::random();
+                match backend {
+                    Backend::Trellis => generate(
+                        &paths, &models, &image, &output, budget, resolution, seed, &worker_cancel,
+                        progress,
+                    ),
+                    Backend::TripoSg => generate_triposg(
+                        &paths, &models, &image, &output, budget, resolution, seed, &worker_cancel,
+                        progress,
+                    ),
+                }
                 .map_err(|err| err.to_string())
             };
             let _ = send.send(Event::Done(run()));
         })
-        .map_err(|err| format!("Could not start TRELLIS.2: {err}"))?;
+        .map_err(|err| format!("Could not start {}: {err}", backend.label()))?;
     Ok(Job {
         events: Mutex::new(events),
         cancel,
         phase: Phase::Checkpoints,
+        backend,
+        download: None,
         resolution,
         started,
         phase_started: started,
         stage: format!(
-            "Starting TRELLIS.2 {} · {}",
+            "Starting {} {} · {}",
+            backend.label(),
             resolution.label(),
             budget.label()
         ),
@@ -249,10 +317,16 @@ impl Job {
                         }
                     }
                 }
+                Ok(Event::Download(description, reply)) => {
+                    if !self.cancel.load(Ordering::Relaxed) {
+                        self.stage = format!("{description}\nDownload and continue generation?");
+                        self.download = Some(Mutex::new(reply));
+                    }
+                }
                 Ok(Event::Done(result)) => break result,
                 Err(mpsc::TryRecvError::Empty) => return None,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    break Err("TRELLIS.2 worker stopped.".into());
+                    break Err(format!("{} worker stopped.", self.backend.label()));
                 }
             }
         };
@@ -266,9 +340,49 @@ impl Job {
 
 fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(io::Error::other("TRELLIS.2 generation cancelled."));
+        return Err(io::Error::other("Generation cancelled."));
     }
     Ok(())
+}
+
+fn ensure_model(
+    paths: &Paths,
+    model: Model,
+    cancel: &AtomicBool,
+    progress: &impl Fn(Event),
+) -> io::Result<PathBuf> {
+    let status = |stage: &str| -> anyhow::Result<()> {
+        check_cancel(cancel)?;
+        progress(Event::Status(stage.to_owned()));
+        Ok(())
+    };
+    match paths.availability(model, status).map_err(io::Error::other)? {
+        Availability::Ready(path) => Ok(path),
+        Availability::Missing(offer) => {
+            confirm_download(offer.description(), cancel, progress)?;
+            offer.download(status).map_err(io::Error::other)
+        }
+    }
+}
+
+fn confirm_download(
+    description: String,
+    cancel: &AtomicBool,
+    progress: &impl Fn(Event),
+) -> io::Result<()> {
+    check_cancel(cancel)?;
+    let (reply, answer) = mpsc::channel();
+    progress(Event::Download(description, reply));
+    loop {
+        check_cancel(cancel)?;
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(true) => return check_cancel(cancel),
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("Generation skipped: model download declined."));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,15 +422,9 @@ fn generate(
         );
     }
     let image = trellis_background::prepare(image, || {
-        let background = paths
-            .background(|status| {
-                check_cancel(cancel)?;
-                progress(Event::Status(status.to_owned()));
-                Ok(())
-            })
-            .map_err(io::Error::other)?;
+        let background = ensure_model(paths, Model::Background, cancel, &progress)?;
         stage(Phase::Reference, "Removing image background locally")?;
-        Ok(background)
+        Ok(Some(background))
     })?;
     let generated = generation::generate_cropped(
         models,
@@ -326,6 +434,7 @@ fn generate(
                 Resolution::R512 => generation::Resolution::R512,
                 Resolution::R1024 => generation::Resolution::R1024,
                 Resolution::R1536 => generation::Resolution::R1536,
+                Resolution::R2048 => generation::Resolution::R2048,
             },
             seed,
             steps: STEPS,
@@ -373,9 +482,104 @@ fn generate(
         resolution: generated.resolution,
     })
 }
+
+#[allow(clippy::too_many_arguments)]
+fn generate_triposg(
+    paths: &Paths,
+    models: &Path,
+    image: &Path,
+    output: &Path,
+    budget: Budget,
+    resolution: Resolution,
+    seed: u32,
+    cancel: &AtomicBool,
+    progress: impl Fn(Event),
+) -> io::Result<Generated> {
+    use std::ops::ControlFlow;
+    use triposg::model::{self, Options, Stage};
+
+    check_cancel(cancel)?;
+    progress(Event::Status("TripoSG · Preparing reference image".into()));
+    let image = trellis_background::prepare_rgba(image, || {
+        ensure_model(paths, Model::Background, cancel, &progress).map(Some)
+    })?;
+    let vram_limit = if budget.bytes() == 0 {
+        None
+    } else {
+        modeling_gpu::detected_limit().verify(budget.0)?;
+        Some(budget.bytes() as u64)
+    };
+    let side = resolution.side();
+    let mut last_progress = None;
+    let mesh = model::generate_with_progress_and_vram_limit(
+        models,
+        &image,
+        Options {
+            resolution: side,
+            seed,
+            vulkan: vram_limit.is_some(),
+            ..Options::default()
+        },
+        vram_limit,
+        |update| {
+            if cancel.load(Ordering::Relaxed) {
+                return ControlFlow::Break(());
+            }
+            let stage = match update.stage {
+                Stage::Preparing => "Preparing model",
+                Stage::Encoding => "Encoding reference",
+                Stage::Denoising => "Denoising",
+                Stage::Decoding => "Decoding shape",
+                Stage::Extracting => "Extracting mesh",
+            };
+            let count = update.total.map_or_else(String::new, |total| {
+                format!(" ({}/{total})", update.completed)
+            });
+            let status = format!("TripoSG · {stage}{count}");
+            if last_progress.as_ref() != Some(&status) {
+                last_progress = Some(status.clone());
+                progress(Event::Status(status));
+            }
+            ControlFlow::Continue(())
+        },
+    )
+    .map_err(io::Error::other)?;
+    progress(Event::Status("TripoSG · Writing GLB".into()));
+    check_cancel(cancel)?;
+    std::fs::create_dir_all(output)?;
+    let temp = tempfile::NamedTempFile::new_in(output)?;
+    triposg::mesh::write_glb(temp.path(), &mesh)?;
+    check_cancel(cancel)?;
+    let path = output.join(format!("triposg-{seed:08x}.glb"));
+    temp.persist_noclobber(&path)?;
+    Ok(Generated {
+        path,
+        resolution: side as u32,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_only_continues_after_affirmative_consent() {
+        for answer in [true, false] {
+            let cancel = AtomicBool::new(false);
+            let result = confirm_download("weights".into(), &cancel, &|event| {
+                let Event::Download(description, reply) = event else {
+                    panic!("expected download prompt")
+                };
+                assert_eq!(description, "weights");
+                reply.send(answer).unwrap();
+            });
+            assert_eq!(result.is_ok(), answer);
+        }
+        let cancel = AtomicBool::new(false);
+        let result = confirm_download("weights".into(), &cancel, &|_| {
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
     use std::cell::RefCell;
 
     #[test]

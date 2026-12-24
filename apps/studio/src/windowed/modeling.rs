@@ -5,7 +5,7 @@ use super::{
     chat, composer, model_preview, model_refine, modeling_gpu, reference_images, trellis_generate,
 };
 use super::{Action, Editor, StudioSession};
-use bevy::{input::keyboard::KeyboardInput, prelude::*};
+use bevy::{input::keyboard::KeyboardInput, prelude::*, ui::FocusPolicy};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Write,
@@ -32,6 +32,9 @@ pub(super) enum Command {
     Import,
     Budget,
     SetBudget(u32),
+    ModelChoice,
+    SetBackend(trellis_generate::Backend),
+    AnswerDownload(bool),
     SetResolution(Resolution),
     Generate,
     Prompt,
@@ -113,6 +116,8 @@ struct Archive {
     active: usize,
     budget: u32,
     #[serde(default)]
+    backend: trellis_generate::Backend,
+    #[serde(default)]
     resolution: Resolution,
     #[serde(default)]
     closed: Vec<SavedTab>,
@@ -143,8 +148,10 @@ pub(super) struct Workspace {
     active: usize,
     budget_preference: u32,
     budget_limit: modeling_gpu::BudgetLimit,
+    backend: trellis_generate::Backend,
     resolution: Resolution,
     dropdown: bool,
+    model_choices: bool,
     focus: bool,
     generation: Option<Generation>,
     picker: Option<(usize, Mutex<mpsc::Receiver<PickResult>>)>,
@@ -166,8 +173,10 @@ impl Default for Workspace {
             active: 0,
             budget_preference: 1,
             budget_limit: modeling_gpu::BudgetLimit::default(),
+            backend: trellis_generate::Backend::default(),
             resolution: Resolution::default(),
             dropdown: false,
+            model_choices: false,
             focus: false,
             generation: None,
             picker: None,
@@ -356,6 +365,7 @@ impl Workspace {
                             .max(saved.next_number);
                         next.active = saved.active.min(next.tabs.len() - 1);
                         next.budget_preference = saved.budget;
+                        next.backend = saved.backend;
                         next.resolution = saved.resolution;
                     }
                     _ => next.active_mut().status = "Could not load saved model tabs.".into(),
@@ -374,6 +384,7 @@ impl Workspace {
             tabs: self.tabs.iter().map(SavedTab::capture).collect(),
             active: self.active,
             budget: self.budget_preference,
+            backend: self.backend,
             resolution: self.resolution,
             closed: self.closed.clone(),
             next_number: self.next_number,
@@ -469,10 +480,11 @@ impl Workspace {
             .active()
             .reference
             .clone()
-            .ok_or("Attach a transparent reference PNG first.")?;
+            .ok_or("Attach a reference image first.")?;
         let job = trellis_generate::start(
             root,
             image,
+            self.backend,
             trellis_generate::Budget::gib(self.budget()),
             self.resolution,
         )?;
@@ -549,6 +561,7 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         }
         workspace.focus = false;
         workspace.dropdown = false;
+        workspace.model_choices = false;
         chat::dismiss(editor);
         return;
     }
@@ -601,6 +614,7 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         Command::Import => Err("Use + New to open a separate model.".into()),
         Command::Budget => {
             workspace.dropdown = !workspace.dropdown;
+            workspace.model_choices = false;
             workspace.focus = false;
             Ok(())
         }
@@ -613,6 +627,18 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         Command::SetResolution(resolution) => {
             workspace.resolution = resolution;
             workspace.focus = false;
+            workspace.save_or_status();
+            Ok(())
+        }
+        Command::ModelChoice => {
+            workspace.model_choices = !workspace.model_choices;
+            workspace.dropdown = false;
+            workspace.focus = false;
+            Ok(())
+        }
+        Command::SetBackend(backend) => {
+            workspace.backend = backend;
+            workspace.model_choices = false;
             workspace.save_or_status();
             Ok(())
         }
@@ -629,6 +655,13 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
             } else if workspace.active_mut().job.take().is_some() {
                 workspace.active_mut().status =
                     "Refinement cancelled. The prior model is unchanged.".into();
+            }
+            Ok(())
+        }
+        Command::AnswerDownload(accepted) => {
+            let index = workspace.active;
+            if let Some(job) = workspace.generation.as_mut().filter(|job| job.tab == index) {
+                job.job.answer_download(accepted);
             }
             Ok(())
         }
@@ -803,6 +836,10 @@ pub(super) struct ClosePrompt;
 #[derive(Component)]
 pub(super) struct BudgetChoices;
 #[derive(Component)]
+pub(super) struct ModelChoices;
+#[derive(Component)]
+pub(super) struct DownloadChoices;
+#[derive(Component)]
 pub(super) struct Messages;
 #[derive(Component)]
 pub(super) struct ScrollMessages;
@@ -813,6 +850,7 @@ pub(super) struct Rail(bool);
 #[derive(Component)]
 pub(super) enum Label {
     Budget,
+    Backend,
     Resolution,
     Reference,
     Status,
@@ -1076,12 +1114,75 @@ pub(super) fn build(
             ))
             .with_children(|tools| {
                 tools.spawn(style.heading("Modeling", 17.0));
-                tools.spawn(style.quiet("TRELLIS.2 · Image to model", 12.0));
+                tools.spawn(style.quiet("Image to model", 12.0));
+                tools
+                    .spawn((
+                        Interaction::None,
+                        FocusPolicy::Block,
+                        Action::Model(Command::ModelChoice),
+                        Secondary,
+                        Node {
+                            padding: UiRect::axes(px(9), px(5)),
+                            min_height: px(28),
+                            align_items: AlignItems::Center,
+                            border_radius: BorderRadius::all(px(6)),
+                            ..default()
+                        },
+                        BackgroundColor(style.button_color(Secondary, Interaction::None)),
+                    ))
+                    .with_children(|choice| {
+                        choice.spawn((Label::Backend, style.heading("Model · TRELLIS.2 ▾", 13.0)));
+                    });
+                tools
+                    .spawn((
+                        ModelChoices,
+                        Node {
+                            display: Display::None,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                            ..default()
+                        },
+                    ))
+                    .with_children(|choices| {
+                        for backend in trellis_generate::Backend::ALL {
+                            button(
+                                choices,
+                                style,
+                                backend.label(),
+                                Command::SetBackend(backend),
+                                Secondary,
+                            );
+                        }
+                    });
                 tools.spawn(super::row()).with_children(|row| {
                     button(row, style, "Attach reference", Command::Attach, Secondary);
                     button(row, style, "Generate GLB", Command::Generate, Accent);
                 });
                 tools.spawn((Label::Status, style.body("", 13.0)));
+                tools
+                    .spawn((
+                        DownloadChoices,
+                        Node {
+                            display: Display::None,
+                            ..super::row()
+                        },
+                    ))
+                    .with_children(|row| {
+                        button(
+                            row,
+                            style,
+                            "Download and generate",
+                            Command::AnswerDownload(true),
+                            Accent,
+                        );
+                        button(
+                            row,
+                            style,
+                            "Decline",
+                            Command::AnswerDownload(false),
+                            Secondary,
+                        );
+                    });
                 tools.spawn((Label::Reference, style.quiet("", 13.0)));
                 tools.spawn((Label::Resolution, style.quiet("Resolution · 512", 12.0)));
                 tools.spawn(super::row()).with_children(|row| {
@@ -1163,7 +1264,7 @@ fn budget_control(
         });
     let note = limit
         .unavailable_reason()
-        .unwrap_or("Leaves 2 GB of dedicated VRAM for the system.");
+        .unwrap_or("Maximum for this job. Studio leaves VRAM for the desktop.");
     parent.spawn(style.quiet(note, 12.0));
 }
 
@@ -1258,6 +1359,8 @@ pub(super) fn sync(
             With<SceneWorkspace>,
             Without<ModelWorkspace>,
             Without<BudgetChoices>,
+            Without<ModelChoices>,
+            Without<DownloadChoices>,
         ),
     >,
     mut model: Single<
@@ -1266,6 +1369,8 @@ pub(super) fn sync(
             With<ModelWorkspace>,
             Without<SceneWorkspace>,
             Without<BudgetChoices>,
+            Without<ModelChoices>,
+            Without<DownloadChoices>,
         ),
     >,
     mut choices: Single<
@@ -1274,8 +1379,21 @@ pub(super) fn sync(
             With<BudgetChoices>,
             Without<SceneWorkspace>,
             Without<ModelWorkspace>,
+            Without<ModelChoices>,
+            Without<DownloadChoices>,
         ),
     >,
+    mut model_choices: Single<
+        &mut Node,
+        (
+            With<ModelChoices>,
+            Without<SceneWorkspace>,
+            Without<ModelWorkspace>,
+            Without<BudgetChoices>,
+            Without<DownloadChoices>,
+        ),
+    >,
+    mut download: Single<&mut Node, With<DownloadChoices>>,
     tabs: Single<Entity, With<Tabs>>,
     close_prompt: Single<Entity, With<ClosePrompt>>,
     messages: Single<Entity, With<Messages>>,
@@ -1287,10 +1405,16 @@ pub(super) fn sync(
     use chat::ButtonStyle::{ActiveTab, Secondary, Tab as InactiveTab};
     let state = &editor.modeling;
     let tab = state.active();
+    let download_pending = state
+        .generation
+        .as_ref()
+        .is_some_and(|job| job.tab == state.active && job.job.awaiting_download());
     for (node, visible) in [
         (&mut **scene, !state.open),
         (&mut **model, state.open),
         (&mut **choices, state.dropdown),
+        (&mut **model_choices, state.model_choices),
+        (&mut **download, download_pending),
     ] {
         let display = if visible {
             Display::Flex
@@ -1454,6 +1578,7 @@ pub(super) fn sync(
     for (label, mut text) in &mut labels {
         let value = match label {
             Label::Budget => trellis_generate::Budget::gib(state.budget()).label(),
+            Label::Backend => format!("Model · {} ▾", state.backend.label()),
             Label::Resolution => format!("Resolution · {}", state.resolution.label()),
             Label::Reference => tab.reference.as_ref().map_or_else(
                 || "Attach a reference image to start.".into(),
@@ -1596,10 +1721,11 @@ mod tests {
     }
 
     #[test]
-    fn resolution_defaults_for_older_projects_and_is_saved() {
+    fn generation_settings_default_for_older_projects_and_are_saved() {
         let old: Archive =
             serde_json::from_str(r#"{"tabs":[{"history":[]}],"active":0,"budget":1}"#).unwrap();
         assert_eq!(old.resolution, Resolution::R512);
+        assert_eq!(old.backend, trellis_generate::Backend::Trellis);
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -1610,17 +1736,24 @@ mod tests {
         editor.modeling.check_project(&session);
         editor.modeling.open = true;
         execute(
-            Command::SetResolution(Resolution::R1536),
+            Command::SetBackend(trellis_generate::Backend::TripoSg),
+            &mut editor,
+            &mut session,
+        );
+        execute(
+            Command::SetResolution(Resolution::R2048),
             &mut editor,
             &mut session,
         );
         let archive: Archive =
             serde_json::from_slice(&std::fs::read(Workspace::archive_path(&root)).unwrap())
                 .unwrap();
-        assert_eq!(archive.resolution, Resolution::R1536);
+        assert_eq!(archive.resolution, Resolution::R2048);
+        assert_eq!(archive.backend, trellis_generate::Backend::TripoSg);
         let mut reopened = Workspace::default();
         reopened.check_project(&session);
-        assert_eq!(reopened.resolution, Resolution::R1536);
+        assert_eq!(reopened.resolution, Resolution::R2048);
+        assert_eq!(reopened.backend, trellis_generate::Backend::TripoSg);
     }
 
     #[test]
@@ -1777,6 +1910,18 @@ mod tests {
             .collect();
         assert_eq!(resolutions.len(), Resolution::ALL.len());
         assert!(Resolution::ALL.iter().all(|v| resolutions.contains(v)));
+        let backends: Vec<_> = world
+            .query::<&Action>()
+            .iter(&world)
+            .filter_map(|action| match action {
+                Action::Model(Command::SetBackend(value)) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(backends.len(), trellis_generate::Backend::ALL.len());
+        assert!(trellis_generate::Backend::ALL
+            .iter()
+            .all(|v| backends.contains(v)));
         assert!(world
             .query::<&Text>()
             .iter(&world)

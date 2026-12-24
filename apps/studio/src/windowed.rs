@@ -244,11 +244,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             sun_shafts::SunShaftsRenderPlugin,
             fog::FogPlugin,
         ))
-        .add_plugins((
-            settings::SettingsPlugin,
-            hunyuan_setup::SetupPlugin,
-            trellis_setup::SetupPlugin,
-        ))
+        .add_plugins((settings::SettingsPlugin, hunyuan_setup::SetupPlugin))
         .insert_resource(session)
         .insert_resource(editor)
         .insert_resource(preferences)
