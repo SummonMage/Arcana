@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use trellis2::{
     attention::{self, AttentionShape},
@@ -101,7 +102,44 @@ impl Budget {
 
 enum Event {
     Status(String),
+    Phase(Phase, String),
     Done(Result<Generated, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Checkpoints,
+    Reference,
+    EncodeCoarse,
+    SampleStructure,
+    DecodeStructure,
+    SampleCoarse,
+    Subdivide,
+    EncodeFine,
+    SampleFine,
+    DecodeShape,
+    Mesh,
+    Write,
+}
+
+impl Phase {
+    // Count completed phases, not wall-clock time. The cascade adds three
+    // phases between coarse sampling and final decoding.
+    fn percent(self, cascade: bool) -> u8 {
+        let skipped = if cascade {
+            0
+        } else {
+            Self::DecodeShape as u16 - Self::Subdivide as u16
+        };
+        let completed = self as u16
+            - if self as u16 >= Self::DecodeShape as u16 {
+                skipped
+            } else {
+                0
+            };
+        let total = Self::Write as u16 + 1 - skipped;
+        (completed * 100 / total) as u8
+    }
 }
 
 pub(super) struct Generated {
@@ -113,6 +151,10 @@ pub(super) struct Job {
     events: Mutex<mpsc::Receiver<Event>>,
     cancel: Arc<AtomicBool>,
     stage: String,
+    phase: Phase,
+    resolution: Resolution,
+    started: Instant,
+    phase_started: Instant,
 }
 
 impl Job {
@@ -122,8 +164,23 @@ impl Job {
     }
 
     pub(super) fn status(&self) -> String {
-        self.stage.clone()
+        let elapsed = self.started.elapsed();
+        let frame = ["|", "/", "-", "\\"][(elapsed.as_millis() / 140 % 4) as usize];
+        let total = elapsed_label(elapsed);
+        let stage = &self.stage;
+        if self.cancel.load(Ordering::Relaxed) || self.phase == Phase::Checkpoints {
+            format!("{frame}  {total} elapsed\n{stage}")
+        } else {
+            let percent = self.phase.percent(self.resolution.cascade());
+            let phase_time = elapsed_label(self.phase_started.elapsed());
+            format!("{frame}  {percent}% of stages · {total} elapsed\n{stage} ({phase_time})")
+        }
     }
+}
+
+fn elapsed_label(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
 impl Drop for Job {
@@ -143,6 +200,7 @@ pub(super) fn start(
     let (send, events) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let started = Instant::now();
     std::thread::Builder::new()
         .name("arcana-trellis".into())
         .spawn(move || {
@@ -174,6 +232,10 @@ pub(super) fn start(
     Ok(Job {
         events: Mutex::new(events),
         cancel,
+        phase: Phase::Checkpoints,
+        resolution,
+        started,
+        phase_started: started,
         stage: format!(
             "Starting TRELLIS.2 {} · {}",
             resolution.label(),
@@ -193,6 +255,15 @@ impl Job {
                 Ok(Event::Status(stage)) => {
                     if !self.cancel.load(Ordering::Relaxed) {
                         self.stage = stage;
+                    }
+                }
+                Ok(Event::Phase(phase, stage)) => {
+                    if !self.cancel.load(Ordering::Relaxed) {
+                        self.stage = stage;
+                        if self.phase != phase {
+                            self.phase = phase;
+                            self.phase_started = Instant::now();
+                        }
                     }
                 }
                 Ok(Event::Done(result)) => break result,
@@ -462,12 +533,12 @@ fn generate(
 ) -> io::Result<Generated> {
     check_cancel(cancel)?;
     let label = budget.label();
-    let stage = |name: &str| {
+    let stage = |phase, name: &str| {
         check_cancel(cancel)?;
-        progress(Event::Status(format!("TRELLIS.2 · {name} · {label}")));
+        progress(Event::Phase(phase, format!("TRELLIS.2 · {name} · {label}")));
         Ok::<_, io::Error>(())
     };
-    stage("Preparing reference image")?;
+    stage(Phase::Reference, "Preparing reference image")?;
     let gpu = budget.open_gpu()?;
     let compute = Compute {
         gpu,
@@ -484,13 +555,13 @@ fn generate(
                 Ok(())
             })
             .map_err(io::Error::other)?;
-        stage("Removing image background locally")?;
+        stage(Phase::Reference, "Removing image background locally")?;
         Ok(background)
     })?;
-    stage("Encoding image at 512")?;
+    stage(Phase::EncodeCoarse, "Encoding image at 512")?;
     let features = image_features(models, &image, 512, &compute)?;
 
-    stage("Sampling structure")?;
+    stage(Phase::SampleStructure, "Sampling structure")?;
     let coords = {
         let coords = structure_coords();
         let mut latent = trellis2::seeded_noise(seed, coords.len() * Stage::Structure.channels());
@@ -502,26 +573,26 @@ fn generate(
             |m, x| compute.project(m, x),
             |shape, q, k, v| compute.attention(shape, q, k, v),
         )?;
-        stage("Decoding structure")?;
+        stage(Phase::DecodeStructure, "Decoding structure")?;
         SparseStructureDecoder::load(models.join(MODELS[2]))?.decode(&latent)?
     };
     if coords.is_empty() {
         return Err(io::Error::other("TRELLIS.2 produced an empty structure."));
     }
 
-    stage("Sampling shape at 512")?;
+    stage(Phase::SampleCoarse, "Sampling shape at 512")?;
     let latent = sample_shape(models.join(MODELS[3]), &coords, &features, seed, &compute)?;
     drop(features);
     let mut decoder = ShapeDecoder::load(models.join(MODELS[4]))?;
     let (side, coords, latent) = if resolution.cascade() {
-        stage("Subdividing the coarse shape")?;
+        stage(Phase::Subdivide, "Subdividing the coarse shape")?;
         let fine = decoder.upsample(&latent, &coords, |m, x| compute.project(m, x))?;
         drop(latent);
         let (side, coords) = cascade_grid(&fine, resolution.side(), CASCADE_TOKEN_LIMIT, cancel)?;
         drop(fine);
-        stage("Encoding image at 1024")?;
+        stage(Phase::EncodeFine, "Encoding image at 1024")?;
         let features = image_features(models, &image, 1024, &compute)?;
-        stage(&format!("Sampling shape at {side}"))?;
+        stage(Phase::SampleFine, &format!("Sampling shape at {side}"))?;
         let latent = sample_shape(
             models.join(MODELS[5]),
             &coords,
@@ -533,16 +604,16 @@ fn generate(
     } else {
         (512, coords, latent)
     };
-    stage(&format!("Decoding shape at {side}"))?;
+    stage(Phase::DecodeShape, &format!("Decoding shape at {side}"))?;
     let decoded = decoder.decode(&latent, &coords, side, |m, x| compute.project(m, x))?;
     drop(compute);
 
-    stage("Building the mesh and closing small holes")?;
+    stage(Phase::Mesh, "Building the mesh and closing small holes")?;
     let mut mesh = mesh::dual_grid_to_mesh(&decoded.coords, &decoded.feats7, side)?;
     drop(decoded);
     super::trellis_mesh::close_pinholes(&mut mesh.vertices, &mut mesh.triangles);
 
-    stage("Writing GLB")?;
+    stage(Phase::Write, "Writing GLB")?;
     std::fs::create_dir_all(output)?;
     let temp = tempfile::NamedTempFile::new_in(output)?;
     mesh::write_glb(temp.path(), &mesh)?;
@@ -558,6 +629,20 @@ fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_counts_only_finished_stages_for_each_pipeline() {
+        assert_eq!(Phase::Checkpoints.percent(false), 0);
+        assert_eq!(Phase::Reference.percent(false), 11);
+        assert_eq!(Phase::DecodeShape.percent(false), 66);
+        assert_eq!(Phase::Write.percent(false), 88);
+        assert_eq!(Phase::Checkpoints.percent(true), 0);
+        assert_eq!(Phase::Subdivide.percent(true), 50);
+        assert_eq!(Phase::SampleFine.percent(true), 66);
+        assert_eq!(Phase::DecodeShape.percent(true), 75);
+        assert_eq!(Phase::Write.percent(true), 91);
+        assert_eq!(elapsed_label(Duration::from_secs(3605)), "60:05");
+    }
 
     #[test]
     fn cascade_quantizes_voxel_centers_and_sorts_unique_latent_cells() {
