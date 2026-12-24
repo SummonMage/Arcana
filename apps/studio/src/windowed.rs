@@ -24,7 +24,6 @@ mod trellis_background;
 mod trellis_generate;
 mod trellis_mesh;
 mod trellis_setup;
-mod trellis_shape_decoder;
 pub(super) use project_lifecycle::untitled;
 mod settings;
 mod terrain_tools;

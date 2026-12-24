@@ -4,6 +4,38 @@ use wgpu::{Adapter, AdapterInfo, DeviceType};
 pub(super) const GIB: u64 = 1 << 30;
 const HEADROOM: u64 = 2 * GIB;
 
+pub(super) fn job_vram_bytes(selected: &AdapterInfo, requested: u64) -> u64 {
+    if !cfg!(target_os = "linux") || selected.vendor != 0x1002 {
+        return requested;
+    }
+    let pci = &selected.device_pci_bus_id;
+    if pci.len() != 12
+        || !pci
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, b':' | b'.'))
+    {
+        return requested;
+    }
+    // AMDGPU reports whole-device usage, including the compositor. Sampling
+    // here leaves room for growth but cannot reserve memory against other apps.
+    let path = std::path::Path::new("/sys/bus/pci/devices").join(pci);
+    let read = |name| {
+        std::fs::read_to_string(path.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    match (read("mem_info_vram_total"), read("mem_info_vram_used")) {
+        (Some(total), Some(used)) => fit_job_vram(requested, total, used),
+        _ => requested,
+    }
+}
+
+fn fit_job_vram(requested: u64, total: u64, used: u64) -> u64 {
+    requested.min(total.saturating_sub(used).saturating_sub(HEADROOM))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum BudgetLimit {
     #[default]
@@ -121,6 +153,14 @@ fn device_local_bytes(adapter: &Adapter) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_budget_reserves_room_beyond_current_desktop_usage() {
+        assert_eq!(fit_job_vram(16 * GIB, 20 * GIB, 4 * GIB), 14 * GIB);
+        assert_eq!(fit_job_vram(8 * GIB, 20 * GIB, 4 * GIB), 8 * GIB);
+        assert_eq!(fit_job_vram(16 * GIB, 20 * GIB, 19 * GIB), 0);
+        assert_eq!(fit_job_vram(16 * GIB, 20 * GIB, 21 * GIB), 0);
+    }
 
     #[test]
     fn cap_reserves_two_gib_and_rounds_down_to_whole_gib() {

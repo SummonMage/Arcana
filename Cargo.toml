@@ -108,3 +108,10 @@ arcana-cosmos = { git = "ssh://git@github.com/SummonMage/Cosmos.git", branch = "
 [patch."ssh://git@github.com/SummonMage/Arcana.git"]
 arcana-package = { path = "crates/package" }
 arcana-project = { path = "crates/project" }
+
+# Keep CPU-side inference and mesh preparation optimized in development builds.
+[profile.dev.package.trellis2]
+opt-level = 3
+
+[profile.dev.package.arcana-studio]
+opt-level = 2

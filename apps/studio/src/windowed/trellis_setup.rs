@@ -37,14 +37,7 @@ const BACKGROUND_URL: &str =
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx";
 const MODEL_DIR: &str = "arcana/models/trellis2-gguf-q4";
 const ENV: &str = "ARCANA_TRELLIS_MODELS";
-pub(super) const FILES: [&str; 6] = [
-    "dinov3.gguf",
-    "ss_flow.gguf",
-    "ss_dec.gguf",
-    "shape_flow_512.gguf",
-    "shape_dec.gguf",
-    "shape_flow_1024.gguf",
-];
+use trellis2::generation::CHECKPOINTS as FILES;
 const BASE_FILES: usize = 5;
 
 #[derive(Clone, Copy)]

@@ -13718,7 +13718,7 @@ dependencies = [
 [[package]]
 name = "trellis2"
 version = "0.1.0"
-source = "git+https://github.com/SummonMage/TRELLIS.2-rs.git?rev=ed6df6553e1d4ab1503d6088ec49a17c9ec2545e#ed6df6553e1d4ab1503d6088ec49a17c9ec2545e"
+source = "git+https://github.com/SummonMage/TRELLIS.2-rs.git?rev=775a9d2c9b6eda450046ee1548e1ec3bf033b231#775a9d2c9b6eda450046ee1548e1ec3bf033b231"
 dependencies = [
  "bytemuck",
  "candle-core",

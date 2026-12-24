@@ -56,7 +56,7 @@ rand_distr = "0.5"
 roxmltree = "0.21"
 tiny-skia = "0.11"
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-trellis2 = { git = "https://github.com/SummonMage/TRELLIS.2-rs.git", rev = "ed6df6553e1d4ab1503d6088ec49a17c9ec2545e" }
+trellis2 = { git = "https://github.com/SummonMage/TRELLIS.2-rs.git", rev = "775a9d2c9b6eda450046ee1548e1ec3bf033b231" }
 wgpu = { version = "30.0.2", default-features = false, features = ["vulkan"] }
 ash = { version = "0.38", default-features = false }
 
