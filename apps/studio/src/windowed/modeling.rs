@@ -1922,6 +1922,13 @@ mod tests {
         assert!(trellis_generate::Backend::ALL
             .iter()
             .all(|v| backends.contains(v)));
+        world.resource_mut::<Editor>().modeling.model_choices = true;
+        world.run_system_once(sync).unwrap();
+        let dropdown = world
+            .query_filtered::<&Node, With<ModelChoices>>()
+            .single(&world)
+            .unwrap();
+        assert_eq!(dropdown.display, Display::Flex);
         assert!(world
             .query::<&Text>()
             .iter(&world)

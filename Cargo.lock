@@ -13735,7 +13735,7 @@ dependencies = [
 [[package]]
 name = "trellis2"
 version = "0.1.0"
-source = "git+https://github.com/SummonMage/TRELLIS.2-rs.git?rev=1caafa5e13632ca197061c9cd45de47efdaff2a9#1caafa5e13632ca197061c9cd45de47efdaff2a9"
+source = "git+https://github.com/SummonMage/TRELLIS.2-rs.git?rev=cfa3acbbf18364b19610d6fb182d536fe6162cba#cfa3acbbf18364b19610d6fb182d536fe6162cba"
 dependencies = [
  "bytemuck",
  "candle-core",
@@ -13757,8 +13757,9 @@ dependencies = [
 [[package]]
 name = "triposg"
 version = "0.1.0"
-source = "git+https://github.com/SummonMage/TripoSG-rs.git?rev=266a569d98859e9f6fe88dc97cc6096cf139aac3#266a569d98859e9f6fe88dc97cc6096cf139aac3"
+source = "git+https://github.com/SummonMage/TripoSG-rs.git?rev=2fe9f1083044290cdb4b46c681a83ed7061f1467#2fe9f1083044290cdb4b46c681a83ed7061f1467"
 dependencies = [
+ "ash",
  "bytemuck",
  "candle-core",
  "candle-nn",
