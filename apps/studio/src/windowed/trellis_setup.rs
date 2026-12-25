@@ -20,6 +20,10 @@ const ENV: &str = "ARCANA_TRELLIS_MODELS";
 const TRIPOSG_DIR: &str = "arcana/models/triposg-2c1c516";
 const TRIPOSG_URL: &str =
     "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06";
+const DIRECT3D_DIR: &str = "arcana/models/direct3d-v3-1.1-int8-512";
+const DIRECT3D_ENV: &str = "ARCANA_DIRECT3D_DIR";
+const DINO_URL: &str = "https://huggingface.co/ilintar/direct3d-v3-gguf/resolve/0098c0afd52522f233791882be67ba3f76dbeade/dinov3_vithplus.gguf?download=true";
+const SHAPE_URL: &str = "https://huggingface.co/visualbruno/Direct3D-V3-1.1-int8/resolve/c0a2b66f8e7427480542ecc03d4248e32fd5755a/shape_transformers_512/model.safetensors?download=true";
 use trellis2::generation::CHECKPOINTS as FILES;
 const BASE_FILES: usize = 5;
 
@@ -109,6 +113,20 @@ const TRIPOSG: &[Artifact] = &[
     },
 ];
 
+// Direct3D-V3 uses local aliases for checkpoints from two different repositories.
+const DIRECT3D: &[Artifact] = &[
+    Artifact {
+        name: "dino.gguf",
+        bytes: 1_682_365_792,
+        sha256: "9f20ac63e3f7f2b4cdbb4bfa4af3e431e8301a87da0bfbeeeab709fac1b79546",
+    },
+    Artifact {
+        name: "shape.safetensors",
+        bytes: 1_713_254_124,
+        sha256: "0f707e945634f3ea8515e239924703f24ed7d41198c865e9c7db2d07956f902a",
+    },
+];
+
 fn artifacts(high: bool) -> &'static [Artifact] {
     &ARTIFACTS[..if high { FILES.len() } else { BASE_FILES }]
 }
@@ -117,6 +135,7 @@ fn artifacts(high: bool) -> &'static [Artifact] {
 pub(super) enum Model {
     Trellis { high: bool },
     TripoSg,
+    Direct3d,
     Background,
 }
 
@@ -125,6 +144,7 @@ impl Model {
         match self {
             Self::Trellis { high } => artifacts(high),
             Self::TripoSg => TRIPOSG,
+            Self::Direct3d => DIRECT3D,
             Self::Background => std::slice::from_ref(&BACKGROUND),
         }
     }
@@ -140,6 +160,11 @@ impl Model {
         let base = match self {
             Self::Trellis { .. } => BASE_URL,
             Self::TripoSg => TRIPOSG_URL,
+            Self::Direct3d => match artifact.name {
+                "dino.gguf" => return DINO_URL.to_owned(),
+                "shape.safetensors" => return SHAPE_URL.to_owned(),
+                _ => unreachable!("unknown Direct3D-V3 checkpoint"),
+            },
             Self::Background => return BACKGROUND_URL.to_owned(),
         };
         format!("{base}/{}?download=true", artifact.name)
@@ -156,21 +181,26 @@ pub(super) struct Paths {
     external: Option<PathBuf>,
     managed: PathBuf,
     triposg: PathBuf,
+    direct3d: PathBuf,
+    external_direct3d: Option<PathBuf>,
 }
 
 impl Paths {
     pub(super) fn current() -> Self {
         Self::new(
             std::env::var_os(ENV),
+            std::env::var_os(DIRECT3D_ENV),
             dirs::cache_dir().unwrap_or_else(std::env::temp_dir),
         )
     }
 
-    fn new(external: Option<OsString>, cache: PathBuf) -> Self {
+    fn new(external: Option<OsString>, direct3d: Option<OsString>, cache: PathBuf) -> Self {
         Self {
             external: external.filter(|path| !path.is_empty()).map(PathBuf::from),
             managed: cache.join(MODEL_DIR),
             triposg: cache.join(TRIPOSG_DIR),
+            direct3d: cache.join(DIRECT3D_DIR),
+            external_direct3d: direct3d.filter(|path| !path.is_empty()).map(PathBuf::from),
         }
     }
 
@@ -230,6 +260,18 @@ impl Paths {
                 &self.managed
             }
             Model::TripoSg => &self.triposg,
+            Model::Direct3d => {
+                // Trust user-provided weights without writing verification stamps there.
+                if let Some(dir) = self.external_direct3d.as_ref().filter(|dir| {
+                    DIRECT3D.iter().all(|artifact| {
+                        fs::metadata(dir.join(artifact.name))
+                            .is_ok_and(|meta| meta.is_file() && meta.len() == artifact.bytes)
+                    })
+                }) {
+                    return Ok(Availability::Ready(dir.clone()));
+                }
+                &self.direct3d
+            }
         };
         InstallOffer::check(dir, model, model.manifest(), progress)
     }
@@ -278,6 +320,10 @@ impl InstallOffer {
                 "Hugging Face (ilintar/trellis2-gguf)",
             ),
             Model::TripoSg => ("TripoSG", "Hugging Face (VAST-AI/TripoSG)"),
+            Model::Direct3d => (
+                "Direct3D-V3 geometry refinement",
+                "Hugging Face (ilintar/direct3d-v3-gguf and visualbruno/Direct3D-V3-1.1-int8)",
+            ),
             Model::Background => ("background removal", "the rembg release on GitHub"),
         };
         format!(
@@ -670,6 +716,7 @@ mod tests {
         let cache = tempfile::tempdir()?;
         let paths = Paths::new(
             Some(external.path().as_os_str().to_os_string()),
+            None,
             cache.path().to_owned(),
         );
         for (file, (name, width)) in FILES.iter().zip([
@@ -707,6 +754,34 @@ mod tests {
             Availability::Ready(path) if path == background
         ));
         assert!(!paths.managed.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn direct3d_offer_maps_root_files_to_separate_repositories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = Model::Direct3d;
+        let manifest = model
+            .manifest()
+            .iter()
+            .map(|artifact| Artifact {
+                bytes: 3,
+                ..*artifact
+            })
+            .collect::<Vec<_>>()
+            .leak();
+        let Availability::Missing(offer) =
+            InstallOffer::check(dir.path(), model, manifest, |_| Ok(()))?
+        else {
+            panic!("both checkpoints are missing");
+        };
+        assert_eq!(offer.missing_bytes(), 6);
+        assert!(offer.description().contains("Direct3D-V3"));
+        assert_eq!(offer.missing[0].name, "dino.gguf");
+        assert_eq!(model.url(offer.missing[0]), DINO_URL);
+        assert_eq!(offer.missing[1].name, "shape.safetensors");
+        assert_eq!(model.url(offer.missing[1]), SHAPE_URL);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
 

@@ -57,8 +57,9 @@ rand_distr = "0.5"
 roxmltree = "0.21"
 tiny-skia = "0.11"
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-trellis2 = { git = "https://github.com/SummonMage/TRELLIS.2-rs.git", rev = "9f26b2ed5c0d1e7c6a12dd0054882fc6a25f52ca" }
-triposg = { git = "https://github.com/SummonMage/TripoSG-rs.git", rev = "fd5a28d6987d200c047ea346a4dfadbf4128d923", features = ["vulkan"] }
+trellis2 = { path = "../../../TRELLIS.2-rs" }
+triposg = { path = "../../../TripoSG-rs", features = ["vulkan"] }
+direct3d-v3 = { git = "https://github.com/SummonMage/Direct3D-V3-rs.git", rev = "9f40f49273e2b3710eedc7cefb69cac0307db30b", features = ["vulkan"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["vulkan"] }
 ash = { version = "0.38", default-features = false }
 

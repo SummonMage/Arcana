@@ -783,6 +783,7 @@ dependencies = [
  "burn",
  "candle-core",
  "cosmic-text",
+ "direct3d-v3",
  "dirs 5.0.1",
  "fontdb",
  "git2",
@@ -4333,6 +4334,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+ "clap_derive",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5997,6 +6038,26 @@ dependencies = [
  "block-buffer 0.12.3",
  "crypto-common 0.2.2",
  "ctutils",
+]
+
+[[package]]
+name = "direct3d-v3"
+version = "0.1.0"
+source = "git+https://github.com/SummonMage/Direct3D-V3-rs.git?rev=9f40f49273e2b3710eedc7cefb69cac0307db30b#9f40f49273e2b3710eedc7cefb69cac0307db30b"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "candle-core",
+ "clap",
+ "gltf",
+ "half",
+ "image",
+ "mage-inference",
+ "pollster",
+ "safetensors 0.7.0",
+ "serde_json",
+ "tobj",
+ "wgpu",
 ]
 
 [[package]]
@@ -13543,6 +13604,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tobj"
+version = "4.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6eb8e04167c1c0c76b5de63226fd733485ad63ef71e40de31e16272f47b099e2"
+dependencies = [
+ "ahash",
+]
+
+[[package]]
 name = "tokenizers"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13973,7 +14043,6 @@ dependencies = [
 [[package]]
 name = "trellis2"
 version = "0.1.0"
-source = "git+https://github.com/SummonMage/TRELLIS.2-rs.git?rev=9f26b2ed5c0d1e7c6a12dd0054882fc6a25f52ca#9f26b2ed5c0d1e7c6a12dd0054882fc6a25f52ca"
 dependencies = [
  "bytemuck",
  "candle-core",
@@ -13996,7 +14065,6 @@ dependencies = [
 [[package]]
 name = "triposg"
 version = "0.1.0"
-source = "git+https://github.com/SummonMage/TripoSG-rs.git?rev=fd5a28d6987d200c047ea346a4dfadbf4128d923#fd5a28d6987d200c047ea346a4dfadbf4128d923"
 dependencies = [
  "bytemuck",
  "candle-core",

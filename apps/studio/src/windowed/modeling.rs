@@ -29,6 +29,7 @@ pub(super) enum Command {
     CancelClose,
     Reopen,
     Attach,
+    RemoveLast,
     Import,
     Budget,
     SetBudget(u32),
@@ -45,12 +46,16 @@ pub(super) enum Command {
 pub(super) struct Tab {
     number: u64,
     pub(super) model: Option<PathBuf>,
-    reference: Option<reference_images::ReferenceImage>,
-    saved_reference: Option<String>,
+    references: Vec<TabReference>,
     history: Vec<(String, String)>,
     draft: composer::Composer,
     job: Option<(u64, model_refine::Job)>,
     status: String,
+}
+
+struct TabReference {
+    image: reference_images::ReferenceImage,
+    saved: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -61,8 +66,10 @@ struct SavedTab {
     history: Vec<(String, String)>,
     #[serde(default)]
     draft: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
+    #[serde(default)]
+    references: Vec<String>,
 }
 
 impl SavedTab {
@@ -75,7 +82,12 @@ impl SavedTab {
                 .and_then(|path| path.file_name()?.to_str().map(str::to_owned)),
             history: tab.history.clone(),
             draft: tab.draft.text().to_owned(),
-            reference: tab.saved_reference.clone(),
+            reference: None,
+            references: tab
+                .references
+                .iter()
+                .filter_map(|r| r.saved.clone())
+                .collect(),
         }
     }
 
@@ -89,12 +101,20 @@ impl SavedTab {
         Tab {
             number: self.number,
             model: self.model.and_then(|name| asset(&name, "glb")),
-            reference: self
+            references: self
                 .reference
-                .as_deref()
-                .and_then(|name| asset(name, "png"))
-                .and_then(|path| reference_images::ReferenceImage::load(&path).ok()),
-            saved_reference: self.reference,
+                .into_iter()
+                .chain(self.references)
+                .take(reference_images::MAX_IMAGES)
+                .filter_map(|name| {
+                    let path = asset(&name, "png")?;
+                    let image = reference_images::ReferenceImage::load(&path).ok()?;
+                    Some(TabReference {
+                        image,
+                        saved: Some(name),
+                    })
+                })
+                .collect(),
             history: self
                 .history
                 .into_iter()
@@ -129,7 +149,7 @@ struct Generation {
 }
 
 enum Picked {
-    Reference(reference_images::ReferenceImage),
+    References(Vec<reference_images::ReferenceImage>),
     Model(PathBuf),
 }
 
@@ -202,7 +222,7 @@ impl Workspace {
         self.focus = false;
         self.dropdown = false;
         if tab.model.is_some()
-            || tab.reference.is_some()
+            || !tab.references.is_empty()
             || !tab.history.is_empty()
             || !tab.draft.text().is_empty()
         {
@@ -218,7 +238,6 @@ impl Workspace {
         if self.busy(index) {
             return Err("Wait for this tab's current operation before closing it.".into());
         }
-        let mut snapshot = SavedTab::capture(&self.tabs[index]);
         if keep {
             if self.closed.len() >= MAX_TABS {
                 return Err("Reopen a saved tab before saving another.".into());
@@ -227,19 +246,21 @@ impl Workspace {
                 .root
                 .as_ref()
                 .ok_or("Save the project before saving a tab.")?;
-            if let (None, Some(reference)) = (&snapshot.reference, &self.tabs[index].reference) {
+            for reference in &mut self.tabs[index].references {
+                if reference.saved.is_some() {
+                    continue;
+                }
                 let dir = root.join("generated");
                 std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-                let path = reference.write_to(&dir, rand::random::<u32>() as usize)?;
-                snapshot.reference = path
+                let path = reference
+                    .image
+                    .write_to(&dir, rand::random::<u32>() as usize)?;
+                reference.saved = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);
-                self.tabs[index]
-                    .saved_reference
-                    .clone_from(&snapshot.reference);
             }
-            self.closed.push(snapshot);
+            self.closed.push(SavedTab::capture(&self.tabs[index]));
         }
         let removed = self.tabs.remove(index);
         let active = self.active;
@@ -459,14 +480,14 @@ impl Workspace {
             .root
             .as_ref()
             .ok_or("Save the project before generating a model.")?;
-        let image = self
-            .active()
-            .reference
-            .clone()
-            .ok_or("Attach a reference image first.")?;
+        let references = &self.active().references;
+        if references.is_empty() {
+            return Err("Attach a reference image first.".into());
+        }
         let job = trellis_generate::start(
             root,
-            image,
+            self.active().model.clone(),
+            references.iter().map(|r| r.image.clone()).collect(),
             self.backend,
             trellis_generate::Budget::gib(self.budget()),
             self.resolution,
@@ -481,10 +502,21 @@ impl Workspace {
 
 fn pick_file(model_root: Option<&Path>) -> PickResult {
     let Some(root) = model_root else {
-        return reference_images::pick_files()?
-            .first()
-            .map(|path| reference_images::ReferenceImage::load(path).map(Picked::Reference))
-            .transpose();
+        let paths = reference_images::pick_files()?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        if paths.len() > reference_images::MAX_IMAGES {
+            return Err(format!(
+                "Choose up to {} references.",
+                reference_images::MAX_IMAGES
+            ));
+        }
+        let images = paths
+            .iter()
+            .map(|p| reference_images::ReferenceImage::load(p))
+            .collect::<Result<_, _>>()?;
+        return Ok(Some(Picked::References(images)));
     };
     let Some(path) = rfd::FileDialog::new()
         .set_title("Open model GLB")
@@ -654,6 +686,12 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
             Ok(())
         }
         Command::Attach => workspace.pick(false),
+        Command::RemoveLast => {
+            let tab = workspace.active_mut();
+            tab.references.pop();
+            tab.status.clear();
+            Ok(())
+        }
         Command::Import if workspace.active().model.is_none() => workspace.pick(true),
         Command::Import => Err("Use + New to open a separate model.".into()),
         Command::Budget => {
@@ -669,10 +707,14 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
             Ok(())
         }
         Command::SetResolution(resolution) => {
-            workspace.resolution = resolution;
             workspace.focus = false;
-            workspace.save_or_status();
-            Ok(())
+            if workspace.backend == trellis_generate::Backend::Direct3d {
+                Err("Direct3D-V3 refinement uses the 512 checkpoint.".into())
+            } else {
+                workspace.resolution = resolution;
+                workspace.save_or_status();
+                Ok(())
+            }
         }
         Command::ModelChoice => {
             workspace.model_choices = !workspace.model_choices;
@@ -827,10 +869,18 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
         if let Some(result) = result {
             let tab = &mut state.tabs[*index];
             match result {
-                Ok(Some(Picked::Reference(reference))) => {
-                    tab.reference = Some(reference);
-                    tab.saved_reference = None;
-                    tab.status.clear();
+                Ok(Some(Picked::References(images))) => {
+                    if tab.references.len() + images.len() > reference_images::MAX_IMAGES {
+                        tab.status = format!(
+                            "Up to {} references per tab. Remove a reference first.",
+                            reference_images::MAX_IMAGES
+                        );
+                    } else {
+                        tab.references.extend(
+                            images.into_iter().map(|image| TabReference { image, saved: None }),
+                        );
+                        tab.status.clear();
+                    }
                 }
                 Ok(Some(Picked::Model(path))) => {
                     tab.model = Some(path);
@@ -902,6 +952,7 @@ pub(super) struct Rail(bool);
 #[derive(Component)]
 pub(super) enum Label {
     Budget,
+    BudgetNote,
     Backend,
     Resolution,
     Reference,
@@ -1241,6 +1292,7 @@ pub(super) fn build(
                 });
                 tools.spawn(super::row()).with_children(|row| {
                     button(row, style, "Attach reference", Command::Attach, Secondary);
+                    button(row, style, "Remove last", Command::RemoveLast, Secondary);
                 });
                 tools.spawn((Label::Reference, style.quiet("", 11.0)));
             });
@@ -1302,10 +1354,7 @@ fn budget_control(
                 );
             }
         });
-    let note = limit
-        .unavailable_reason()
-        .unwrap_or("Maximum for this job. Studio leaves VRAM for the desktop.");
-    parent.spawn(style.quiet(note, 12.0));
+    parent.spawn((Label::BudgetNote, style.quiet("", 12.0)));
 }
 
 #[derive(Default)]
@@ -1520,12 +1569,45 @@ pub(super) fn sync(
     }
     for (label, mut text) in &mut labels {
         let value = match label {
+            Label::Budget if state.backend == trellis_generate::Backend::Direct3d
+                && state.budget() != 0 =>
+            {
+                "Vulkan · automatic VRAM".into()
+            }
             Label::Budget => trellis_generate::Budget::gib(state.budget()).label(),
+            Label::BudgetNote => state
+                .budget_limit
+                .unavailable_reason()
+                .unwrap_or(if state.backend == trellis_generate::Backend::Direct3d {
+                    "CPU or Vulkan. Any GPU selection uses automatic allocation, not a hard cap."
+                } else {
+                    "Maximum for this job. Studio leaves VRAM for the desktop."
+                })
+                .into(),
             Label::Backend => format!("Model · {}", state.backend.label()),
+            Label::Resolution if state.backend == trellis_generate::Backend::Direct3d => {
+                "Fixed 512 · Preview · 1,024 tokens".into()
+            }
             Label::Resolution => format!("Resolution · {}", state.resolution.label()),
-            Label::Reference => tab.reference.as_ref().map_or_else(
-                || "Attach a reference image to start.".into(),
-                |image| format!("Reference: {}", image.name),
+            Label::Reference if state.backend == trellis_generate::Backend::Direct3d => {
+                match tab.references.as_slice() {
+                    [reference] => format!("Refine with {}", reference.image.name),
+                    _ => "Attach exactly one image aligned with the active mesh.".into(),
+                }
+            }
+            Label::Reference if tab.references.is_empty() => format!(
+                "Attach up to {} full views, main view first.",
+                reference_images::MAX_IMAGES
+            ),
+            Label::Reference => format!(
+                "References ({}/{}): {}. Main view first; crops spanning opposite edges are skipped when full views exist.",
+                tab.references.len(),
+                reference_images::MAX_IMAGES,
+                tab.references
+                    .iter()
+                    .map(|r| r.image.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Label::Status => state
                 .generation
@@ -1631,7 +1713,12 @@ mod tests {
         std::fs::write(&model, b"model fixture").unwrap();
         let reference = dir.path().join("input.png");
         image::RgbImage::new(2, 2).save(&reference).unwrap();
-        state.tabs[0].reference = Some(reference_images::ReferenceImage::load(&reference).unwrap());
+        for _ in 0..2 {
+            state.tabs[0].references.push(TabReference {
+                image: reference_images::ReferenceImage::load(&reference).unwrap(),
+                saved: None,
+            });
+        }
         state.tabs[0].model = Some(model.clone());
         state.tabs[0].draft.insert("Draft for model 1");
         Workspace::push(&mut state.tabs[0], "user", "Prior work".into());
@@ -1647,7 +1734,7 @@ mod tests {
         assert_eq!(reopened.active().model.as_ref(), Some(&model));
         assert_eq!(reopened.active().draft.text(), "Draft for model 1");
         assert_eq!(reopened.active().history[0].1, "Prior work");
-        assert!(reopened.active().reference.is_some());
+        assert_eq!(reopened.active().references.len(), 2);
         reopened.request_close(1).unwrap();
         reopened.close_tab(1, false).unwrap();
         assert!(reopened.closed.is_empty());

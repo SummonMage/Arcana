@@ -16,12 +16,37 @@ const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STDDEV: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Keep supplied alpha untouched. Only a fully opaque reference needs a model.
+#[cfg(test)]
 pub(super) fn prepare(
     image: &Path,
     locate: impl FnOnce() -> io::Result<Option<PathBuf>>,
 ) -> io::Result<RgbImage> {
     let image = prepare_rgba(image, locate)?;
-    crop_masked(&image).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, UNCLEAR_SUBJECT))
+    frame(&image)
+}
+
+pub(super) fn frame(image: &RgbaImage) -> io::Result<RgbImage> {
+    crop_masked(image).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, UNCLEAR_SUBJECT))
+}
+
+// Neither backend can register a detail crop against a whole object.
+pub(super) fn whole_views(mut images: Vec<RgbaImage>) -> Vec<RgbaImage> {
+    if images.len() <= 1 {
+        return images;
+    }
+    let clipped = |image: &RgbaImage| {
+        let (w, h) = image.dimensions();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let row = |y| (0..w).filter(|&x| image[(x, y)][3] >= 128).count() > w as usize / 10;
+        let col = |x| (0..h).filter(|&y| image[(x, y)][3] >= 128).count() > h as usize / 10;
+        (row(0) && row(h - 1)) || (col(0) && col(w - 1))
+    };
+    if images.iter().any(|image| !clipped(image)) {
+        images.retain(|image| !clipped(image));
+    }
+    images
 }
 
 /// Keep the alpha mask for backends that do their own framing.
@@ -136,6 +161,15 @@ fn mask_to_alpha(pixels: &[f32]) -> Result<GrayImage> {
 mod tests {
     use super::*;
     use image::{Rgb, Rgba};
+
+    #[test]
+    fn detail_crops_do_not_drive_geometry_when_whole_views_exist() {
+        let crop = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 255]));
+        let mut whole = RgbaImage::new(20, 20);
+        whole.put_pixel(10, 10, Rgba([0, 0, 0, 255]));
+        assert_eq!(whole_views(vec![crop.clone(), whole.clone()]), [whole]);
+        assert_eq!(whole_views(vec![crop.clone()]), [crop]);
+    }
 
     #[test]
     fn supplied_alpha_skips_the_model_and_uses_the_same_crop() {

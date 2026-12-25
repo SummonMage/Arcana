@@ -24,15 +24,17 @@ pub(super) enum Backend {
     #[default]
     Trellis,
     TripoSg,
+    Direct3d,
 }
 
 impl Backend {
-    pub(super) const ALL: [Self; 2] = [Self::Trellis, Self::TripoSg];
+    pub(super) const ALL: [Self; 3] = [Self::Trellis, Self::TripoSg, Self::Direct3d];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Trellis => "TRELLIS.2",
             Self::TripoSg => "TripoSG",
+            Self::Direct3d => "Direct3D-V3 · Refine",
         }
     }
 }
@@ -208,11 +210,20 @@ impl Drop for Job {
 
 pub(super) fn start(
     root: &Path,
-    image: ReferenceImage,
+    coarse: Option<PathBuf>,
+    references: Vec<ReferenceImage>,
     backend: Backend,
     budget: Budget,
     resolution: Resolution,
 ) -> Result<Job, String> {
+    if backend == Backend::Direct3d {
+        if coarse.is_none() {
+            return Err("Load or generate a mesh before refining it.".into());
+        }
+        if references.len() != 1 {
+            return Err("Direct3D-V3 needs one reference aligned with the mesh.".into());
+        }
+    }
     let paths = Paths::current();
     let output = root.join("generated");
     let (send, events) = mpsc::channel();
@@ -237,6 +248,7 @@ pub(super) fn start(
                         high: resolution.cascade(),
                     },
                     Backend::TripoSg => Model::TripoSg,
+                    Backend::Direct3d => Model::Direct3d,
                 };
                 if backend == Backend::Trellis {
                     progress(Event::Phase(
@@ -253,15 +265,31 @@ pub(super) fn start(
                     ));
                 }
                 let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
-                let image = image.write_to(temp.path(), 0)?;
+                let images = references
+                    .iter()
+                    .enumerate()
+                    .map(|(index, reference)| reference.write_to(temp.path(), index))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let seed = rand::random();
                 match backend {
+                    Backend::Direct3d => refine_direct3d(
+                        &paths,
+                        &models,
+                        coarse.as_deref().expect("checked before spawning"),
+                        &images[0],
+                        &output,
+                        budget,
+                        seed,
+                        &worker_cancel,
+                        progress,
+                    )
+                    .map_err(io::Error::other),
                     Backend::Trellis => generate(
-                        &paths, &models, &image, &output, budget, resolution, seed, &worker_cancel,
+                        &paths, &models, &images, &output, budget, resolution, seed, &worker_cancel,
                         progress,
                     ),
                     Backend::TripoSg => generate_triposg(
-                        &paths, &models, &image, &output, budget, resolution, seed, &worker_cancel,
+                        &paths, &models, &images, &output, budget, resolution, seed, &worker_cancel,
                         progress,
                     ),
                 }
@@ -278,12 +306,16 @@ pub(super) fn start(
         download: None,
         started,
         phase_started: started,
-        stage: format!(
-            "Starting {} {} · {}",
-            backend.label(),
-            resolution.label(),
-            budget.label()
-        ),
+        stage: if backend == Backend::Direct3d {
+            "Direct3D-V3 · Checking 512 refinement weights".into()
+        } else {
+            format!(
+                "Starting {} {} · {}",
+                backend.label(),
+                resolution.label(),
+                budget.label()
+            )
+        },
     })
 }
 
@@ -561,7 +593,7 @@ impl<F: Fn(Event)> TrellisStages<'_, F> {
 fn generate(
     paths: &Paths,
     models: &Path,
-    image: &Path,
+    images: &[PathBuf],
     output: &Path,
     budget: Budget,
     resolution: Resolution,
@@ -593,16 +625,26 @@ fn generate(
             job_bytes as f64 / modeling_gpu::GIB as f64,
         );
     }
-    let image = trellis_background::prepare(image, || {
-        let background = ensure_model(paths, Model::Background, cancel, &progress)?;
-        check_cancel(cancel)?;
-        stages.report(Phase::Reference, "Removing image background locally", None);
-        Ok(Some(background))
-    })?;
+    let images = images
+        .iter()
+        .map(|image| {
+            check_cancel(cancel)?;
+            trellis_background::prepare_rgba(image, || {
+                let background = ensure_model(paths, Model::Background, cancel, &progress)?;
+                check_cancel(cancel)?;
+                stages.report(Phase::Reference, "Removing image background locally", None);
+                Ok(Some(background))
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let images = trellis_background::whole_views(images)
+        .iter()
+        .map(trellis_background::frame)
+        .collect::<io::Result<Vec<_>>>()?;
     stages.finish();
-    let mut generated = generation::generate_cropped(
+    let mut generated = generation::generate_cropped_multi(
         models,
-        &image,
+        &images,
         generation::Options {
             resolution: match resolution {
                 Resolution::R512 => generation::Resolution::R512,
@@ -672,7 +714,7 @@ fn generate(
 fn generate_triposg(
     paths: &Paths,
     models: &Path,
-    image: &Path,
+    images: &[PathBuf],
     output: &Path,
     budget: Budget,
     resolution: Resolution,
@@ -688,9 +730,16 @@ fn generate_triposg(
         Phase::Reference,
         "TripoSG · Preparing reference image · 0%".into(),
     ));
-    let image = trellis_background::prepare_rgba(image, || {
-        ensure_model(paths, Model::Background, cancel, &progress).map(Some)
-    })?;
+    let images = images
+        .iter()
+        .map(|image| {
+            check_cancel(cancel)?;
+            trellis_background::prepare_rgba(image, || {
+                ensure_model(paths, Model::Background, cancel, &progress).map(Some)
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let images = trellis_background::whole_views(images);
     let vram_limit = if budget.bytes() == 0 {
         None
     } else {
@@ -705,9 +754,9 @@ fn generate_triposg(
     let mut mesh_started = None;
     let mut last_mesh_update = None;
     let mut was_tiled = false;
-    let mut mesh = model::generate_with_progress_and_vram_limit(
+    let mut mesh = model::generate_multi_with_progress_and_vram_limit(
         models,
-        &image,
+        &images,
         Options {
             resolution: side,
             seed,
@@ -808,9 +857,95 @@ fn generate_triposg(
         topology,
     })
 }
+#[allow(clippy::too_many_arguments)]
+fn refine_direct3d(
+    paths: &Paths,
+    models: &Path,
+    coarse: &Path,
+    image: &Path,
+    output: &Path,
+    budget: Budget,
+    seed: u32,
+    cancel: &AtomicBool,
+    progress: impl Fn(Event),
+) -> anyhow::Result<Generated> {
+    check_cancel(cancel)?;
+    progress(Event::Phase(
+        Phase::Reference,
+        "Direct3D-V3 · Preparing mesh and reference".into(),
+    ));
+    let mesh = direct3d_v3::io::load(coarse)?;
+    let rgba = trellis_background::prepare_rgba(image, || {
+        ensure_model(paths, Model::Background, cancel, &progress).map(Some)
+    })?;
+    let reference = tempfile::Builder::new().suffix(".png").tempfile()?;
+    rgba.save(reference.path())?;
+    check_cancel(cancel)?;
+    let options = direct3d_v3::Options {
+        seed,
+        vulkan: budget.bytes() != 0,
+        // Bound host-side attention and decoder memory to the tested preview size.
+        max_tokens: 1024,
+        ..Default::default()
+    };
+    if options.vulkan {
+        modeling_gpu::detected_limit().verify(budget.0)?;
+    }
+    progress(Event::Phase(
+        Phase::EncodeCoarse,
+        "Direct3D-V3 · Encoding reference".into(),
+    ));
+    let refined = direct3d_v3::refine_checked(
+        &mesh,
+        reference.path(),
+        &models.join("dino.gguf"),
+        &models.join("shape.safetensors"),
+        &options,
+        |step, total| {
+            progress(Event::Phase(
+                Phase::SampleCoarse,
+                format!("Direct3D-V3 · Refining geometry ({step}/{total})"),
+            ));
+            check_cancel(cancel)?;
+            Ok(())
+        },
+    )?;
+    check_cancel(cancel)?;
+    std::fs::create_dir_all(output)?;
+    let temp = tempfile::NamedTempFile::new_in(output)?;
+    direct3d_v3::io::save(temp.path(), &refined)?;
+    check_cancel(cancel)?;
+    let path = output.join(format!("direct3d-{seed:08x}.glb"));
+    temp.persist_noclobber(&path)?;
+    Ok(Generated {
+        path,
+        resolution: options.resolution as u32,
+        topology: format!("Direct3D-V3 preview · {} triangles", refined.faces.len()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refinement_validates_inputs_before_requesting_weights() {
+        let root = tempfile::tempdir().unwrap();
+        let start_refinement = |mesh| {
+            start(
+                root.path(),
+                mesh,
+                vec![],
+                Backend::Direct3d,
+                Budget::gib(0),
+                Resolution::R512,
+            )
+            .err()
+            .expect("missing input should not start a worker")
+        };
+        assert!(start_refinement(None).contains("mesh"));
+        assert!(start_refinement(Some(root.path().join("input.glb"))).contains("one reference"));
+    }
 
     #[test]
     #[ignore = "requires ARCANA_TEST_PAIR_GLB pointing to a cleaned triangle export"]
@@ -970,7 +1105,7 @@ mod tests {
         let result = generate_triposg(
             &Paths::current(),
             &models,
-            &image,
+            &[image],
             output.path(),
             Budget::gib(gib),
             Resolution::R512,
@@ -1008,7 +1143,7 @@ mod tests {
         let result = generate_triposg(
             &Paths::current(),
             &models,
-            &image,
+            &[image],
             output.path(),
             Budget::gib(gib),
             Resolution::R512,
@@ -1143,7 +1278,7 @@ mod tests {
         let generated = generate(
             &Paths::current(),
             &path("ARCANA_TEST_TRELLIS_MODELS"),
-            &path("ARCANA_TEST_TRELLIS_IMAGE"),
+            &[path("ARCANA_TEST_TRELLIS_IMAGE")],
             output.path(),
             Budget::gib(cap),
             Resolution::default(),
