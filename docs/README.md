@@ -1,5 +1,19 @@
 # Arcana documentation
 
+Open the `arcana-studio` binary directly to resume your last project. If there is no
+last project or it cannot be opened, Studio starts an untitled project. **Open Project**
+lists recently opened projects and lets you browse for another folder. The first
+**Save Project** asks you to choose a new or empty folder. Later saves use that same
+folder.
+
+On NixOS, use `nix-shell --run 'cargo run -p arcana-studio'` to build and launch
+from source. The development shell provides `libudev` and the other native build
+dependencies. Once built, you can open `target/debug/arcana-studio` directly
+without the shell.
+
+Studio builds TripoSG from the sibling `../TripoSG-rs` checkout. That checkout
+must include the resident Vulkan denoiser; the old Git pin does not contain it.
+
 ## Required Sculta dependency
 
 Every Studio build embeds the
@@ -147,7 +161,7 @@ Enable semantic retrieval with a one-time download (about 91 MB):
 
 ```sh
 arcana-studio --install-model-embeddings
-arcana-studio --window
+arcana-studio
 ```
 
 Studio uses [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
@@ -169,7 +183,7 @@ Optionally import visual examples from the pinned, MIT-licensed 3DCodeData relea
 ```sh
 cargo run --locked -p arcana-codebench -- import hf "$HOME/.local/share/arcana/3dcode-data" \
   ArmChair_000 CoffeeTable_000 Cabinet_000 PlantPot_000
-ARCANA_3DCODEDATA_DIR="$HOME/.local/share/arcana/3dcode-data" arcana-studio --window
+ARCANA_3DCODEDATA_DIR="$HOME/.local/share/arcana/3dcode-data" arcana-studio
 ```
 
 Studio reads the local library on demand. It does not download data or execute dataset

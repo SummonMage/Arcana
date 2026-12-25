@@ -20,7 +20,7 @@ switches to the editor camera and back. Rebind these inputs under **Settings →
 change mouse capture, wheel zoom, and panel behavior under **Settings → Controls**.
 Click the **Inspector** button to show the Inspector. Press **Ctrl+Space** or click the
 chat icon at bottom left to reopen MAGE after clicking away.
-Without a project path, `arcana-studio --window` opens an untitled copy of this starter.
+Launching `arcana-studio` directly opens an untitled copy of this starter.
 
 Use **MAGE** chat to control the clouds. Ask for **Layered** clouds or **Volumetric** 3D clouds
 you can fly through, in **Classic**, **Cumulus**, **Stratus**, **Cirrus**, or **Storm** shapes.

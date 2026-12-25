@@ -14,7 +14,9 @@ use mage_core::settings::{
     self, Agent, Defaults, Effort, Field, FieldSpec, Provider, ProviderEdit, Settings,
 };
 
-use crate::windowed::preferences::{Binding, InputBindings, InteractionPreferences, Preference};
+use crate::windowed::preferences::{
+    Binding, InputBindings, InteractionPreferences, NavigationPreset, Preference,
+};
 use crate::windowed::{chat, EditorBody, StudioRoot};
 
 mod connections;
@@ -418,6 +420,7 @@ enum Click {
     Back,
     Page(Page),
     TogglePreference(Preference),
+    SetNavigation(NavigationPreset),
     Rebind(Binding),
     ResetBindings,
     Provider(ProviderPage),
@@ -466,6 +469,7 @@ fn buttons(
                 click,
                 Click::Page(_)
                     | Click::TogglePreference(_)
+                    | Click::SetNavigation(_)
                     | Click::Rebind(_)
                     | Click::ResetBindings
             )
@@ -503,6 +507,11 @@ fn buttons(
             Click::TogglePreference(option) => {
                 let mut updated = *prefs;
                 option.toggle(&mut updated);
+                save_controls(updated, &mut prefs, &mut panel);
+            }
+            Click::SetNavigation(preset) => {
+                let mut updated = *prefs;
+                updated.navigation = *preset;
                 save_controls(updated, &mut prefs, &mut panel);
             }
             Click::Provider(provider) => {
@@ -1591,6 +1600,32 @@ fn input_bindings(
 }
 
 fn controls(parent: &mut ChildSpawnerCommands, style: &chat::Style, prefs: InteractionPreferences) {
+    card(
+        parent,
+        style,
+        "Viewport navigation",
+        match prefs.navigation {
+            NavigationPreset::Blender => {
+                "Middle mouse to orbit; Shift to pan, Ctrl to zoom. Numpad . frames selection."
+            }
+            NavigationPreset::IndustryCompatible => {
+                "Alt + left/middle/right mouse to orbit/pan/zoom. F frames selection. Shift + F2 enters Live Play with the default binding."
+            }
+        },
+        |parent| {
+            setting_row(parent, style, "Keymap", |item| {
+                for (preset, label) in NavigationPreset::OPTIONS {
+                    button(
+                        item,
+                        style,
+                        label,
+                        Click::SetNavigation(preset),
+                        prefs.navigation == preset,
+                    );
+                }
+            });
+        },
+    );
     card(
         parent,
         style,

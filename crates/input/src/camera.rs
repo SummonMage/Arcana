@@ -256,6 +256,13 @@ impl SceneCamera {
         self.follow_target = None;
     }
 
+    /// Apply an externally controlled editor pose, including exact axis views.
+    pub fn set_free_pose(&mut self, pose: CameraPose) {
+        self.enter_free_roam();
+        self.pose = pose;
+        self.last_valid_pose = Some(pose);
+    }
+
     /// Place the free-roam camera at `position`, looking toward `target`.
     ///
     /// Returns false without changing the pose for invalid or coincident points.

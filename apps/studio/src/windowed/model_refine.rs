@@ -15,7 +15,7 @@ use arcana_content::{import_local, ContentFormat};
 use arcana_studio::session::{create_model_mesh, refine_model_mesh};
 use tempfile::TempPath;
 
-use super::{author, model_review, settings};
+use super::{author, model_review, reference_images::ReferenceImage, settings};
 
 const TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CANCELLED: &str = "Modeling turn cancelled.";
@@ -65,19 +65,28 @@ impl Job {
         input: PathBuf,
         history: Vec<(String, String)>,
         request: String,
+        references: Vec<ReferenceImage>,
     ) -> Result<Self, String> {
-        Self::start_turn(Target::Refine(input), history, request, settings::mage_bin)
+        Self::start_turn(
+            Target::Refine(input),
+            history,
+            request,
+            references,
+            settings::mage_bin,
+        )
     }
 
     pub(super) fn start_empty(
         output_dir: PathBuf,
         history: Vec<(String, String)>,
         request: String,
+        references: Vec<ReferenceImage>,
     ) -> Result<Self, String> {
         Self::start_turn(
             Target::Create(output_dir),
             history,
             request,
+            references,
             settings::mage_bin,
         )
     }
@@ -86,6 +95,7 @@ impl Job {
         target: Target,
         history: Vec<(String, String)>,
         request: String,
+        references: Vec<ReferenceImage>,
         bin: impl FnOnce() -> Result<OsString, String>,
     ) -> Result<Self, String> {
         let request = request.trim().to_owned();
@@ -95,7 +105,7 @@ impl Job {
         let bin = bin()?;
         Self::spawn(move |cancel| {
             let selection = read_selection(&bin, cancel)?;
-            run(&target, &history, &request, &bin, &selection, cancel)
+            run(&target, &history, &request, &references, &bin, &selection, cancel)
         })
     }
 
@@ -197,6 +207,7 @@ fn run(
     target: &Target,
     history: &[(String, String)],
     request: &str,
+    references: &[ReferenceImage],
     bin: &OsStr,
     selection: &settings::Selection,
     cancel: &AtomicBool,
@@ -210,15 +221,15 @@ fn run(
             let (png, metadata) = model_review::render_contact_sheet(&original.bytes)?;
             let image = scratch.path().join("current-model.png");
             std::fs::write(&image, png).map_err(|error| error.to_string())?;
-            let image = image
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "Model preview path is not UTF-8.")?;
             Some((original, image, metadata))
         }
         Target::Create(_) => None,
     };
-    let image = preview.as_ref().map(|(_, image, _)| image.as_str());
+    let references = author::stage_chat_references(references, scratch.path())?;
+    let images = author::mage_images(
+        &references,
+        preview.as_ref().map(|(_, image, _)| image.as_path()),
+    )?;
     let prompt = prompt(
         history,
         request,
@@ -253,7 +264,7 @@ fn run(
         let reply = author::run_round(
             bin,
             &attempt_prompt,
-            image,
+            images.as_deref(),
             Some(scratch.path()),
             &events,
             deadline,
@@ -470,6 +481,7 @@ printf '%s\n' "$reply"
             Target::Create(generated.clone()),
             vec![],
             "Make a triangle".into(),
+            Vec::new(),
             || Ok(bin.clone()),
         )
         .unwrap();
@@ -483,6 +495,7 @@ printf '%s\n' "$reply"
             Target::Refine(model.clone()),
             vec![],
             "Make it wider".into(),
+            Vec::new(),
             || Ok(bin),
         )
         .unwrap();
@@ -505,6 +518,7 @@ printf '%s\n' "$reply"
                 Target::Create(generated.clone()),
                 vec![],
                 request.into(),
+                Vec::new(),
                 || Ok(bin.clone()),
             )
             .unwrap()

@@ -4,6 +4,7 @@ const VERSION: &str = "sculta 0.4.7";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=ARCANA_SCULTA");
+    println!("cargo:rerun-if-env-changed=ARCANA_DESKTOP_LIBRARY_PATH");
     println!("cargo:rerun-if-env-changed=PATH");
     assert_eq!(
         env::var("HOST").unwrap(),
@@ -17,6 +18,12 @@ fn main() {
         ),
         "Studio bundles {VERSION} on Linux and macOS only"
     );
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        if let Ok(path) = env::var("ARCANA_DESKTOP_LIBRARY_PATH") {
+            println!("cargo:rustc-link-arg-bin=arcana-studio=-Wl,-rpath,{path}");
+        }
+    }
 
     let input = match env::var_os("ARCANA_SCULTA") {
         Some(path) => {

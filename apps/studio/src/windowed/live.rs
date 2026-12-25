@@ -224,7 +224,7 @@ pub(super) fn drive(
         live.sync(&session);
     }
     let accepts_input = windows.single().is_ok_and(|window| window.focused)
-        && !editor.chat_focus
+        && !editor.chat().chat_focus
         && !settings.is_open()
         && layout.drag.is_none();
     let live = live.bypass_change_detection();

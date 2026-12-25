@@ -130,32 +130,18 @@ enum Phase {
     SampleFine,
     DecodeShape,
     Mesh,
+    Remesh,
     Write,
-}
-
-impl Phase {
-    // Count completed phases, not wall-clock time. The cascade adds three
-    // phases between coarse sampling and final decoding.
-    fn percent(self, cascade: bool) -> u8 {
-        let skipped = if cascade {
-            0
-        } else {
-            Self::DecodeShape as u16 - Self::Subdivide as u16
-        };
-        let completed = self as u16
-            - if self as u16 >= Self::DecodeShape as u16 {
-                skipped
-            } else {
-                0
-            };
-        let total = Self::Write as u16 + 1 - skipped;
-        (completed * 100 / total) as u8
-    }
+    TripoPrepare,
+    TripoEncode,
+    TripoDenoise,
+    TripoDecode,
 }
 
 pub(super) struct Generated {
     pub(super) path: PathBuf,
     pub(super) resolution: u32,
+    pub(super) topology: String,
 }
 
 pub(super) struct Job {
@@ -165,7 +151,6 @@ pub(super) struct Job {
     phase: Phase,
     backend: Backend,
     download: Option<Mutex<mpsc::Sender<bool>>>,
-    resolution: Resolution,
     started: Instant,
     phase_started: Instant,
 }
@@ -201,15 +186,11 @@ impl Job {
         let stage = &self.stage;
         if self.awaiting_download() {
             stage.clone()
-        } else if self.cancel.load(Ordering::Relaxed)
-            || self.phase == Phase::Checkpoints
-            || self.backend == Backend::TripoSg
-        {
+        } else if self.cancel.load(Ordering::Relaxed) || self.phase == Phase::Checkpoints {
             format!("{frame}  {total} elapsed\n{stage}")
         } else {
-            let percent = self.phase.percent(self.resolution.cascade());
             let phase_time = elapsed_label(self.phase_started.elapsed());
-            format!("{frame}  {percent}% of stages · {total} elapsed\n{stage} ({phase_time})")
+            format!("{frame}  {total} elapsed\n{stage} ({phase_time} in stage)")
         }
     }
 }
@@ -257,8 +238,20 @@ pub(super) fn start(
                     },
                     Backend::TripoSg => Model::TripoSg,
                 };
+                if backend == Backend::Trellis {
+                    progress(Event::Phase(
+                        Phase::Checkpoints,
+                        "TRELLIS.2 · Checking model files · 0%".into(),
+                    ));
+                }
                 let models = ensure_model(&paths, model, &worker_cancel, &progress)
                     .map_err(|err| err.to_string())?;
+                if backend == Backend::Trellis {
+                    progress(Event::Phase(
+                        Phase::Checkpoints,
+                        "TRELLIS.2 · Checking model files · 100%".into(),
+                    ));
+                }
                 let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
                 let image = image.write_to(temp.path(), 0)?;
                 let seed = rand::random();
@@ -283,7 +276,6 @@ pub(super) fn start(
         phase: Phase::Checkpoints,
         backend,
         download: None,
-        resolution,
         started,
         phase_started: started,
         stage: format!(
@@ -345,6 +337,154 @@ fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Cleanup {
+    changed: bool,
+    polygons: Option<autoremesher::PolyMesh>,
+}
+
+fn write_polygon_obj(mesh: &autoremesher::PolyMesh, mut out: impl io::Write) -> io::Result<()> {
+    writeln!(out, "# AutoRemesher polygon topology")?;
+    for vertex in &mesh.vertices {
+        writeln!(out, "v {} {} {}", vertex.x, vertex.y, vertex.z)?;
+    }
+    for face in &mesh.faces {
+        write!(out, "f")?;
+        for &index in face {
+            write!(out, " {}", index + 1)?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+impl Cleanup {
+    fn export_topology(self, glb: &Path) -> String {
+        let Some(polygons) = self.polygons else {
+            return if self.changed {
+                "AutoRemesher not used; imported triangle cleanup".into()
+            } else {
+                "AutoRemesher not used; imported original triangles".into()
+            };
+        };
+        let obj = glb.with_extension("obj");
+        let quads = polygons.faces.iter().filter(|face| face.len() == 4).count();
+        let result = (|| -> io::Result<()> {
+            use io::Write as _;
+            let mut temp = tempfile::NamedTempFile::new_in(glb.parent().unwrap_or(Path::new(".")))?;
+            let mut out = io::BufWriter::new(temp.as_file_mut());
+            write_polygon_obj(&polygons, &mut out)?;
+            out.flush()?;
+            drop(out);
+            temp.persist_noclobber(&obj)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => format!(
+                "AutoRemesher accepted ({quads} quads); scene GLB is triangulated. Polygons: {}",
+                obj.display()
+            ),
+            Err(error) => format!("AutoRemesher accepted ({quads} quads); OBJ not saved: {error}"),
+        }
+    }
+}
+
+fn clean_mesh(
+    backend: &str,
+    vertices: &mut Vec<[f32; 3]>,
+    triangles: &mut Vec<[u32; 3]>,
+    cancel: &AtomicBool,
+    progress: &impl Fn(Event),
+) -> io::Result<Cleanup> {
+    let method = "AutoRemesher";
+    progress(Event::Phase(
+        Phase::Remesh,
+        format!("{backend} · {method} · 0%"),
+    ));
+    let report = |label: &str| {
+        let milestone = if label.ends_with('%') { "" } else { " · 0%" };
+        progress(Event::Phase(
+            Phase::Remesh,
+            format!("{backend} · {method} · {label}{milestone}"),
+        ));
+    };
+    // Always attempt retopology, but never use it if it fails the surface check.
+    let result = match super::trellis_remesh::remesh(vertices, triangles, cancel, report) {
+        Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+            eprintln!("{backend}: AutoRemesher output not used; trying detail-preserving cleanup: {error}");
+            progress(Event::Phase(
+                Phase::Remesh,
+                format!("{backend} · AutoRemesher output not used: {error}"),
+            ));
+            super::trellis_remesh::preserve_detail(vertices, triangles, cancel, |label| {
+                progress(Event::Phase(
+                    Phase::Remesh,
+                    format!("{backend} · Detail-preserving cleanup · {label}"),
+                ));
+            })
+            .map(|geometry| {
+                progress(Event::Phase(
+                    Phase::Remesh,
+                    format!("{backend} · AutoRemesher · Pairing adjacent triangles"),
+                ));
+                // Keep the GLB's exact diagonals, even for slightly nonplanar quads.
+                let polygons = match &geometry {
+                    Some(g) => super::trellis_remesh::recombine(&g.vertices, &g.triangles),
+                    None => super::trellis_remesh::recombine(vertices, triangles),
+                }
+                .inspect_err(|e| eprintln!("{backend}: quad pairing failed: {e}"))
+                .ok()
+                .filter(|mesh| mesh.faces.iter().any(|f| f.len() == 4));
+                ("AutoRemesher quad pairing", geometry, polygons)
+            })
+        }
+        result => result.map(|result| (method, Some(result.geometry), Some(result.polygons))),
+    };
+    check_cancel(cancel)?;
+    match result {
+        Ok((method, Some(cleaned), polygons)) => {
+            eprintln!(
+                "{backend}: {method} reduced {} triangles to {}",
+                triangles.len(),
+                cleaned.triangles.len()
+            );
+            progress(Event::Phase(
+                Phase::Remesh,
+                format!(
+                    "{backend} · {method} · 100% · {} → {} triangles",
+                    triangles.len(),
+                    cleaned.triangles.len()
+                ),
+            ));
+            *vertices = cleaned.vertices;
+            *triangles = cleaned.triangles;
+            return Ok(Cleanup {
+                changed: true,
+                polygons,
+            });
+        }
+        Ok((method, None, polygons)) => {
+            eprintln!("{backend}: {method} kept all {} triangles", triangles.len());
+            progress(Event::Phase(
+                Phase::Remesh,
+                format!("{backend} · {method} · 100% · mesh unchanged"),
+            ));
+            return Ok(Cleanup {
+                changed: false,
+                polygons,
+            });
+        }
+        Err(error) => {
+            eprintln!("{backend}: mesh cleanup failed; keeping generated mesh: {error}");
+            progress(Event::Phase(
+                Phase::Remesh,
+                format!("{backend} · Mesh cleanup failed; keeping generated mesh"),
+            ));
+        }
+    }
+    Ok(Cleanup::default())
+}
+
 fn ensure_model(
     paths: &Paths,
     model: Model,
@@ -385,6 +525,38 @@ fn confirm_download(
     }
 }
 
+// Native callbacks without a work counter only mark stage boundaries.
+// Complete the preceding stage on transition, not on failure or cancellation.
+struct TrellisStages<'a, F> {
+    budget: &'a str,
+    emit: F,
+    active: Option<(Phase, String, u8)>,
+}
+
+impl<F: Fn(Event)> TrellisStages<'_, F> {
+    fn report(&mut self, phase: Phase, name: &str, percent: Option<u8>) {
+        if self.active.as_ref().is_some_and(|stage| stage.0 != phase) {
+            self.finish();
+        }
+        let previous = self.active.as_ref().map_or(0, |stage| stage.2);
+        let percent = percent.unwrap_or(previous).clamp(previous, 100);
+        (self.emit)(Event::Phase(
+            phase,
+            format!("TRELLIS.2 · {name} · {percent}% · {}", self.budget),
+        ));
+        self.active = Some((phase, name.into(), percent));
+    }
+
+    fn finish(&mut self) {
+        if let Some((phase, name, percent)) = self.active.take() {
+            if percent < 100 {
+                self.report(phase, &name, Some(100));
+                self.active = None;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate(
     paths: &Paths,
@@ -399,12 +571,12 @@ fn generate(
 ) -> io::Result<Generated> {
     check_cancel(cancel)?;
     let label = budget.label();
-    let stage = |phase, name: &str| {
-        check_cancel(cancel)?;
-        progress(Event::Phase(phase, format!("TRELLIS.2 · {name} · {label}")));
-        Ok::<_, io::Error>(())
+    let mut stages = TrellisStages {
+        budget: &label,
+        emit: &progress,
+        active: None,
     };
-    stage(Phase::Reference, "Preparing reference image")?;
+    stages.report(Phase::Reference, "Preparing reference image", Some(0));
     let gpu = budget.open_gpu()?;
     let requested = budget.bytes();
     let job_bytes = gpu.as_ref().map_or(requested, |gpu| {
@@ -423,10 +595,12 @@ fn generate(
     }
     let image = trellis_background::prepare(image, || {
         let background = ensure_model(paths, Model::Background, cancel, &progress)?;
-        stage(Phase::Reference, "Removing image background locally")?;
+        check_cancel(cancel)?;
+        stages.report(Phase::Reference, "Removing image background locally", None);
         Ok(Some(background))
     })?;
-    let generated = generation::generate_cropped(
+    stages.finish();
+    let mut generated = generation::generate_cropped(
         models,
         &image,
         generation::Options {
@@ -455,31 +629,42 @@ fn generate(
                 Shared::DecodeShape => Phase::DecodeShape,
                 Shared::Mesh => Phase::Mesh,
             };
-            if let Some(percent) = percent {
-                progress(Event::Phase(
-                    phase,
-                    format!("TRELLIS.2 · {name} ({percent}%) · {label}"),
-                ));
-            } else {
-                progress(Event::Phase(phase, format!("TRELLIS.2 · {name} · {label}")));
-            }
+            stages.report(phase, name, percent);
         },
     )?;
-    stage(Phase::Write, "Writing GLB")?;
+    check_cancel(cancel)?;
+    stages.finish();
+    let cleaned = clean_mesh(
+        "TRELLIS.2",
+        &mut generated.mesh.vertices,
+        &mut generated.mesh.triangles,
+        cancel,
+        &progress,
+    )?;
+    stages.report(Phase::Write, "Writing GLB", Some(0));
     std::fs::create_dir_all(output)?;
     let temp = tempfile::NamedTempFile::new_in(output)?;
     mesh::write_glb(temp.path(), &generated.mesh)?;
-    if let Some(bytes) = super::trellis_mesh::two_sided_glb(&std::fs::read(temp.path())?)
-        .map_err(io::Error::other)?
-    {
+    let bytes = std::fs::read(temp.path())?;
+    let bytes = if cleaned.changed {
+        super::trellis_mesh::smooth_generated_glb(&bytes).map_err(io::Error::other)?
+    } else {
+        bytes
+    };
+    if let Some(bytes) = super::trellis_mesh::two_sided_glb(&bytes).map_err(io::Error::other)? {
+        std::fs::write(temp.path(), bytes)?;
+    } else if cleaned.changed {
         std::fs::write(temp.path(), bytes)?;
     }
     check_cancel(cancel)?;
     let path = output.join(format!("trellis-{seed:08x}.glb"));
     temp.persist_noclobber(&path)?;
+    let topology = cleaned.export_topology(&path);
+    stages.finish();
     Ok(Generated {
         path,
         resolution: generated.resolution,
+        topology,
     })
 }
 
@@ -499,7 +684,10 @@ fn generate_triposg(
     use triposg::model::{self, Options, Stage};
 
     check_cancel(cancel)?;
-    progress(Event::Status("TripoSG · Preparing reference image".into()));
+    progress(Event::Phase(
+        Phase::Reference,
+        "TripoSG · Preparing reference image · 0%".into(),
+    ));
     let image = trellis_background::prepare_rgba(image, || {
         ensure_model(paths, Model::Background, cancel, &progress).map(Some)
     })?;
@@ -509,9 +697,15 @@ fn generate_triposg(
         modeling_gpu::detected_limit().verify(budget.0)?;
         Some(budget.bytes() as u64)
     };
+    progress(Event::Status(
+        "TripoSG · Preparing reference image · 100%".into(),
+    ));
     let side = resolution.side();
     let mut last_progress = None;
-    let mesh = model::generate_with_progress_and_vram_limit(
+    let mut mesh_started = None;
+    let mut last_mesh_update = None;
+    let mut was_tiled = false;
+    let mut mesh = model::generate_with_progress_and_vram_limit(
         models,
         &image,
         Options {
@@ -525,41 +719,220 @@ fn generate_triposg(
             if cancel.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
             }
-            let stage = match update.stage {
-                Stage::Preparing => "Preparing model",
-                Stage::Encoding => "Encoding reference",
-                Stage::Denoising => "Denoising",
-                Stage::Decoding => "Decoding shape",
-                Stage::Extracting => "Extracting mesh",
+            let (phase, stage) = match update.stage {
+                Stage::Preparing => (Phase::TripoPrepare, "Preparing model"),
+                Stage::Encoding => (Phase::TripoEncode, "Encoding reference"),
+                Stage::Denoising => (Phase::TripoDenoise, "Denoising"),
+                Stage::Decoding => (Phase::TripoDecode, "Decoding shape"),
+                Stage::Extracting => (Phase::Mesh, "Extracting mesh"),
             };
-            let count = update.total.map_or_else(String::new, |total| {
-                format!(" ({}/{total})", update.completed)
-            });
-            let status = format!("TripoSG · {stage}{count}");
+            let count = update
+                .total
+                .filter(|&total| total > 0)
+                .map_or_else(String::new, |total| {
+                    let percent = 100 * update.completed.min(total) / total;
+                    if matches!(update.stage, Stage::Extracting) {
+                        format!(" · {percent}%")
+                    } else {
+                        format!(" ({}/{total}) · {percent}%", update.completed)
+                    }
+                });
+            let detail = if let Some(stats) = update.extraction {
+                let now = Instant::now();
+                let started = *mesh_started.get_or_insert(now);
+                let tiled = stats.tiles.is_some();
+                if tiled == was_tiled
+                    && update.completed != 100
+                    && last_mesh_update.is_some_and(|stamp| {
+                        now.duration_since(stamp) < Duration::from_secs(1)
+                    })
+                {
+                    return ControlFlow::Continue(());
+                }
+                last_mesh_update = Some(now);
+                was_tiled = tiled;
+                let elapsed = now.duration_since(started).as_secs_f64();
+                let rate = if elapsed >= 1.0 {
+                    format!(", {:.0} pts/s avg", stats.points as f64 / elapsed)
+                } else {
+                    String::new()
+                };
+                let tiles = stats.tiles.map_or_else(String::new, |(done, total)| {
+                    format!(" · {done}/{total} tiles (spatial, not ETA)")
+                });
+                format!(" · {} decoder batches{rate}{tiles}", stats.batches)
+            } else {
+                String::new()
+            };
+            let status = format!("TripoSG · {stage}{detail}{count}");
             if last_progress.as_ref() != Some(&status) {
                 last_progress = Some(status.clone());
-                progress(Event::Status(status));
+                progress(Event::Phase(phase, status));
             }
-            ControlFlow::Continue(())
+            if cancel.load(Ordering::Relaxed) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         },
     )
     .map_err(io::Error::other)?;
-    progress(Event::Status("TripoSG · Writing GLB".into()));
+    let cleaned = clean_mesh(
+        "TripoSG",
+        &mut mesh.vertices,
+        &mut mesh.triangles,
+        cancel,
+        &progress,
+    )?;
+    progress(Event::Phase(
+        Phase::Write,
+        "TripoSG · Saving mesh · 0%".into(),
+    ));
     check_cancel(cancel)?;
     std::fs::create_dir_all(output)?;
     let temp = tempfile::NamedTempFile::new_in(output)?;
     triposg::mesh::write_glb(temp.path(), &mesh)?;
+    if cleaned.changed {
+        let bytes = super::trellis_mesh::smooth_generated_glb(&std::fs::read(temp.path())?)
+            .map_err(io::Error::other)?;
+        std::fs::write(temp.path(), bytes)?;
+    }
     check_cancel(cancel)?;
     let path = output.join(format!("triposg-{seed:08x}.glb"));
     temp.persist_noclobber(&path)?;
+    let topology = cleaned.export_topology(&path);
+    progress(Event::Status("TripoSG · Saving mesh · 100%".into()));
     Ok(Generated {
         path,
         resolution: side as u32,
+        topology,
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ARCANA_TEST_PAIR_GLB pointing to a cleaned triangle export"]
+    fn pair_saved_export() {
+        let path = PathBuf::from(std::env::var_os("ARCANA_TEST_PAIR_GLB").unwrap());
+        let glb = gltf::Gltf::open(&path).unwrap();
+        let primitive = glb.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|_| glb.blob.as_deref());
+        let vertices: Vec<_> = reader.read_positions().unwrap().collect();
+        let mut indices = reader.read_indices().unwrap().into_u32();
+        let triangles: Vec<_> =
+            std::iter::from_fn(|| Some([indices.next()?, indices.next()?, indices.next()?]))
+                .collect();
+        let mesh = super::super::trellis_remesh::recombine(&vertices, &triangles).unwrap();
+        mesh.validate().unwrap();
+        let quads = mesh.faces.iter().filter(|f| f.len() == 4).count();
+        assert!(quads > 0);
+        eprintln!("{quads} quads, {} triangles", mesh.faces.len() - quads);
+        if let Some(output) = std::env::var_os("ARCANA_TEST_PAIR_OUTPUT") {
+            let file = std::fs::File::create_new(output).unwrap();
+            let mut writer = io::BufWriter::new(file);
+            write_polygon_obj(&mesh, &mut writer).unwrap();
+            io::Write::flush(&mut writer).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_accepted_retopology_writes_polygon_obj() {
+        let dir = tempfile::tempdir().unwrap();
+        let glb = dir.path().join("model.glb");
+        let obj = glb.with_extension("obj");
+        let fallback = Cleanup {
+            changed: true,
+            polygons: None,
+        };
+        assert!(fallback.export_topology(&glb).contains("triangle cleanup"));
+        assert!(!obj.exists());
+        let accepted = || Cleanup {
+            changed: true,
+            polygons: Some(autoremesher::PolyMesh {
+                vertices: vec![
+                    autoremesher::Vec3::ZERO,
+                    autoremesher::Vec3::X,
+                    autoremesher::Vec3::X + autoremesher::Vec3::Y,
+                    autoremesher::Vec3::Y,
+                ],
+                faces: vec![vec![0, 1, 2, 3]],
+            }),
+        };
+        assert!(accepted().export_topology(&glb).contains("1 quads"));
+        let contents = std::fs::read_to_string(&obj).unwrap();
+        assert_eq!(
+            contents
+                .lines()
+                .filter(|l| l.starts_with("f "))
+                .collect::<Vec<_>>(),
+            ["f 1 2 3 4"]
+        );
+        assert!(accepted().export_topology(&glb).contains("OBJ not saved"));
+        assert_eq!(std::fs::read_to_string(obj).unwrap(), contents);
+    }
+
+    #[test]
+    #[ignore = "requires ARCANA_TEST_TRELLIS_EXPORT pointing to a generated TRELLIS GLB"]
+    fn generated_trellis_export_rejects_lossy_auto_remesher_output() {
+        let path = std::env::var_os("ARCANA_TEST_TRELLIS_EXPORT").unwrap();
+        let glb = gltf::Gltf::open(path).unwrap();
+        let primitive = glb.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|_| glb.blob.as_deref());
+        let mut vertices = reader.read_positions().unwrap().collect::<Vec<_>>();
+        let mut indices = reader.read_indices().unwrap().into_u32();
+        let mut triangles: Vec<_> =
+            std::iter::from_fn(|| Some([indices.next()?, indices.next()?, indices.next()?]))
+                .collect();
+        drop(glb);
+        let before = triangles.len();
+        let rejected = std::cell::Cell::new(false);
+        let fallback = std::cell::Cell::new(false);
+        let cleaned = clean_mesh(
+            "TRELLIS.2",
+            &mut vertices,
+            &mut triangles,
+            &AtomicBool::new(false),
+            &|event| {
+                if let Event::Phase(Phase::Remesh, label) = event {
+                    rejected.set(
+                        rejected.get()
+                            || label.contains("mesh requires tiled simplification")
+                            || label.contains("changed surface area")
+                            || label.contains("lost input surface coverage"),
+                    );
+                    fallback.set(
+                        fallback.get()
+                            || label.starts_with("TRELLIS.2 · AutoRemesher quad pairing · 100% · "),
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(cleaned.changed);
+        assert!(cleaned.polygons.unwrap().faces.iter().any(|f| f.len() == 4));
+        assert!(rejected.get(), "AutoRemesher result was not rejected");
+        assert!(fallback.get(), "the fallback did not supply the result");
+        assert!(triangles.len() < before);
+        assert!(triangles.len() >= before.div_ceil(16));
+        if let Some(path) = std::env::var_os("ARCANA_TEST_TRELLIS_REMESH_OUTPUT") {
+            use std::io::Write as _;
+
+            let mesh = trellis2::mesh::Mesh {
+                vertices,
+                triangles,
+            };
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            trellis2::mesh::write_glb(temp.path(), &mesh).unwrap();
+            let bytes = std::fs::read(temp.path()).unwrap();
+            let bytes = super::super::trellis_mesh::smooth_generated_glb(&bytes).unwrap();
+            std::fs::File::create_new(path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn download_only_continues_after_affirmative_consent() {
@@ -583,17 +956,144 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
-    fn progress_counts_only_finished_stages_for_each_pipeline() {
-        assert_eq!(Phase::Checkpoints.percent(false), 0);
-        assert_eq!(Phase::Reference.percent(false), 11);
-        assert_eq!(Phase::DecodeShape.percent(false), 66);
-        assert_eq!(Phase::Write.percent(false), 88);
-        assert_eq!(Phase::Checkpoints.percent(true), 0);
-        assert_eq!(Phase::Subdivide.percent(true), 50);
-        assert_eq!(Phase::SampleFine.percent(true), 66);
-        assert_eq!(Phase::DecodeShape.percent(true), 75);
-        assert_eq!(Phase::Write.percent(true), 91);
-        assert_eq!(elapsed_label(Duration::from_secs(3605)), "60:05");
+    #[ignore = "requires local TripoSG checkpoints, a masked reference, and hardware Vulkan"]
+    fn local_triposg_first_two_steps() {
+        let models = PathBuf::from(std::env::var_os("ARCANA_TEST_TRIPOSG_MODELS").unwrap());
+        let image = PathBuf::from(std::env::var_os("ARCANA_TEST_TRIPOSG_IMAGE").unwrap());
+        let gib = std::env::var("ARCANA_TEST_TRIPOSG_GIB")
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(1);
+        let output = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let steps = RefCell::new(Vec::new());
+        let start = std::time::Instant::now();
+        let result = generate_triposg(
+            &Paths::current(),
+            &models,
+            &image,
+            output.path(),
+            Budget::gib(gib),
+            Resolution::R512,
+            0,
+            &cancel,
+            |event| {
+                if let Event::Status(status) | Event::Phase(_, status) = event {
+                    eprintln!("{:.2?} {status}", start.elapsed());
+                    if status.starts_with("TripoSG · Denoising") {
+                        let done = status.starts_with("TripoSG · Denoising (2/");
+                        steps.borrow_mut().push(status);
+                        if done {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(steps.into_inner().len(), 3);
+        assert!(result.err().unwrap().to_string().contains("cancel"));
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires local TripoSG checkpoints, a masked reference, and hardware Vulkan"]
+    fn local_triposg_full_mesh() {
+        let models = PathBuf::from(std::env::var_os("ARCANA_TEST_TRIPOSG_MODELS").unwrap());
+        let image = PathBuf::from(std::env::var_os("ARCANA_TEST_TRIPOSG_IMAGE").unwrap());
+        let gib = std::env::var("ARCANA_TEST_TRIPOSG_GIB")
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(6);
+        let output = tempfile::tempdir().unwrap();
+        let progress = RefCell::new(Vec::new());
+        let start = std::time::Instant::now();
+        let result = generate_triposg(
+            &Paths::current(),
+            &models,
+            &image,
+            output.path(),
+            Budget::gib(gib),
+            Resolution::R512,
+            0,
+            &AtomicBool::new(false),
+            |event| {
+                if let Event::Status(status) | Event::Phase(_, status) = event {
+                    eprintln!("{:.2?} {status}", start.elapsed());
+                    progress.borrow_mut().push(status);
+                }
+            },
+        )
+        .unwrap();
+        let bytes = std::fs::read(result.path).unwrap();
+        assert_eq!(&bytes[..4], b"glTF");
+        let progress = progress.into_inner();
+        for stage in [
+            "Preparing reference image",
+            "Preparing model",
+            "Encoding reference",
+            "Denoising",
+            "Decoding shape",
+            "Extracting mesh",
+            "Saving mesh",
+        ] {
+            let prefix = format!("TripoSG · {stage}");
+            let values: Vec<u8> = progress
+                .iter()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .map(|line| {
+                    line.rsplit_once(" · ")
+                        .unwrap()
+                        .1
+                        .trim_end_matches('%')
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(values.first(), Some(&0), "{stage}");
+            assert_eq!(values.last(), Some(&100), "{stage}");
+            assert!(
+                values.windows(2).all(|p| {
+                    p[0] < p[1] || (stage == "Extracting mesh" && p[0] == p[1])
+                }),
+                "{stage}"
+            );
+        }
+        assert!(progress.iter().any(|line| {
+            line.starts_with("TripoSG · Extracting mesh") && line.contains("decoder batches")
+        }));
+        assert_eq!(progress.last().unwrap(), "TripoSG · Saving mesh · 100%");
+    }
+
+    #[test]
+    fn trellis_percent_resets_on_transition_and_preserves_native_counters() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut stages = TrellisStages {
+            budget: "CPU",
+            emit: |event| {
+                let Event::Phase(phase, text) = event else {
+                    panic!("expected a stage update");
+                };
+                events.borrow_mut().push((phase, text));
+            },
+            active: None,
+        };
+        stages.report(Phase::SampleStructure, "Sampling", None);
+        stages.report(Phase::SampleStructure, "Sampling", Some(46));
+        stages.report(Phase::SampleStructure, "Sampling", None);
+        stages.report(Phase::DecodeShape, "Decoding", None);
+        stages.finish();
+        stages.finish();
+        let actual = events.into_inner();
+        assert_eq!(
+            actual,
+            [
+                (Phase::SampleStructure, "TRELLIS.2 · Sampling · 0% · CPU"),
+                (Phase::SampleStructure, "TRELLIS.2 · Sampling · 46% · CPU"),
+                (Phase::SampleStructure, "TRELLIS.2 · Sampling · 46% · CPU"),
+                (Phase::SampleStructure, "TRELLIS.2 · Sampling · 100% · CPU"),
+                (Phase::DecodeShape, "TRELLIS.2 · Decoding · 0% · CPU"),
+                (Phase::DecodeShape, "TRELLIS.2 · Decoding · 100% · CPU"),
+            ]
+            .map(|(phase, text)| (phase, text.to_owned()))
+        );
     }
 
     #[test]
@@ -653,8 +1153,8 @@ mod tests {
                 if let Event::Phase(phase, text) = event {
                     eprintln!("{:.2}s: {text}", start.elapsed().as_secs_f64());
                     let percent = text
-                        .split_once("Sampling structure (")
-                        .and_then(|(_, suffix)| suffix.split_once("%)"));
+                        .split_once("Sampling structure · ")
+                        .and_then(|(_, suffix)| suffix.split_once('%'));
                     if let (Phase::SampleStructure, Some((percent, _))) = (phase, percent) {
                         structure_updates
                             .borrow_mut()

@@ -476,8 +476,9 @@ pub(super) fn paint(
     )
     .line_height;
     let font = font.clone();
-    let active = editor.chat_open && editor.chat_focus;
-    let draft = &editor.command.draft;
+    let chat = editor.chat();
+    let active = chat.chat_open && chat.chat_focus;
+    let draft = &chat.command.draft;
     if overlay.state.as_ref().is_some_and(|state| {
         state.0 == active
             && state.1 == size
@@ -528,7 +529,7 @@ pub(super) fn paint(
         commands.entity(layer).add_child(entity);
         overlay.marks.push(entity);
     };
-    let selection = editor.command.selection();
+    let selection = chat.command.selection();
     if !selection.is_empty() {
         for (i, row) in rows.0.iter().enumerate() {
             let start = selection.start.max(row.start);

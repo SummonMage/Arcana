@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Resource, Serialize)]
 #[serde(default)]
 pub(super) struct InteractionPreferences {
+    pub navigation: NavigationPreset,
     pub wheel_zoom: bool,
     pub capture_mouse: bool,
     pub dismiss_chat_on_click_away: bool,
@@ -17,6 +18,7 @@ pub(super) struct InteractionPreferences {
 impl Default for InteractionPreferences {
     fn default() -> Self {
         Self {
+            navigation: NavigationPreset::default(),
             wheel_zoom: true,
             capture_mouse: true,
             dismiss_chat_on_click_away: true,
@@ -25,6 +27,21 @@ impl Default for InteractionPreferences {
             input: InputBindings::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NavigationPreset {
+    #[default]
+    Blender,
+    IndustryCompatible,
+}
+
+impl NavigationPreset {
+    pub const OPTIONS: [(Self, &'static str); 2] = [
+        (Self::Blender, "Blender"),
+        (Self::IndustryCompatible, "Industry Compatible"),
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -70,7 +87,7 @@ impl Binding {
         (Self::Backward, "Move backward"),
         (Self::Left, "Move left"),
         (Self::Right, "Move right"),
-        (Self::Orbit, "Orbit / look (hold)"),
+        (Self::Orbit, "Live Play look (hold)"),
         (Self::Restart, "Restart at spawn"),
         (Self::SwitchCamera, "Switch Live Play / editor camera"),
     ];
@@ -122,10 +139,7 @@ pub(super) enum Preference {
 impl Preference {
     pub const OPTIONS: [(Self, &'static str); 5] = [
         (Self::WheelZoom, "Scroll wheel zooms in Live Play"),
-        (
-            Self::CaptureMouse,
-            "Capture mouse while holding right-click",
-        ),
+        (Self::CaptureMouse, "Capture mouse during camera drags"),
         (Self::DismissChat, "Clicking outside minimizes MAGE"),
         (Self::ChatStartsOpen, "Start with MAGE open"),
         (Self::InspectorStartsOpen, "Start with Inspector open"),
@@ -191,6 +205,7 @@ mod tests {
     fn missing_preferences_keep_defaults_and_overrides_round_trip() {
         let muted: InteractionPreferences =
             serde_json::from_str(r#"{"capture_mouse":false}"#).unwrap();
+        assert_eq!(muted.navigation, NavigationPreset::Blender);
         assert_eq!(
             muted,
             InteractionPreferences {
@@ -199,6 +214,7 @@ mod tests {
             }
         );
         let mut prefs = muted;
+        prefs.navigation = NavigationPreset::IndustryCompatible;
         for (option, _) in Preference::OPTIONS {
             option.toggle(&mut prefs);
             assert_ne!(option.value(prefs), option.value(muted));

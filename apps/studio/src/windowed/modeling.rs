@@ -5,10 +5,10 @@ use super::{
     chat, composer, model_preview, model_refine, modeling_gpu, reference_images, trellis_generate,
 };
 use super::{Action, Editor, StudioSession};
-use bevy::{input::keyboard::KeyboardInput, prelude::*, ui::FocusPolicy};
+use bevy::{prelude::*, ui::FocusPolicy};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Mutex},
 };
@@ -37,8 +37,6 @@ pub(super) enum Command {
     AnswerDownload(bool),
     SetResolution(Resolution),
     Generate,
-    Prompt,
-    Send,
     Cancel,
     Add,
 }
@@ -51,7 +49,7 @@ pub(super) struct Tab {
     saved_reference: Option<String>,
     history: Vec<(String, String)>,
     draft: composer::Composer,
-    job: Option<model_refine::Job>,
+    job: Option<(u64, model_refine::Job)>,
     status: String,
 }
 
@@ -318,6 +316,14 @@ impl Workspace {
         root.join("generated/modeling.json")
     }
 
+    pub(super) fn adopt_project(&mut self, session: &StudioSession) {
+        // First save gives the current workspace a location; it isn't a project switch.
+        if self.root.is_none() {
+            self.root = session.project_root().map(Path::to_owned);
+            self.save_or_status();
+        }
+    }
+
     fn check_project(&mut self, session: &StudioSession) {
         let root = session.project_root();
         if root == self.root.as_deref() {
@@ -407,40 +413,13 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     fn push(tab: &mut Tab, role: &str, text: String) {
         tab.history
             .push((role.into(), text.chars().take(4000).collect()));
         if tab.history.len() > MAX_TURNS {
             tab.history.drain(..tab.history.len() - MAX_TURNS);
         }
-    }
-
-    fn send(&mut self) -> Result<(), String> {
-        if self.busy(self.active) {
-            return Err("Wait for this model's current job.".into());
-        }
-        let output_dir = self.root.as_ref().map(|root| root.join("generated"));
-        let tab = self.active_mut();
-        let request: String = tab.draft.text().trim().chars().take(4000).collect();
-        if request.is_empty() {
-            return Ok(());
-        }
-        let job = match &tab.model {
-            Some(path) => {
-                model_refine::Job::start(path.clone(), tab.history.clone(), request.clone())
-            }
-            None => model_refine::Job::start_empty(
-                output_dir.ok_or("Save the project before creating a model.")?,
-                tab.history.clone(),
-                request.clone(),
-            ),
-        }?;
-        Self::push(tab, "user", request);
-        tab.draft = default();
-        tab.job = Some(job);
-        tab.status = "MAGE is working on this model…".into();
-        self.save_or_status();
-        Ok(())
     }
 
     fn busy(&self, index: usize) -> bool {
@@ -453,12 +432,16 @@ impl Workspace {
         if self.picker.is_some() || self.busy(self.active) {
             return Err("Wait for the current model operation.".into());
         }
-        let root = self.root.clone().ok_or("Save the project first.")?;
+        let root = if model {
+            Some(self.root.clone().ok_or("Save the project first.")?)
+        } else {
+            None
+        };
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new()
             .name("arcana-model-file".into())
             .spawn(move || {
-                let _ = send.send(pick_file(&root, model));
+                let _ = send.send(pick_file(root.as_deref()));
             })
             .map_err(|err| err.to_string())?;
         self.picker = Some((self.active, Mutex::new(receive)));
@@ -496,13 +479,13 @@ impl Workspace {
     }
 }
 
-fn pick_file(root: &Path, model: bool) -> PickResult {
-    if !model {
+fn pick_file(model_root: Option<&Path>) -> PickResult {
+    let Some(root) = model_root else {
         return reference_images::pick_files()?
             .first()
             .map(|path| reference_images::ReferenceImage::load(path).map(Picked::Reference))
             .transpose();
-    }
+    };
     let Some(path) = rfd::FileDialog::new()
         .set_title("Open model GLB")
         .add_filter("GLB model", &["glb"])
@@ -510,25 +493,69 @@ fn pick_file(root: &Path, model: bool) -> PickResult {
     else {
         return Ok(None);
     };
-    let asset = arcana_content::import_local(arcana_content::ContentFormat::Glb, &path)
-        .map_err(|err| err.to_string())?;
+    import_model(root, &path).map(|path| Some(Picked::Model(path)))
+}
+
+fn open_local_glb(path: &Path) -> Result<(std::fs::File, u64), String> {
+    if arcana_content::ContentFormat::from_path(path) != Some(arcana_content::ContentFormat::Glb)
+        || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+    {
+        return Err("Choose a regular GLB file.".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|err| err.to_string())?;
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err("Choose a regular GLB file.".into());
+    }
+    if meta.len() > model_preview::MAX_MODEL_BYTES {
+        return Err("The GLB is larger than 2 GiB.".into());
+    }
+    Ok((file, meta.len()))
+}
+
+fn import_model(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let (source, len) = open_local_glb(path)?;
+    let oversized = len > arcana_content::MAX_GLB_BYTES as u64;
     let dir = root.join("generated");
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let mut file = tempfile::Builder::new()
-        .prefix("model-import-")
+        .prefix(if oversized {
+            "triposg-import-"
+        } else {
+            "model-import-"
+        })
         .suffix(".glb")
         .tempfile_in(dir)
         .map_err(|err| err.to_string())?;
-    file.write_all(&asset.bytes)
-        .map_err(|err| err.to_string())?;
+    if oversized {
+        let copied =
+            std::io::copy(&mut source.take(len + 1), &mut file).map_err(|err| err.to_string())?;
+        if copied != len {
+            return Err("The GLB changed while it was being imported.".into());
+        }
+        // Validate the large TripoSG layout without loading its BIN chunk.
+        model_preview::simplified_model(file.reopen().map_err(|err| err.to_string())?)?;
+    } else {
+        let asset = arcana_content::import_local(arcana_content::ContentFormat::Glb, path)
+            .map_err(|err| err.to_string())?;
+        file.write_all(&asset.bytes)
+            .map_err(|err| err.to_string())?;
+    }
     let (_, path) = file.keep().map_err(|err| err.to_string())?;
-    Ok(Some(Picked::Model(path)))
+    Ok(path)
 }
 
 fn add_to_scene(
     workspace: &Workspace,
     session: &mut StudioSession,
-) -> Result<arcana_project::EntityId, String> {
+) -> Result<(arcana_project::EntityId, bool), String> {
     let path = workspace
         .active()
         .model
@@ -539,8 +566,24 @@ fn add_to_scene(
         workspace.active + 1,
         rand::random::<u64>()
     );
+    let (source, len) = open_local_glb(path)?;
+    let simplified = if len > arcana_content::MAX_GLB_BYTES as u64 {
+        let bytes = model_preview::simplified_model(source)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("simplified-model-")
+            .suffix(".glb")
+            .tempfile()
+            .map_err(|err| err.to_string())?;
+        file.write_all(&bytes).map_err(|err| err.to_string())?;
+        Some(file)
+    } else {
+        None
+    };
+    let scene_path = simplified
+        .as_ref()
+        .map_or(path.as_path(), |file| file.path());
     session
-        .import_local_content(path, &name, arcana_content::AssetRights::Unverified)
+        .import_local_content(scene_path, &name, arcana_content::AssetRights::Unverified)
         .map_err(|err| err.to_string())?;
     let proposal = session
         .propose_local_placement(&name, &name, [0.0; 3])
@@ -548,7 +591,7 @@ fn add_to_scene(
     session
         .apply(proposal, super::EditSource::Manual)
         .map_err(|err| err.to_string())?;
-    Ok(arcana_project::EntityId(name))
+    Ok((arcana_project::EntityId(name), simplified.is_some()))
 }
 
 pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut StudioSession) {
@@ -562,7 +605,8 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         workspace.focus = false;
         workspace.dropdown = false;
         workspace.model_choices = false;
-        chat::dismiss(editor);
+        editor.scene_chat.chat_focus = false;
+        editor.model_chat.chat_focus = false;
         return;
     }
     if !workspace.open {
@@ -643,18 +687,10 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
             Ok(())
         }
         Command::Generate => workspace.generate(),
-        Command::Prompt => {
-            workspace.focus = true;
-            Ok(())
-        }
-        Command::Send => workspace.send(),
         Command::Cancel => {
             let index = workspace.active;
             if let Some(job) = workspace.generation.as_mut().filter(|job| job.tab == index) {
                 job.job.cancel();
-            } else if workspace.active_mut().job.take().is_some() {
-                workspace.active_mut().status =
-                    "Refinement cancelled. The prior model is unchanged.".into();
             }
             Ok(())
         }
@@ -668,11 +704,12 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         Command::Add if workspace.busy(workspace.active) => {
             Err("Wait for this model's current job before adding it.".into())
         }
-        Command::Add => add_to_scene(workspace, session).map(|id| {
-            editor.status = format!(
-                "Added {} to the scene. Save to keep the scene change.",
-                id.0
-            );
+        Command::Add => add_to_scene(workspace, session).map(|(id, simplified)| {
+            editor.status = if simplified {
+                "Added a simplified model to the scene. The full GLB is unchanged. Save to keep the scene change.".into()
+            } else {
+                format!("Added {} to the scene. Save to keep the scene change.", id.0)
+            };
             editor.selected = Some(id);
             editor.camera_request = Some(super::CameraRequest::Frame);
             workspace.open = false;
@@ -685,69 +722,78 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
     }
 }
 
-pub(super) fn keyboard(
-    editor: &mut Editor,
-    event: &KeyboardInput,
-    control: bool,
-    shift: bool,
-    clipboard: &mut composer::Clipboard,
-) {
-    use bevy::input::keyboard::Key;
-    let workspace = &mut editor.modeling;
-    if event.key_code == KeyCode::Escape {
-        workspace.closing = None;
-        workspace.close_error.clear();
-        workspace.dropdown = false;
-        workspace.focus = false;
-    }
-    if !workspace.focus {
+pub(super) fn send_chat(editor: &mut Editor) {
+    let request = editor.model_chat.command.text().trim().to_owned();
+    if request.is_empty() || chat_running(editor) {
         return;
     }
-    let draft = &mut workspace.active_mut().draft;
-    match event.key_code {
-        KeyCode::Enter | KeyCode::NumpadEnter if !control && !shift && !event.repeat => {
-            if let Err(err) = workspace.send() {
-                workspace.active_mut().status = err;
-            }
+    let references = editor.model_chat.references.clone();
+    let history = editor
+        .model_chat
+        .chat_history
+        .turns()
+        .iter()
+        .flat_map(|turn| {
+            [
+                ("user".into(), turn.prompt.clone()),
+                ("assistant".into(), turn.reply.clone()),
+            ]
+        })
+        .collect();
+    let workspace = &editor.modeling;
+    let job = if workspace.busy(workspace.active) {
+        Err("Wait for this model's current job.".into())
+    } else if let Some(path) = &workspace.active().model {
+        model_refine::Job::start(path.clone(), history, request, references)
+    } else if let Some(root) = &workspace.root {
+        model_refine::Job::start_empty(root.join("generated"), history, request, references)
+    } else {
+        Err("Save the project before creating a model.".into())
+    };
+    match job {
+        Ok(job) => {
+            let id = super::record_model_chat_submission(editor);
+            let tab = editor.modeling.active_mut();
+            tab.job = Some((id, job));
+            tab.status = "MAGE is working on this model…".into();
         }
-        KeyCode::KeyA if control => draft.select_all(),
-        KeyCode::KeyV if control && !event.repeat => {
-            if let Some(text) = clipboard.paste() {
-                draft.insert(&text);
-            }
-        }
-        KeyCode::KeyC if control && !event.repeat => {
-            if let Some(text) = draft.selected_text() {
-                clipboard.copy(text);
-            }
-        }
-        KeyCode::ArrowLeft => draft.horizontal(false, control, shift),
-        KeyCode::ArrowRight => draft.horizontal(true, control, shift),
-        KeyCode::Backspace => draft.delete(false),
-        KeyCode::Delete => draft.delete(true),
-        _ if !control => match &event.logical_key {
-            Key::Character(text) => {
-                draft.insert(text);
-            }
-            Key::Space => {
-                draft.insert(" ");
-            }
-            Key::Enter if shift => {
-                draft.insert("\n");
-            }
-            _ => {}
-        },
-        _ => {}
+        Err(error) => editor.model_chat.reference_error = Some(error),
     }
 }
 
-pub(super) fn insert(editor: &mut Editor, text: &str) {
-    if editor.modeling.focus {
-        editor.modeling.active_mut().draft.insert(text);
+pub(super) fn chat_running(editor: &Editor) -> bool {
+    let id = editor.model_chat.chat_history.active_id();
+    editor
+        .modeling
+        .tabs
+        .iter()
+        .any(|tab| tab.job.as_ref().is_some_and(|(owner, _)| *owner == id))
+}
+
+pub(super) fn cancel_chat(editor: &mut Editor) {
+    let id = editor.model_chat.chat_history.active_id();
+    if let Some(tab) = editor
+        .modeling
+        .tabs
+        .iter_mut()
+        .find(|tab| tab.job.as_ref().is_some_and(|(owner, _)| *owner == id))
+    {
+        tab.job = None;
+        tab.status = "Refinement cancelled. The prior model is unchanged.".into();
+        chat::finish_model_turn(&mut editor.model_chat, id, tab.status.clone(), true);
     }
+}
+
+pub(super) fn dismiss_popovers(editor: &mut Editor) -> bool {
+    let workspace = &mut editor.modeling;
+    let dismissed = workspace.closing.take().is_some() || workspace.dropdown;
+    workspace.close_error.clear();
+    workspace.dropdown = false;
+    dismissed
 }
 
 pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
+    let mut completed = Vec::new();
     let state = &mut editor.modeling;
     state.check_project(&session);
     let mut dirty = false;
@@ -757,7 +803,10 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
             match result {
                 Ok(result) => {
                     tab.model = Some(result.path);
-                    tab.status = format!("Model generated at {}.", result.resolution);
+                    tab.status = format!(
+                        "Model generated at {}. {}",
+                        result.resolution, result.topology
+                    );
                     dirty = true;
                 }
                 Err(err) => tab.status = err,
@@ -795,7 +844,11 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
         }
     }
     for tab in &mut state.tabs {
-        if let Some(result) = tab.job.as_mut().and_then(model_refine::Job::poll) {
+        if let Some((id, result)) = tab
+            .job
+            .as_mut()
+            .and_then(|(id, job)| job.poll().map(|result| (*id, result)))
+        {
             tab.job = None;
             match result {
                 Ok((reply, model)) => {
@@ -810,11 +863,11 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
                     } else {
                         tab.status.clear();
                     }
-                    Workspace::push(tab, "assistant", reply);
+                    completed.push((id, reply, false));
                 }
                 Err(err) => {
                     tab.status = err.clone();
-                    Workspace::push(tab, "assistant", format!("No changes applied: {err}"));
+                    completed.push((id, format!("No changes applied: {err}"), true));
                 }
             }
             dirty = true;
@@ -822,6 +875,9 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
     }
     if dirty {
         state.save_or_status();
+    }
+    for (id, reply, error) in completed {
+        chat::finish_model_turn(&mut editor.model_chat, id, reply, error);
     }
 }
 
@@ -840,10 +896,6 @@ pub(super) struct ModelChoices;
 #[derive(Component)]
 pub(super) struct DownloadChoices;
 #[derive(Component)]
-pub(super) struct Messages;
-#[derive(Component)]
-pub(super) struct ScrollMessages;
-#[derive(Component)]
 pub(super) struct ScrollTools;
 #[derive(Component)]
 pub(super) struct Rail(bool);
@@ -854,7 +906,6 @@ pub(super) enum Label {
     Resolution,
     Reference,
     Status,
-    Prompt,
 }
 
 pub(super) struct Icons {
@@ -963,6 +1014,7 @@ fn icon(parent: &mut ChildSpawnerCommands, handle: &Handle<Image>, size: f32, ti
 pub(super) fn rail(parent: &mut ChildSpawnerCommands, style: &chat::Style, icons: &Icons) {
     parent
         .spawn((
+            super::DockSide::Rail,
             Node {
                 width: Val::Px(RAIL_WIDTH),
                 flex_shrink: 0.0,
@@ -970,9 +1022,11 @@ pub(super) fn rail(parent: &mut ChildSpawnerCommands, style: &chat::Style, icons
                 align_items: AlignItems::Center,
                 row_gap: Val::Px(10.0),
                 padding: UiRect::vertical(Val::Px(12.0)),
+                border: UiRect::right(Val::Px(1.0)),
                 ..default()
             },
-            BackgroundColor(style.raised()),
+            BackgroundColor(style.surface()),
+            BorderColor::all(chat::color(style.palette.border)),
         ))
         .with_children(|rail| {
             for (model, glyph, label) in [
@@ -991,7 +1045,7 @@ pub(super) fn rail(parent: &mut ChildSpawnerCommands, style: &chat::Style, icons
                         align_items: AlignItems::Center,
                         justify_content: JustifyContent::Center,
                         flex_direction: FlexDirection::Column,
-                        border_radius: BorderRadius::all(Val::Px(12.0)),
+                        border_radius: BorderRadius::all(Val::Px(5.0)),
                         ..default()
                     },
                 ))
@@ -1013,21 +1067,6 @@ fn button(
     style.button(parent, text, Action::Model(command), kind);
 }
 
-fn column() -> Node {
-    Node {
-        flex_direction: FlexDirection::Column,
-        row_gap: Val::Px(10.0),
-        min_width: Val::ZERO,
-        ..default()
-    }
-}
-
-#[derive(Component)]
-pub(super) struct ModelInspector;
-
-#[derive(Component)]
-pub(super) struct ModelDivider;
-
 pub(super) fn build(
     parent: &mut ChildSpawnerCommands,
     style: &chat::Style,
@@ -1048,12 +1087,15 @@ pub(super) fn build(
             },
         ))
         .with_children(|page| {
-            page.spawn(Node {
-                flex_grow: 1.0,
-                flex_basis: Val::ZERO,
-                min_width: Val::ZERO,
-                ..default()
-            })
+            page.spawn((
+                chat::Mount::Modeling,
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: Val::ZERO,
+                    min_width: Val::ZERO,
+                    ..default()
+                },
+            ))
             .with_children(|view| {
                 model_preview::build(view, style);
                 view.spawn(Node {
@@ -1071,7 +1113,6 @@ pub(super) fn build(
                     super::viewport::PointerOverlay,
                     bevy::ui::RelativeCursorPosition::default(),
                 ));
-                composer(view, style);
                 view.spawn((
                     ClosePrompt,
                     ZIndex(10),
@@ -1091,21 +1132,11 @@ pub(super) fn build(
                     BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.60)),
                 ));
             });
-            page.spawn((
-                ModelDivider,
-                super::InspectorDivider,
-                bevy::ui::RelativeCursorPosition::default(),
-                Node {
-                    width: Val::Px(super::DIVIDER_WIDTH),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                BackgroundColor(style.raised()),
-            ));
+            page.spawn(super::divider(super::DockSide::ModelInspector, style));
             let (mut node, fill) = super::panel(280.0, style);
             node.overflow = Overflow::scroll_y();
             page.spawn((
-                ModelInspector,
+                super::DockSide::ModelInspector,
                 ScrollTools,
                 ScrollPosition::default(),
                 bevy::ui::RelativeCursorPosition::default(),
@@ -1125,13 +1156,20 @@ pub(super) fn build(
                             padding: UiRect::axes(px(9), px(5)),
                             min_height: px(28),
                             align_items: AlignItems::Center,
+                            column_gap: px(5),
                             border_radius: BorderRadius::all(px(6)),
                             ..default()
                         },
                         BackgroundColor(style.button_color(Secondary, Interaction::None)),
                     ))
                     .with_children(|choice| {
-                        choice.spawn((Label::Backend, style.heading("Model · TRELLIS.2 ▾", 13.0)));
+                        choice.spawn((Label::Backend, style.heading("Model · TRELLIS.2", 13.0)));
+                        icon(
+                            choice,
+                            &icons.chevron,
+                            15.0,
+                            chat::color(style.palette.primary),
+                        );
                     });
                 tools
                     .spawn((
@@ -1155,7 +1193,6 @@ pub(super) fn build(
                         }
                     });
                 tools.spawn(super::row()).with_children(|row| {
-                    button(row, style, "Attach reference", Command::Attach, Secondary);
                     button(row, style, "Generate GLB", Command::Generate, Accent);
                 });
                 tools.spawn((Label::Status, style.body("", 13.0)));
@@ -1183,7 +1220,6 @@ pub(super) fn build(
                             Secondary,
                         );
                     });
-                tools.spawn((Label::Reference, style.quiet("", 13.0)));
                 tools.spawn((Label::Resolution, style.quiet("Resolution · 512", 12.0)));
                 tools.spawn(super::row()).with_children(|row| {
                     for resolution in Resolution::ALL {
@@ -1203,6 +1239,10 @@ pub(super) fn build(
                     button(row, style, "Add to scene", Command::Add, Secondary);
                     button(row, style, "Cancel job", Command::Cancel, Secondary);
                 });
+                tools.spawn(super::row()).with_children(|row| {
+                    button(row, style, "Attach reference", Command::Attach, Secondary);
+                });
+                tools.spawn((Label::Reference, style.quiet("", 11.0)));
             });
         });
 }
@@ -1268,84 +1308,10 @@ fn budget_control(
     parent.spawn(style.quiet(note, 12.0));
 }
 
-fn composer(parent: &mut ChildSpawnerCommands, style: &chat::Style) {
-    parent
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            left: Val::ZERO,
-            right: Val::ZERO,
-            bottom: Val::Px(12.0),
-            justify_content: JustifyContent::Center,
-            padding: UiRect::axes(Val::Px(12.0), Val::ZERO),
-            ..default()
-        })
-        .with_children(|parent| {
-            parent
-                .spawn((
-                    super::viewport::PointerOverlay,
-                    bevy::ui::RelativeCursorPosition::default(),
-                    BackgroundColor(style.raised()),
-                    BorderColor::all(chat::color(style.palette.border)),
-                    Node {
-                        width: Val::Percent(100.0),
-                        max_width: Val::Px(800.0),
-                        padding: UiRect::all(Val::Px(12.0)),
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(14.0)),
-                        ..column()
-                    },
-                ))
-                .with_children(|chat| {
-                    chat.spawn(style.heading("Refine or model with MAGE", 17.0));
-                    chat.spawn((
-                        ScrollMessages,
-                        ScrollPosition::default(),
-                        bevy::ui::RelativeCursorPosition::default(),
-                        Node {
-                            max_height: Val::Px(160.0),
-                            overflow: Overflow::scroll_y(),
-                            ..column()
-                        },
-                    ))
-                    .with_children(|scroll| {
-                        scroll.spawn((
-                            Messages,
-                            Node {
-                                flex_shrink: 0.0,
-                                ..column()
-                            },
-                        ));
-                    });
-                    chat.spawn(super::row()).with_children(|row| {
-                        row.spawn((
-                            Interaction::None,
-                            bevy::ui::FocusPolicy::Block,
-                            Action::Model(Command::Prompt),
-                            BackgroundColor(style.canvas()),
-                            Node {
-                                flex_grow: 1.0,
-                                flex_basis: Val::ZERO,
-                                min_height: Val::Px(40.0),
-                                max_height: Val::Px(92.0),
-                                overflow: Overflow::clip(),
-                                padding: UiRect::all(Val::Px(8.0)),
-                                ..column()
-                            },
-                        ))
-                        .with_children(|field| {
-                            field.spawn((Label::Prompt, style.body("", 14.0)));
-                        });
-                        button(row, style, "Send", Command::Send, chat::ButtonStyle::Accent);
-                    });
-                });
-        });
-}
-
 #[derive(Default)]
 pub(super) struct Rendered {
     tabs: Option<(usize, Vec<u64>, bool)>,
     closing: Option<(usize, String)>,
-    messages: Option<(usize, Vec<(String, String)>)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1396,10 +1362,8 @@ pub(super) fn sync(
     mut download: Single<&mut Node, With<DownloadChoices>>,
     tabs: Single<Entity, With<Tabs>>,
     close_prompt: Single<Entity, With<ClosePrompt>>,
-    messages: Single<Entity, With<Messages>>,
     mut rail: Query<(&Rail, &Interaction, &mut BackgroundColor)>,
     mut labels: Query<(&Label, &mut Text)>,
-    mut scroll: Single<&mut ScrollPosition, With<ScrollMessages>>,
     mut rendered: Local<Rendered>,
 ) {
     use chat::ButtonStyle::{ActiveTab, Secondary, Tab as InactiveTab};
@@ -1554,31 +1518,10 @@ pub(super) fn sync(
         });
         rendered.closing = closing;
     }
-    if rendered
-        .messages
-        .as_ref()
-        .is_none_or(|(index, history)| *index != state.active || *history != tab.history)
-    {
-        let new_tab = rendered
-            .messages
-            .as_ref()
-            .is_none_or(|(index, _)| *index != state.active);
-        rendered.messages = Some((state.active, tab.history.clone()));
-        scroll.y = if new_tab { 0.0 } else { f32::MAX };
-        commands
-            .entity(*messages)
-            .despawn_children()
-            .with_children(|list| {
-                for (role, text) in &tab.history {
-                    list.spawn(style.heading(if role == "user" { "You" } else { "MAGE" }, 13.0));
-                    list.spawn(style.body(text, 14.0));
-                }
-            });
-    }
     for (label, mut text) in &mut labels {
         let value = match label {
             Label::Budget => trellis_generate::Budget::gib(state.budget()).label(),
-            Label::Backend => format!("Model · {} ▾", state.backend.label()),
+            Label::Backend => format!("Model · {}", state.backend.label()),
             Label::Resolution => format!("Resolution · {}", state.resolution.label()),
             Label::Reference => tab.reference.as_ref().map_or_else(
                 || "Attach a reference image to start.".into(),
@@ -1589,12 +1532,6 @@ pub(super) fn sync(
                 .as_ref()
                 .filter(|job| job.tab == state.active)
                 .map_or_else(|| tab.status.clone(), |job| job.job.status()),
-            Label::Prompt if state.focus => format!("{}│", tab.draft.text()),
-            Label::Prompt if tab.draft.text().is_empty() && tab.model.is_none() => {
-                "Describe a model to create…".into()
-            }
-            Label::Prompt if tab.draft.text().is_empty() => "Describe a geometry change…".into(),
-            Label::Prompt => tab.draft.text().into(),
         };
         if text.0 != value {
             text.0 = value;
@@ -1611,7 +1548,7 @@ pub(super) fn scroll(
             &mut ScrollPosition,
             Has<Tabs>,
         ),
-        Or<(With<ScrollMessages>, With<ScrollTools>, With<Tabs>)>,
+        Or<(With<ScrollTools>, With<Tabs>)>,
     >,
 ) {
     for event in mouse.read() {
@@ -1641,6 +1578,21 @@ pub(super) fn scroll(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn first_save_keeps_the_untitled_model_workspace() {
+        let mut session = super::super::project_lifecycle::untitled();
+        let mut state = Workspace::default();
+        state.active_mut().draft = composer::Composer::from("Model a lantern");
+        let (_send, receive) = mpsc::channel();
+        state.picker = Some((0, receive.into()));
+        let dir = tempfile::tempdir().unwrap();
+        session.save_new_project(dir.path()).unwrap();
+        state.adopt_project(&session);
+        state.check_project(&session);
+        assert_eq!(state.active().draft.text(), "Model a lantern");
+        assert!(state.picker.is_some());
+    }
 
     #[test]
     fn closing_empty_tabs_keeps_order_and_reindexes_other_operations() {
@@ -1758,16 +1710,18 @@ mod tests {
 
     #[test]
     fn unsaved_empty_tab_preserves_its_draft() {
-        let mut workspace = Workspace::default();
-        assert!(workspace.active().model.is_none());
-        assert_eq!(workspace.send(), Ok(()));
-        workspace.active_mut().draft.insert("Make a box");
+        let mut editor = Editor::default();
+        assert!(editor.modeling.active().model.is_none());
+        send_chat(&mut editor);
+        assert!(editor.model_chat.reference_error.is_none());
+        editor.model_chat.command.insert("Make a box");
+        send_chat(&mut editor);
         assert_eq!(
-            workspace.send().unwrap_err(),
+            editor.model_chat.reference_error.as_deref().unwrap(),
             "Save the project before creating a model."
         );
-        assert_eq!(workspace.active().draft.text(), "Make a box");
-        assert!(workspace.active().history.is_empty());
+        assert_eq!(editor.model_chat.command.text(), "Make a box");
+        assert!(editor.modeling.active().history.is_empty());
     }
 
     #[test]
@@ -1804,6 +1758,46 @@ mod tests {
         assert_eq!(session.scene().unwrap().entities.len(), 1);
         let id = editor.selected.unwrap().0;
         assert_eq!(session.content_model_bytes(&id).unwrap(), bytes);
+    }
+
+    #[test]
+    #[ignore = "requires a real oversized TripoSG export"]
+    fn opens_and_places_an_oversized_triposg_export() {
+        let source = PathBuf::from(std::env::var_os("ARCANA_TEST_OVERSIZED_TRIPOSG").unwrap());
+        let len = source.metadata().unwrap().len();
+        assert!(len > arcana_content::MAX_GLB_BYTES as u64);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let mut session = StudioSession::new();
+        session.set_scene("main").unwrap();
+        session.save_new_project(&root).unwrap();
+
+        let imported = import_model(&root, &source).unwrap();
+        assert_eq!(imported.metadata().unwrap().len(), len);
+        let mut editor = Editor::default();
+        execute(Command::Open(true), &mut editor, &mut session);
+        editor.modeling.active_mut().model = Some(imported.clone());
+        execute(Command::Add, &mut editor, &mut session);
+        assert!(editor.status.contains("Added a simplified model"));
+        let id = editor.selected.unwrap().0;
+        let bytes = session.content_model_bytes(&id).unwrap();
+        assert!(bytes.len() < arcana_content::MAX_GLB_BYTES);
+        assert_eq!(imported.metadata().unwrap().len(), len);
+        assert_eq!(source.metadata().unwrap().len(), len);
+    }
+
+    #[test]
+    fn rejects_local_glbs_over_two_gib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("too-large.glb");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(model_preview::MAX_MODEL_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            open_local_glb(&path).unwrap_err(),
+            "The GLB is larger than 2 GiB."
+        );
     }
 
     #[test]
@@ -1932,7 +1926,7 @@ mod tests {
         assert!(world
             .query::<&Text>()
             .iter(&world)
-            .any(|text| text.0 == "Refine or model with MAGE"));
-        assert_eq!(world.query::<&ImageNode>().iter(&world).count(), 4);
+            .any(|text| text.0 == "Attach reference"));
+        assert!(world.query::<&chat::Mount>().iter(&world).any(|mount| *mount == chat::Mount::Modeling));
     }
 }

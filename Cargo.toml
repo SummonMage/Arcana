@@ -110,8 +110,23 @@ arcana-package = { path = "crates/package" }
 arcana-project = { path = "crates/project" }
 
 # Keep CPU-side inference and mesh preparation optimized in development builds.
+[profile.dev.package.mage-inference]
+opt-level = 3
+
 [profile.dev.package.trellis2]
+opt-level = 3
+
+[profile.dev.package.triposg]
 opt-level = 3
 
 [profile.dev.package.arcana-studio]
 opt-level = 2
+
+[profile.dev.package.autoremesher]
+opt-level = 3
+
+[profile.dev.package.meshopt-pure]
+opt-level = 3
+
+[profile.dev.package.faer]
+opt-level = 3

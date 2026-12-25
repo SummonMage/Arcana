@@ -542,10 +542,11 @@ fn copy_verified(
     let mut bytes = 0;
     loop {
         progress(&format!(
-            "{phase} {} · {:.1} / {:.1} MiB",
+            "{phase} {} · {:.1} / {:.1} MiB · {}%",
             artifact.name,
             bytes as f64 / MIB,
-            artifact.bytes as f64 / MIB
+            artifact.bytes as f64 / MIB,
+            100 * bytes / artifact.bytes.max(1),
         ))?;
         let n = reader.read(&mut buffer)?;
         if n == 0 {

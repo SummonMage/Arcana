@@ -3,12 +3,14 @@
 //! # Usage
 //!
 //! ```text
+//! arcana-studio
 //! arcana-studio <PROJECT_DIR> [--window]
 //! arcana-studio --export-cosmos <PROJECT_DIR> <OUTPUT_DIR>
 //! arcana-studio --install-model-embeddings
 //! ```
 //!
-//! By default the project is loaded **headlessly** into a [`StudioSession`]:
+//! With no arguments the editor opens an untitled project. With only a project
+//! path, it loads the project **headlessly** into a [`StudioSession`]:
 //! the project is validated and its scene and revision are reported without
 //! editing it. The process exits non-zero if the project fails to load.
 //!
@@ -62,7 +64,7 @@ fn main() -> ExitCode {
         }
     }
     let mut project_dir: Option<PathBuf> = None;
-    let mut window = false;
+    let mut window = args.is_empty();
 
     let mut i = 0;
     while i < args.len() {
@@ -164,8 +166,8 @@ fn run_headless(session: StudioSession) -> ExitCode {
 }
 
 fn print_usage() {
-    eprintln!("usage: arcana-studio <PROJECT_DIR> [--window]");
-    eprintln!("       arcana-studio --window  # open the untitled starter scene");
+    eprintln!("usage: arcana-studio  # open the untitled starter scene");
+    eprintln!("       arcana-studio <PROJECT_DIR> [--window]");
     eprintln!("       arcana-studio --export-cosmos <PROJECT_DIR> <OUTPUT_DIR>");
     eprintln!("       arcana-studio --install-model-embeddings");
 }

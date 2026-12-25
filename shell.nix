@@ -134,7 +134,8 @@ pkgs.mkShell {
     # so "$PWD/target" would create a directory named "$PWD".)
     export CARGO_TARGET_DIR="$PWD/target"
     ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath desktopRuntime}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+      export ARCANA_DESKTOP_LIBRARY_PATH="${pkgs.lib.makeLibraryPath desktopRuntime}"
+      export LD_LIBRARY_PATH="$ARCANA_DESKTOP_LIBRARY_PATH''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ''}
     ${pkgs.lib.optionalString (system == "x86_64-linux") ''
       if [ -z "''${ORT_DYLIB_PATH:-}" ]; then

@@ -18,9 +18,30 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-fn history_path(root: &Path) -> Result<PathBuf, String> {
+fn scoped_history_path(root: &Path, modeling: bool) -> Result<PathBuf, String> {
     let home = dirs::data_local_dir().ok_or("No user data directory for chat history.")?;
-    arcana_studio::project_git::private_project_path(root, &home, "scene-chat")
+    let name = if modeling { "modeling-chat" } else { "scene-chat" };
+    arcana_studio::project_git::private_project_path(root, &home, name)
+}
+
+#[derive(Default)]
+pub(super) struct ChatState {
+    pub(super) command: composer::Composer,
+    pub(super) references: Vec<super::reference_images::ReferenceImage>,
+    pub(super) reference_job: Option<super::ReferenceJob>,
+    pub(super) reference_error: Option<String>,
+    pub(super) chat_history: History,
+    pub(super) chat_open: bool,
+    pub(super) chat_focus: bool,
+    pub(super) chat_epoch: u64,
+}
+
+impl ChatState {
+    pub(super) fn clear_references(&mut self) {
+        self.references.clear();
+        self.reference_job = None;
+        self.reference_error = None;
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -92,7 +113,11 @@ impl Default for History {
 
 impl History {
     fn load(root: &Path) -> Result<Self, String> {
-        let path = history_path(root)?;
+        Self::load_scoped(root, false)
+    }
+
+    fn load_scoped(root: &Path, modeling: bool) -> Result<Self, String> {
+        let path = scoped_history_path(root, modeling)?;
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -138,10 +163,14 @@ impl History {
     }
 
     fn save(&self) -> Result<(), String> {
+        self.save_scoped(false)
+    }
+
+    fn save_scoped(&self, modeling: bool) -> Result<(), String> {
         let Some(root) = &self.root else {
             return Ok(());
         };
-        let path = history_path(root)?;
+        let path = scoped_history_path(root, modeling)?;
         std::fs::create_dir_all(path.parent().expect("archive has a directory"))
             .map_err(|error| error.to_string())?;
         let json = serde_json::to_vec(&self.archive).map_err(|e| e.to_string())?;
@@ -232,52 +261,78 @@ impl History {
 }
 
 pub(super) fn persist(editor: &mut Editor) {
-    editor.chat_history.revision = editor.chat_history.revision.wrapping_add(1);
-    if let Err(error) = editor.chat_history.save() {
+    let history = &mut editor.scene_chat.chat_history;
+    history.revision = history.revision.wrapping_add(1);
+    if let Err(error) = history.save() {
         editor.status = format!("Could not save chat history: {error}");
+    }
+}
+
+pub(super) fn persist_model_chat(chat: &mut ChatState) {
+    chat.chat_history.revision = chat.chat_history.revision.wrapping_add(1);
+    if let Err(error) = chat.chat_history.save_scoped(true) {
+        chat.reference_error = Some(format!("Could not save chat history: {error}"));
+    }
+}
+
+pub(super) fn finish_model_turn(chat: &mut ChatState, id: u64, response: String, error: bool) {
+    if let Some(turn) = chat.chat_history.turns_mut(id).last_mut() {
+        if error {
+            turn.error = Some(response);
+        } else {
+            turn.reply = response;
+        }
+        turn.streaming = false;
+        persist_model_chat(chat);
     }
 }
 
 pub(super) fn reset_project(editor: &mut Editor, session: &StudioSession) {
     editor.author_job = None;
-    editor.hunyuan_job = None;
     editor.model_draft = None;
     editor.pending_chat = None;
-    editor.chat_focus = false;
-    editor.command = default();
-    super::clear_references(editor);
-    let revision = editor.chat_history.revision.wrapping_add(1);
-    editor.chat_history = session
-        .project_root()
-        .map(History::load)
-        .transpose()
-        .unwrap_or_else(|error| {
-            editor.status =
-                format!("Could not load chat history (original left untouched): {error}");
-            None
-        })
-        .unwrap_or_default();
-    editor.chat_history.revision = revision;
-    editor.chat_epoch = editor.chat_epoch.wrapping_add(1);
+    for (chat, modeling) in [(&mut editor.scene_chat, false), (&mut editor.model_chat, true)] {
+        chat.chat_focus = false;
+        chat.command = default();
+        chat.clear_references();
+        let revision = chat.chat_history.revision.wrapping_add(1);
+        chat.chat_history = session
+            .project_root()
+            .map(|root| if modeling { History::load_scoped(root, true) } else { History::load(root) })
+            .transpose()
+            .unwrap_or_else(|error| {
+                editor.status =
+                    format!("Could not load chat history (original left untouched): {error}");
+                None
+            })
+            .unwrap_or_default();
+        chat.chat_history.revision = revision;
+        chat.chat_epoch = chat.chat_epoch.wrapping_add(1);
+    }
 }
 
 pub(super) fn adopt_project(editor: &mut Editor, session: &StudioSession) {
     if let Some(root) = session.project_root() {
         // Keep an archive already at a chosen destination intact.
-        match history_path(root) {
-            Ok(path) if path.exists() => {
-                editor.status =
-                    "Chat history not moved: the destination already has an archive.".into();
-                return;
+        for (chat, modeling) in [(&mut editor.scene_chat, false), (&mut editor.model_chat, true)] {
+            match scoped_history_path(root, modeling) {
+                Ok(path) if path.exists() => {
+                    editor.status =
+                        "Chat history not moved: the destination already has an archive.".into();
+                    continue;
+                }
+                Err(error) => {
+                    editor.status = error;
+                    continue;
+                }
+                _ => {}
             }
-            Err(error) => {
-                editor.status = error;
-                return;
+            chat.chat_history.root = Some(root.into());
+            chat.chat_history.revision = chat.chat_history.revision.wrapping_add(1);
+            if let Err(error) = chat.chat_history.save_scoped(modeling) {
+                editor.status = format!("Could not save chat history: {error}");
             }
-            _ => {}
         }
-        editor.chat_history.root = Some(root.into());
-        persist(editor);
     }
 }
 
@@ -291,7 +346,9 @@ pub(super) enum TabAction {
 }
 
 pub(super) fn tab_action(editor: &mut Editor, action: TabAction) {
-    let history = &mut editor.chat_history;
+    let modeling = editor.modeling.open;
+    let chat = editor.chat_mut();
+    let history = &mut chat.chat_history;
     let previous = history.active_id();
     match action {
         TabAction::New => history.create(),
@@ -309,24 +366,27 @@ pub(super) fn tab_action(editor: &mut Editor, action: TabAction) {
         TabAction::History | TabAction::Search => {
             history.picker = matches!(action, TabAction::Search) || !history.picker;
             history.revision = history.revision.wrapping_add(1);
-            editor.chat_focus = false;
+            chat.chat_focus = false;
             return;
         }
         _ => return,
     }
     let next = history.active_id();
     if previous != next {
-        history.item_mut(previous).draft = std::mem::take(&mut editor.command);
-        editor.command = std::mem::take(&mut history.item_mut(next).draft);
-        history.item_mut(previous).draft_references = std::mem::take(&mut editor.references);
-        editor.references = std::mem::take(&mut history.item_mut(next).draft_references);
-        editor.hunyuan_reference_index = 0;
-        editor.reference_job = None;
-        editor.reference_error = None;
-        editor.chat_focus = false;
-        editor.chat_epoch = editor.chat_epoch.wrapping_add(1);
+        history.item_mut(previous).draft = std::mem::take(&mut chat.command);
+        chat.command = std::mem::take(&mut history.item_mut(next).draft);
+        history.item_mut(previous).draft_references = std::mem::take(&mut chat.references);
+        chat.references = std::mem::take(&mut history.item_mut(next).draft_references);
+        chat.reference_job = None;
+        chat.reference_error = None;
+        chat.chat_focus = false;
+        chat.chat_epoch = chat.chat_epoch.wrapping_add(1);
     }
-    persist(editor);
+    if modeling {
+        persist_model_chat(chat);
+    } else {
+        persist(editor);
+    }
 }
 
 pub(super) fn history_input(
@@ -336,7 +396,7 @@ pub(super) fn history_input(
     paste: Option<String>,
 ) -> bool {
     use bevy::input::keyboard::Key;
-    let history = &mut editor.chat_history;
+    let history = &mut editor.chat_mut().chat_history;
     if !history.picker {
         return false;
     }
@@ -373,7 +433,7 @@ pub(super) fn history_input(
 }
 
 pub(super) fn history_open(editor: &Editor) -> bool {
-    editor.chat_history.picker
+    editor.chat().chat_history.picker
 }
 
 #[derive(Resource)]
@@ -699,7 +759,7 @@ pub(super) struct TabBar;
 pub(super) struct Scrollback {
     follows_tail: bool,
     drag_anchor: Option<f32>,
-    chat_epoch: u64,
+    chat_epoch: (u64, bool),
 }
 
 impl Scrollback {
@@ -740,12 +800,6 @@ pub(super) struct ReferenceReadout;
 pub(super) struct ClearReferenceButton;
 
 #[derive(Component)]
-pub(super) struct HunyuanReferenceReadout;
-
-#[derive(Component)]
-pub(super) struct NextHunyuanReferenceButton;
-
-#[derive(Component)]
 pub(super) struct StatusFooter;
 
 const CHAT_INITIAL_HEIGHT: f32 = 320.0;
@@ -783,7 +837,7 @@ pub(super) fn resize_panel(
         .map(|n| (n.size().y - 24.0 / n.inverse_scale_factor()) * n.inverse_scale_factor())
         .unwrap_or(window.height());
     let current = state.0.unwrap_or(CHAT_INITIAL_HEIGHT);
-    let enabled = editor.chat_open && !settings.is_open() && window.focused;
+    let enabled = editor.chat().chat_open && !settings.is_open() && window.focused;
     let cursor = window.cursor_position();
     let hovered = enabled
         && cursor.is_some()
@@ -821,8 +875,42 @@ pub(super) fn resize_panel(
 #[derive(Component)]
 pub(super) struct ChatLauncher;
 
+#[derive(Component, PartialEq, Eq)]
+pub(super) enum Mount {
+    Scene,
+    Modeling,
+}
+
+#[derive(Component)]
+pub(super) struct OverlayRoot;
+
+#[derive(Component)]
+pub(super) struct ChatHeading;
+
+pub(super) fn move_overlay(
+    mut commands: Commands,
+    editor: Res<Editor>,
+    mounts: Query<(Entity, &Mount)>,
+    overlay: Single<(Entity, &ChildOf), With<OverlayRoot>>,
+    mut heading: Single<&mut Text, With<ChatHeading>>,
+) {
+    let (entity, parent) = *overlay;
+    let modeling = editor.modeling.open;
+    let mount = if modeling { Mount::Modeling } else { Mount::Scene };
+    if let Some((target, _)) = mounts.iter().find(|(_, candidate)| **candidate == mount) {
+        if parent.parent() != target {
+            commands.entity(entity).insert(ChildOf(target));
+        }
+    }
+    let title = if modeling { "MODELING CHAT" } else { "SCENE CHAT" };
+    if heading.0 != title {
+        heading.0 = title.into();
+    }
+}
+
 pub(super) fn build(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
     root.spawn((
+        OverlayRoot,
         Node {
             position_type: PositionType::Absolute,
             left: Val::ZERO,
@@ -922,7 +1010,7 @@ pub(super) fn dismiss_on_click_away(
     chat: Query<&RelativeCursorPosition, With<ChatOverlay>>,
     mut editor: ResMut<Editor>,
 ) {
-    if editor.chat_open
+    if editor.chat().chat_open
         && preferences.dismiss_chat_on_click_away
         && clicks.just_pressed(MouseButton::Left)
         && chat.single().is_ok_and(|cursor| !cursor.cursor_over())
@@ -933,8 +1021,8 @@ pub(super) fn dismiss_on_click_away(
 }
 
 pub(super) fn dismiss(editor: &mut Editor) {
-    editor.chat_open = false;
-    editor.chat_focus = false;
+    editor.chat_mut().chat_open = false;
+    editor.chat_mut().chat_focus = false;
 }
 
 pub(super) fn sync_visibility(
@@ -943,10 +1031,10 @@ pub(super) fn sync_visibility(
     mut launcher: Query<&mut Visibility, (With<ChatLauncher>, Without<ChatOverlay>)>,
 ) {
     for mut current in &mut chat {
-        current.set_if_neq(visibility(editor.chat_open));
+        current.set_if_neq(visibility(editor.chat().chat_open));
     }
     for mut current in &mut launcher {
-        current.set_if_neq(visibility(!editor.chat_open));
+        current.set_if_neq(visibility(!editor.chat().chat_open));
     }
 }
 
@@ -958,7 +1046,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
         RelativeCursorPosition::default(),
         visibility(open),
         FocusPolicy::Block,
-        BackgroundColor(style.raised().with_alpha(0.96)),
+        BackgroundColor(style.raised()),
         BorderColor::all(color(p.border)),
         Node {
             width: Val::Percent(100.0),
@@ -969,7 +1057,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
             row_gap: Val::Px(10.0),
             padding: UiRect::all(Val::Px(12.0)),
             border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(12.0)),
+            border_radius: BorderRadius::all(Val::Px(6.0)),
             overflow: Overflow::clip(),
             ..default()
         },
@@ -992,7 +1080,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                     })
                     .with_children(|title| {
                         title.spawn(style.label("MAGE", 14.0, p.primary));
-                        title.spawn(style.text("SCENE CHAT", 11.0, p.muted));
+                        title.spawn((ChatHeading, style.text("SCENE CHAT", 11.0, p.muted)));
                     });
                 heading
                     .spawn(Node {
@@ -1049,7 +1137,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                     Scrollback {
                         follows_tail: true,
                         drag_anchor: None,
-                        chat_epoch: 0,
+                        chat_epoch: (0, false),
                     },
                 ))
                 .with_children(|scroll| {
@@ -1181,18 +1269,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                     });
             });
         panel
-            .spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(Val::Px(7.0)),
-                    row_gap: Val::Px(6.0),
-                    border: UiRect::all(Val::Px(1.0)),
-                    border_radius: BorderRadius::all(Val::Px(8.0)),
-                    ..default()
-                },
-                BackgroundColor(color(p.bg).with_alpha(0.72)),
-                BorderColor::all(color(p.border)),
-            ))
+            .spawn(composer_frame(style))
             .with_children(|composer| {
                 composer.spawn(super::row()).with_children(|row| {
                     style.button(row, "↑", Action::AttachReferences, ButtonStyle::Secondary);
@@ -1201,17 +1278,7 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                         FocusPolicy::Block,
                         Action::Compose,
                         ButtonStyle::Composer,
-                        Node {
-                            flex_grow: 1.0,
-                            min_width: Val::ZERO,
-                            min_height: Val::Px(38.0),
-                            max_height: Val::Px(120.0),
-                            align_items: AlignItems::Center,
-                            overflow: Overflow::clip(),
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                            border_radius: BorderRadius::all(Val::Px(6.0)),
-                            ..default()
-                        },
+                        composer_input(),
                         BackgroundColor(color(p.prompt_bg)),
                     ))
                     .with_children(|field| {
@@ -1258,24 +1325,6 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
                             );
                         });
                 });
-                composer.spawn(super::row()).with_children(|row| {
-                    style.button(
-                        row,
-                        "Generate with Hunyuan",
-                        Action::GenerateHunyuan,
-                        ButtonStyle::Accent,
-                    );
-                    row.spawn((NextHunyuanReferenceButton, Node::default()))
-                        .with_children(|next| {
-                            style.button(
-                                next,
-                                "Use next image",
-                                Action::NextHunyuanReference,
-                                ButtonStyle::Secondary,
-                            );
-                        });
-                    row.spawn((style.text("", 11.0, p.muted), HunyuanReferenceReadout));
-                });
                 composer.spawn(style.text(
                     "Enter to send  ·  Shift+Enter for a new line",
                     11.0,
@@ -1285,61 +1334,58 @@ fn build_panel(root: &mut ChildSpawnerCommands, style: &Style, open: bool) {
     });
 }
 
+pub(super) fn composer_frame(style: &Style) -> (Node, BackgroundColor, BorderColor) {
+    (
+        Node {
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(Val::Px(8.0)),
+            row_gap: Val::Px(6.0),
+            border: UiRect::left(Val::Px(2.0)),
+            ..default()
+        },
+        BackgroundColor(color(style.palette.bg)),
+        BorderColor::all(color(style.palette.primary)),
+    )
+}
+
+pub(super) fn composer_input() -> Node {
+    Node {
+        flex_grow: 1.0,
+        min_width: Val::ZERO,
+        min_height: Val::Px(38.0),
+        max_height: Val::Px(120.0),
+        align_items: AlignItems::Center,
+        overflow: Overflow::clip(),
+        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+        ..default()
+    }
+}
+
 pub(super) fn sync_references(
     editor: Res<Editor>,
     mut readout: Query<&mut Text, With<ReferenceReadout>>,
-    mut hunyuan: Query<&mut Text, (With<HunyuanReferenceReadout>, Without<ReferenceReadout>)>,
     mut clear: Query<&mut Node, With<ClearReferenceButton>>,
-    mut next: Query<
-        &mut Node,
-        (
-            With<NextHunyuanReferenceButton>,
-            Without<ClearReferenceButton>,
-        ),
-    >,
 ) {
-    let names = reference_names(editor.references.iter().map(|image| image.name.as_str()));
-    let mut label = if editor.reference_job.is_some() {
+    let chat = editor.chat();
+    let names = reference_names(chat.references.iter().map(|image| image.name.as_str()));
+    let mut label = if chat.reference_job.is_some() {
         "Loading reference images…".to_owned()
     } else if names.is_empty() {
         "Drop reference images here or click ↑ to upload.".to_owned()
     } else {
         format!("{names} · Kept for follow-ups in this chat until cleared.")
     };
-    if let Some(error) = &editor.reference_error {
+    if let Some(error) = &chat.reference_error {
         label.push('\n');
         label.push_str(error);
-    }
-    if let Some(job) = &editor.hunyuan_job {
-        label.push('\n');
-        label.push_str(&job.stage);
     }
     for mut text in &mut readout {
         if text.0 != label {
             text.0.clone_from(&label);
         }
     }
-    let input = super::hunyuan_generate::selected_reference(&editor).map_or_else(
-        || "Attach an image · No chat model".to_owned(),
-        |image| format!("Using {} only · Adds to scene · No chat model", image.name),
-    );
-    for mut text in &mut hunyuan {
-        if text.0 != input {
-            text.0.clone_from(&input);
-        }
-    }
-    for mut node in &mut next {
-        let display = if editor.references.len() > 1 {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if node.display != display {
-            node.display = display;
-        }
-    }
     for mut node in &mut clear {
-        let display = if editor.references.is_empty() && editor.reference_job.is_none() {
+        let display = if chat.references.is_empty() && chat.reference_job.is_none() {
             Display::None
         } else {
             Display::Flex
@@ -1371,7 +1417,7 @@ fn reference_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 
 #[derive(Default)]
 pub(super) struct Rendered {
-    identity: Option<(Entity, u64)>,
+    identity: Option<(Entity, u64, bool)>,
     count: usize,
     reply: Option<Entity>,
     reply_visible: bool,
@@ -1396,7 +1442,7 @@ pub(super) fn refresh_tabs(
     bar: Single<Entity, With<TabBar>>,
     mut previous: Local<Option<(Entity, TabReadout)>>,
 ) {
-    let history = &editor.chat_history;
+    let history = &editor.chat().chat_history;
     if !editor.is_changed() && previous.as_ref().is_some_and(|(entity, _)| *entity == *bar) {
         return;
     }
@@ -1498,9 +1544,10 @@ pub(super) fn animate_activity(
     mut footer: Single<&mut Node, (With<StatusFooter>, Without<ActivityIndicator>)>,
     mut dots: Query<(&ActivityDot, &mut BackgroundColor)>,
 ) {
-    let active = editor.hunyuan_job.is_some()
-        || editor.author_job.is_some()
+    let active = (!editor.modeling.open && editor.author_job.is_some())
+        || (editor.modeling.open && super::modeling::chat_running(&editor))
         || editor
+            .chat()
             .chat_history
             .turns()
             .last()
@@ -1537,7 +1584,7 @@ pub(super) fn refresh(
     mut review: Single<&mut Node, With<Review>>,
     mut rendered: Local<Rendered>,
 ) {
-    let display = if editor.has_visible_proposal() {
+    let display = if !editor.modeling.open && editor.has_visible_proposal() {
         Display::Flex
     } else {
         Display::None
@@ -1545,7 +1592,7 @@ pub(super) fn refresh(
     if review.display != display {
         review.display = display;
     }
-    let identity = Some((*transcript, editor.chat_epoch));
+    let identity = Some((*transcript, editor.chat().chat_epoch, editor.modeling.open));
     if rendered.identity != identity {
         commands.entity(*transcript).despawn_children();
         *rendered = Rendered {
@@ -1553,7 +1600,7 @@ pub(super) fn refresh(
             ..default()
         };
     }
-    let turns = editor.chat_history.turns();
+    let turns = editor.chat().chat_history.turns();
     for (index, turn) in turns
         .iter()
         .enumerate()
@@ -1844,12 +1891,13 @@ pub(super) fn scroll(
     editor: Res<Editor>,
 ) {
     let (position, viewport, cursor, state) = &mut *scrollback;
-    if state.chat_epoch != editor.chat_epoch {
+    let epoch = (editor.chat().chat_epoch, editor.modeling.open);
+    if state.chat_epoch != epoch {
         **position = default();
         state.jump(position, true);
-        state.chat_epoch = editor.chat_epoch;
+        state.chat_epoch = epoch;
     }
-    if !editor.chat_open {
+    if !editor.chat().chat_open {
         wheel.clear();
         state.drag_anchor = None;
         return;
@@ -1964,8 +2012,8 @@ mod tests {
 
     fn with_turn(turn: author::Turn) -> Editor {
         let mut editor = Editor::default();
-        let active = editor.chat_history.active_id();
-        editor.chat_history.turns_mut(active).push(turn);
+        let active = editor.scene_chat.chat_history.active_id();
+        editor.scene_chat.chat_history.turns_mut(active).push(turn);
         editor
     }
 
@@ -2064,8 +2112,8 @@ mod tests {
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(160));
         let mut editor = world.resource_mut::<Editor>();
-        let active = editor.chat_history.active_id();
-        editor.chat_history.turns_mut(active)[0].reply = "Hi there!".into();
+        let active = editor.scene_chat.chat_history.active_id();
+        editor.scene_chat.chat_history.turns_mut(active)[0].reply = "Hi there!".into();
 
         app.update();
         let world = app.world_mut();
@@ -2073,6 +2121,7 @@ mod tests {
         assert_ne!(*world.get::<BackgroundColor>(dot).unwrap(), bright);
         world
             .resource_mut::<Editor>()
+            .scene_chat
             .chat_history
             .turns_mut(active)[0]
             .streaming = false;

@@ -34,6 +34,7 @@ pub(super) fn build(parent: &mut ChildSpawnerCommands, style: &chat::Style) {
     node.padding = UiRect::all(Val::Px(14.0));
     parent
         .spawn((Dock, node, background, BorderColor::all(style.raised())))
+        .insert(super::DockSide::Tree)
         .with_children(|dock| {
             dock.spawn(Node {
                 justify_content: JustifyContent::SpaceBetween,
@@ -122,7 +123,7 @@ pub(super) fn select(
         for (interaction, row) in &buttons {
             if *interaction == Interaction::Pressed {
                 editor.selected = Some(row.0.clone());
-                editor.chat_focus = false;
+                editor.chat_mut().chat_focus = false;
             }
         }
     }

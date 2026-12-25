@@ -17,6 +17,7 @@ use arcana_studio::input::{InputEvent, InputRouter};
 use bevy::camera::Viewport;
 use bevy::window::PrimaryWindow;
 
+use super::viewport_navigation::{self as navigation, Command, Modifiers, Navigation};
 use super::*;
 use bevy::{ecs::system::SystemParam, ui::RelativeCursorPosition};
 
@@ -79,6 +80,7 @@ pub(super) fn setup(
     session: Res<StudioSession>,
     mut camera: ResMut<SceneCamera>,
     style: Res<chat::Style>,
+    mut nav: ResMut<Navigation>,
 ) {
     let (base, selected, _) = style.scene_colors();
     let mesh = meshes.add(Cuboid::from_size(Vec3::ONE));
@@ -104,6 +106,15 @@ pub(super) fn setup(
         revision: None,
         selected: None,
     });
+    let (min, max) = scene_bounds(&session).unwrap_or_default();
+    let center = (min + max) * 0.5;
+    let distance = ((max - min).length() * 0.5).max(2.0) * 3.0;
+    let offset = Vec3::new(0.8, 0.65, 1.0).normalize() * distance;
+    camera.frame_at((center + offset).to_array(), center.to_array());
+    nav.set_frame(camera.pose(), center);
+}
+
+fn scene_bounds(session: &StudioSession) -> Option<(Vec3, Vec3)> {
     let mut bounds: Option<(Vec3, Vec3)> = None;
     for entity in session
         .scene()
@@ -116,8 +127,7 @@ pub(super) fn setup(
         let (low, high) = (pose.translation - half, pose.translation + half);
         bounds = Some(bounds.map_or((low, high), |(min, max)| (min.min(low), max.max(high))));
     }
-    let (min, max) = bounds.unwrap_or_default();
-    frame(&mut camera, (min + max) * 0.5, (max - min).length() * 0.5);
+    bounds
 }
 
 pub(super) fn resize(
@@ -137,14 +147,7 @@ pub(super) fn resize(
     let physical = |logical: f32| (logical * window.scale_factor()).round() as u32;
     let top = physical(TITLE_HEIGHT);
     for (mut camera, modeling) in &mut cameras {
-        let (left, right) = if modeling {
-            (
-                modeling::RAIL_WIDTH,
-                layout.inspector_width(window.width()) + DIVIDER_WIDTH,
-            )
-        } else {
-            (layout.left_width(), layout.right_width(window.width()))
-        };
+        let (left, right) = layout.widths(window.width(), modeling).viewport_edges();
         let left = physical(left);
         let size = UVec2::new(
             width.saturating_sub(left).saturating_sub(physical(right)),
@@ -176,8 +179,9 @@ pub(super) fn in_viewport(window: &Window, layout: &DockLayout) -> Option<Vec2> 
 }
 
 fn viewport_contains(point: Vec2, window: &Window, layout: &DockLayout) -> bool {
-    point.x >= layout.left_width()
-        && point.x < window.width() - layout.right_width(window.width())
+    let (left, right) = layout.widths(window.width(), false).viewport_edges();
+    point.x >= left
+        && point.x < window.width() - right
         && point.y >= TITLE_HEIGHT
         && point.y < window.height()
 }
@@ -186,7 +190,7 @@ pub(super) fn route_focus(
     windows: Query<&Window, With<PrimaryWindow>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut mouse: WalkingCameraMouse,
-    editor: Res<Editor>,
+    mut editor: ResMut<Editor>,
     session: Res<StudioSession>,
     settings: Res<super::settings::SettingsView>,
     file_menu: Res<super::project_lifecycle::FileMenu>,
@@ -196,6 +200,13 @@ pub(super) fn route_focus(
     overlays: PointerOverlays,
     mut router: ResMut<InputRouter>,
     mut camera_input: ResMut<SceneCameraInput>,
+    mut camera: ResMut<SceneCamera>,
+    mut nav: ResMut<Navigation>,
+    (buttons, scroll, mut keyboard): (
+        Res<ButtonInput<MouseButton>>,
+        Res<bevy::input::mouse::AccumulatedMouseScroll>,
+        MessageReader<KeyboardInput>,
+    ),
 ) {
     let input = &prefs.input;
     camera_input.set_if_neq(SceneCameraInput {
@@ -210,42 +221,105 @@ pub(super) fn route_focus(
     }
 
     let window = windows.single().ok();
+    let modifiers = Modifiers::read(&keys);
     let pointer_enabled = !editor.modeling.open
         && !settings.is_open()
         && !file_menu.active()
         && layout.drag.is_none()
         && window.is_some_and(|window| window.focused);
-    let enabled = pointer_enabled && !editor.chat_focus;
+    let enabled = pointer_enabled && !editor.chat().chat_focus;
     let was_walking = live.is_walking();
     if enabled && live.has_scene() {
         if keys.just_pressed(input.restart) {
             live.request_restart();
-        } else if keys.just_pressed(input.switch_camera) {
+        } else if keys.just_pressed(input.switch_camera)
+            && modifiers.live_camera_switch(prefs.navigation, input.switch_camera, was_walking)
+        {
             live.toggle_camera();
         }
     }
     let walking = live.is_walking();
     let over_ui = overlays.mouse_over();
+    let on_scene =
+        |point| !over_ui && window.is_some_and(|window| viewport_contains(point, window, &layout));
+    let edit_enabled = pointer_enabled && !walking && walking == was_walking;
+    let (viewport_height, hovering) = window.map_or((1.0, false), |window| {
+        (
+            window.height() - TITLE_HEIGHT,
+            window.cursor_position().is_some_and(on_scene),
+        )
+    });
+    nav.update_drag(
+        edit_enabled,
+        hovering,
+        prefs.navigation,
+        &buttons,
+        modifiers,
+    );
+    let drag = nav.drag;
+    if drag.is_some() {
+        editor.chat_mut().chat_focus = false;
+    }
     let pointer = mouse.sample(
-        pointer_enabled && walking == was_walking,
-        input.orbit,
+        (walking && pointer_enabled && walking == was_walking) || edit_enabled,
+        if walking {
+            input.orbit
+        } else {
+            drag.map_or(MouseButton::Other(255), |(button, _)| button)
+        },
         prefs.capture_mouse,
         walking && prefs.wheel_zoom,
-        |point| !over_ui && window.is_some_and(|window| viewport_contains(point, window, &layout)),
+        on_scene,
     );
-    router.apply(InputEvent::FocusChanged {
-        focused: !walking && pointer.active,
-    });
+    router.apply(InputEvent::FocusChanged { focused: false });
     router.apply(InputEvent::ChatFocusChanged {
-        focused: editor.chat_focus,
+        focused: editor.chat().chat_focus,
     });
     if walking {
         live.set_pointer(pointer);
-    } else {
-        router.apply(InputEvent::MouseLook {
-            dx: pointer.look.x,
-            dy: pointer.look.y,
-        });
+    } else if edit_enabled {
+        let mut pose = camera.pose();
+        let (pan, wheel) = if hovering {
+            navigation::wheel_binding(prefs.navigation, modifiers, scroll.unit, scroll.delta)
+        } else {
+            (None, 0.0)
+        };
+        nav.move_pointer(
+            &mut pose,
+            drag.map(|(_, drag)| drag),
+            pointer.look,
+            wheel,
+            viewport_height,
+        );
+        if let Some(pan) = pan {
+            nav.apply(&mut pose, pan);
+        }
+        if pose != camera.pose() {
+            camera.set_free_pose(pose);
+        }
+    }
+    for event in keyboard.read() {
+        if !edit_enabled || editor.chat().chat_focus || !hovering || !event.state.is_pressed() {
+            continue;
+        }
+        let Some(command) = navigation::key_binding(prefs.navigation, event.key_code, modifiers)
+        else {
+            continue;
+        };
+        if event.repeat && !command.repeats() {
+            continue;
+        }
+        match command {
+            Command::FrameSelected => editor.camera_request = Some(CameraRequest::Frame),
+            Command::FrameAll => editor.camera_request = Some(CameraRequest::FrameAll),
+            _ => {
+                let mut pose = camera.pose();
+                nav.apply(&mut pose, command);
+                if pose != camera.pose() {
+                    camera.set_free_pose(pose);
+                }
+            }
+        }
     }
 }
 
@@ -256,7 +330,7 @@ pub(super) fn pick(
     mut editor: ResMut<Editor>,
     session: Res<StudioSession>,
     settings: Res<super::settings::SettingsView>,
-    prefs: Res<super::preferences::InteractionPreferences>,
+    nav: Res<Navigation>,
     layout: Res<DockLayout>,
     live: Res<live::LiveWalk>,
     overlays: PointerOverlays,
@@ -267,7 +341,8 @@ pub(super) fn pick(
         || layout.drag.is_some()
         || overlays.mouse_over()
         || !mouse.just_pressed(MouseButton::Left)
-        || mouse.pressed(prefs.input.orbit)
+        || nav.consumed_left
+        || nav.drag.is_some()
     {
         return;
     }
@@ -283,7 +358,7 @@ pub(super) fn pick(
     let Ok(ray) = camera.viewport_to_world(transform, cursor - rect.min) else {
         return;
     };
-    editor.chat_focus = false;
+    editor.chat_mut().chat_focus = false;
     editor.selected = session
         .scene()
         .into_iter()
@@ -561,9 +636,15 @@ pub(super) fn camera_requests(
     markers: Res<Markers>,
     mut live: ResMut<live::LiveWalk>,
     terrain: Res<terrain_tools::TerrainRender>,
+    mut nav: ResMut<Navigation>,
 ) {
     let Some(request) = editor.camera_request.take() else {
         return;
+    };
+    let mut frame = |camera: &mut SceneCamera, center, radius: f32| {
+        let mut pose = camera.pose();
+        nav.frame(&mut pose, center, radius.max(2.0) * 3.0);
+        camera.set_free_pose(pose);
     };
     match request {
         CameraRequest::Frame => {
@@ -579,6 +660,19 @@ pub(super) fn camera_requests(
             } else if let Some((center, radius)) = terrain.bounds() {
                 live.enter_edit_camera();
                 frame(&mut camera, center, radius);
+                targeting.release();
+            }
+        }
+        CameraRequest::FrameAll => {
+            let mut bounds = scene_bounds(&session);
+            if let Some((center, radius)) = terrain.bounds() {
+                let (min, max) = (center - Vec3::splat(radius), center + Vec3::splat(radius));
+                bounds = Some(bounds.map_or((min, max), |(a, b)| (a.min(min), b.max(max))));
+            }
+            if let Some((min, max)) = bounds {
+                live.enter_edit_camera();
+                let center = (min + max) * 0.5;
+                frame(&mut camera, center, (max - min).length() * 0.5);
                 targeting.release();
             }
         }
@@ -625,12 +719,6 @@ pub(super) fn camera_requests(
             }
         }
     }
-}
-
-fn frame(camera: &mut SceneCamera, center: Vec3, radius: f32) {
-    let distance = radius.max(2.0) * 3.0;
-    let offset = Vec3::new(0.8, 0.65, 1.0).normalize() * distance;
-    camera.frame_at((center + offset).to_array(), center.to_array());
 }
 
 pub(super) fn preview_edits(mut gizmos: Gizmos, session: Res<StudioSession>, editor: Res<Editor>) {
@@ -745,6 +833,72 @@ mod tests {
     use super::*;
     use arcana_project::Component as SceneComponent;
     use serde_json::json;
+
+    #[test]
+    fn scene_picking_excludes_resized_panels_and_their_dividers() {
+        let window = Window {
+            resolution: (1400, 900).into(),
+            ..default()
+        };
+        let mut layout = DockLayout {
+            scene_tree_open: true,
+            inspector_open: true,
+            ..default()
+        };
+        for side in [DockSide::Rail, DockSide::Tree, DockSide::Inspector] {
+            let sizes = layout.widths(window.width(), false);
+            let width = sizes.width(side);
+            layout.drag = Some((side, 500.0, width));
+            layout.resize(532.0, &sizes);
+            let delta = if side == DockSide::Inspector {
+                -32.0
+            } else {
+                32.0
+            };
+            assert_eq!(
+                layout.widths(window.width(), false).width(side),
+                width + delta
+            );
+        }
+        layout.drag = None;
+        let left = layout.rail + layout.tree + 2.0 * DIVIDER_WIDTH;
+        let right = window.width() - layout.inspector - DIVIDER_WIDTH;
+        let hit = |x| viewport_contains(Vec2::new(x, 200.0), &window, &layout);
+        assert!(!hit(left - 1.0));
+        assert!(hit(left));
+        assert!(hit(right - 1.0));
+        assert!(!hit(right));
+    }
+
+    #[test]
+    fn model_docks_ignore_scene_visibility_and_preserve_viewport_when_dragged() {
+        let mut layout = DockLayout {
+            scene_tree_open: true,
+            inspector_open: false,
+            ..default()
+        };
+        let window = 1200.0;
+        assert_eq!(layout.widths(window, false).viewport_edges().1, 0.0);
+        let model = layout.widths(window, true);
+        assert_eq!(
+            model.viewport_edges(),
+            (
+                layout.rail + DIVIDER_WIDTH,
+                layout.inspector + DIVIDER_WIDTH
+            )
+        );
+        layout.drag = Some((DockSide::Rail, 0.0, model.rail));
+        layout.resize(50.0, &model);
+        let model = layout.widths(window, true);
+        assert_eq!(model.rail, modeling::RAIL_WIDTH + 50.0);
+        layout.drag = Some((DockSide::ModelInspector, 900.0, layout.inspector));
+        layout.resize(-500.0, &model);
+        for width in [window, 700.0, 320.0] {
+            let (left, right) = layout.widths(width, true).viewport_edges();
+            assert_eq!(width - left - right, 220.0);
+        }
+        assert_eq!(layout.widths(window, true).rail, model.rail);
+    }
 
     #[test]
     fn box_mesh_uses_its_authored_pose_for_rendering_picking_and_framing() {

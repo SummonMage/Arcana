@@ -1,4 +1,7 @@
-use super::{chat, composer, live, save_scene, settings, Action, Editor, StudioSession};
+use super::{
+    chat, composer, live, recent_projects::RecentProjects, save_scene, settings, Action, Editor,
+    StudioSession,
+};
 use arcana_project::{Scene, MAIN_SCENE, PROJECT_MANIFEST};
 use bevy::{
     input::keyboard::{Key, KeyCode, KeyboardInput},
@@ -12,7 +15,9 @@ pub(super) enum Command {
     Menu,
     New,
     Open,
+    OpenRecent(usize),
     Save,
+    Browse,
     Close,
     Confirm,
     Discard,
@@ -64,6 +69,21 @@ pub(crate) fn untitled() -> StudioSession {
     StudioSession::from_scene(&scene).expect("the starter scene is valid")
 }
 
+pub(super) fn startup_session(
+    session: StudioSession,
+    recent: &mut RecentProjects,
+) -> StudioSession {
+    if let Some(root) = session.project_root() {
+        recent.remember(root);
+    } else if let Some(root) = recent.roots().first() {
+        match StudioSession::from_project(root) {
+            Ok(restored) => return restored,
+            Err(error) => eprintln!("studio: could not reopen {}: {error}", root.display()),
+        }
+    }
+    session
+}
+
 fn path_input(value: &str) -> Result<PathBuf, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -109,6 +129,7 @@ pub(super) fn update(
     mut modifiers: Local<[bool; 2]>,
     mut clipboard: Local<composer::Clipboard>,
     mut menu: ResMut<FileMenu>,
+    mut recent: ResMut<RecentProjects>,
     mut editor: ResMut<Editor>,
     mut session: ResMut<StudioSession>,
     mut walking: ResMut<live::LiveWalk>,
@@ -166,13 +187,43 @@ pub(super) fn update(
     }
 
     for request in requests {
+        let request = match request {
+            Command::Save if session.project_root().is_none() => {
+                let after = match menu.screen {
+                    Screen::Unsaved(after) => Some(after),
+                    _ => None,
+                };
+                editor.chat_mut().chat_focus = false;
+                menu.set(Screen::Path(Command::Save, after));
+                Command::Browse
+            }
+            _ => request,
+        };
+        let (request, selected_folder) = if request == Command::Browse {
+            let title = match menu.screen {
+                Screen::Path(Command::Save, _) => "Choose a folder for the project",
+                Screen::Path(Command::Open, _) => "Choose a project folder",
+                _ => continue,
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            {
+                let Some(folder) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+                    continue;
+                };
+                (Command::Confirm, Some(folder))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+            continue;
+        } else {
+            (request, None)
+        };
         let proceed = match request {
             Command::Menu if menu.active() => {
                 menu.set(Screen::Hidden);
                 None
             }
             Command::Menu => {
-                editor.chat_focus = false;
+                editor.chat_mut().chat_focus = false;
                 menu.set(Screen::Menu);
                 None
             }
@@ -181,7 +232,7 @@ pub(super) fn update(
                 None
             }
             Command::New | Command::Open | Command::Close if dirty(&editor, &session) => {
-                editor.chat_focus = false;
+                editor.chat_mut().chat_focus = false;
                 menu.set(Screen::Unsaved(request));
                 None
             }
@@ -190,38 +241,37 @@ pub(super) fn update(
                     Screen::Unsaved(after) => Some(after),
                     _ => None,
                 };
-                if session.project_root().is_none() {
-                    editor.chat_focus = false;
-                    menu.set(Screen::Path(Command::Save, after));
-                    None
-                } else {
-                    match save_scene(&mut editor, &mut session) {
-                        Ok(()) => {
-                            menu.set(Screen::Hidden);
-                            editor.status = "Saved project scene".into();
-                            after
-                        }
-                        Err(error) => {
-                            editor.status = error.clone();
-                            menu.set(Screen::Menu);
-                            menu.error = error;
-                            None
-                        }
+                match save_scene(&mut editor, &mut session) {
+                    Ok(()) => {
+                        menu.set(Screen::Hidden);
+                        editor.status = "Saved project scene".into();
+                        after
+                    }
+                    Err(error) => {
+                        editor.status = error.clone();
+                        menu.set(Screen::Menu);
+                        menu.error = error;
+                        None
                     }
                 }
             }
-            Command::Confirm => match menu.screen {
-                Screen::Path(Command::Save, after) => {
-                    match path_input(menu.path.text()).and_then(|path| {
+            Command::Confirm | Command::OpenRecent(_) => match menu.screen {
+                Screen::Path(Command::Save, after) if request == Command::Confirm => {
+                    let path = selected_folder.map_or_else(|| path_input(menu.path.text()), Ok);
+                    match path.and_then(|path| {
                         session
                             .save_new_project(&path)
                             .map_err(|error| error.to_string())
                     }) {
                         Ok(()) => {
+                            if let Some(root) = session.project_root() {
+                                recent.remember(root);
+                            }
                             editor.saved_content = session.scene().cloned();
                             editor.saved_race = session.race().cloned();
                             editor.status = "Saved new project".into();
                             chat::adopt_project(&mut editor, &session);
+                            editor.modeling.adopt_project(&session);
                             menu.set(Screen::Hidden);
                             after
                         }
@@ -232,11 +282,23 @@ pub(super) fn update(
                     }
                 }
                 Screen::Path(Command::Open, _) => {
-                    match path_input(menu.path.text()).and_then(|path| {
+                    let path = match request {
+                        Command::OpenRecent(index) => {
+                            let Some(root) = recent.roots().get(index) else {
+                                continue;
+                            };
+                            Ok(root.clone())
+                        }
+                        _ => selected_folder.map_or_else(|| path_input(menu.path.text()), Ok),
+                    };
+                    match path.and_then(|path| {
                         StudioSession::from_project(open_path(&path))
                             .map_err(|error| error.to_string())
                     }) {
                         Ok(next) => {
+                            if let Some(root) = next.project_root() {
+                                recent.remember(root);
+                            }
                             replace(
                                 next,
                                 &mut editor,
@@ -270,7 +332,7 @@ pub(super) fn update(
                 menu.set(Screen::Hidden);
             }
             Some(Command::Open) => {
-                editor.chat_focus = false;
+                editor.chat_mut().chat_focus = false;
                 menu.set(Screen::Path(Command::Open, None));
             }
             Some(Command::Close) => {
@@ -304,6 +366,7 @@ fn replace(
 pub(super) fn render(
     mut commands: Commands,
     menu: Res<FileMenu>,
+    recent: Res<RecentProjects>,
     style: Res<chat::Style>,
     overlays: Query<Entity, With<Overlay>>,
     mut input: Query<&mut Text, (With<InputLabel>, Without<ErrorLabel>)>,
@@ -334,7 +397,7 @@ pub(super) fn render(
         return;
     }
     use chat::ButtonStyle::Secondary;
-    let button = |parent: &mut ChildSpawnerCommands, label, action| {
+    let button = |parent: &mut ChildSpawnerCommands, label: &str, action| {
         style.button(parent, label, Action::File(action), Secondary);
     };
     commands
@@ -348,11 +411,20 @@ pub(super) fn render(
                 height: Val::Percent(100.0),
                 padding: UiRect {
                     top: Val::Px(super::TITLE_HEIGHT + 8.0),
-                    left: Val::Px(8.0),
+                    left: if menu.screen == Screen::Menu {
+                        Val::ZERO
+                    } else {
+                        Val::Px(8.0)
+                    },
+                    right: if menu.screen == Screen::Menu {
+                        Val::Px(10.0)
+                    } else {
+                        Val::ZERO
+                    },
                     ..default()
                 },
                 justify_content: if menu.screen == Screen::Menu {
-                    JustifyContent::Start
+                    JustifyContent::End
                 } else {
                     JustifyContent::Center
                 },
@@ -403,6 +475,16 @@ pub(super) fn render(
                                 "Save Project"
                             };
                             panel.spawn(style.heading(label, 19.0));
+                            if action == Command::Open && !recent.roots().is_empty() {
+                                panel.spawn(style.heading("Recent Projects", 15.0));
+                                for (index, root) in recent.roots().iter().enumerate() {
+                                    button(
+                                        panel,
+                                        &root.to_string_lossy(),
+                                        Command::OpenRecent(index),
+                                    );
+                                }
+                            }
                             panel.spawn(style.quiet(
                         &if action == Command::Open {
                             format!("Project folder or {PROJECT_MANIFEST}")
@@ -434,6 +516,12 @@ pub(super) fn render(
                                     ));
                                 });
                             button(panel, label, Command::Confirm);
+                            #[cfg(any(
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "windows"
+                            ))]
+                            button(panel, "Choose Folder…", Command::Browse);
                         }
                         Screen::Hidden => {}
                     }
@@ -451,12 +539,49 @@ mod tests {
     fn untitled_saves_and_reopens_without_overwriting_an_existing_project() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().join("new-project");
+        std::fs::create_dir(&root).unwrap();
         let mut session = untitled();
         assert!(session.project_root().is_none());
         session.save_new_project(&root).unwrap();
+        assert!(root.join(MAIN_SCENE).is_file());
+        session.save().unwrap();
         let next = StudioSession::from_project(open_path(&root.join(PROJECT_MANIFEST))).unwrap();
         assert_eq!(session.scene(), next.scene());
         assert_eq!(session.project_root(), next.project_root());
         assert!(untitled().save_new_project(&root).is_err());
+    }
+
+    #[test]
+    fn startup_resumes_last_project_but_prefers_an_explicit_project() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("config/recent-projects.json");
+        let mut recent = RecentProjects::read(Some(config.clone()));
+        assert!(startup_session(untitled(), &mut recent)
+            .project_root()
+            .is_none());
+
+        let first = folder.path().join("first");
+        let second = folder.path().join("second");
+        for root in [&first, &second] {
+            std::fs::create_dir(root).unwrap();
+            untitled().save_new_project(root).unwrap();
+        }
+        recent.remember(&first);
+        let restored = startup_session(untitled(), &mut RecentProjects::read(Some(config.clone())));
+        assert_eq!(restored.project_root(), Some(first.as_path()));
+
+        let explicit = StudioSession::from_project(&second).unwrap();
+        let preferred = startup_session(explicit, &mut recent);
+        assert_eq!(preferred.project_root(), Some(second.as_path()));
+        let mut recent = RecentProjects::read(Some(config));
+        assert_eq!(
+            recent.roots().first(),
+            Some(&second.canonicalize().unwrap())
+        );
+
+        std::fs::remove_file(second.join(PROJECT_MANIFEST)).unwrap();
+        assert!(startup_session(untitled(), &mut recent)
+            .project_root()
+            .is_none());
     }
 }
