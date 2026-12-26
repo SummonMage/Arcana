@@ -192,9 +192,9 @@ fn press(window: &str, key: &str) {
     };
     xdo(&["windowfocus", "--sync", window]);
     sleep(Duration::from_millis(250));
-    xdo(&["keydown", "--window", window, key]);
-    sleep(Duration::from_secs(1));
-    xdo(&["keyup", "--window", window, key]);
+    // Send one edge, not a one-second hold that can auto-repeat and overwrite
+    // the next checkpoint while software rendering is still catching up.
+    xdo(&["key", "--delay", "80", "--window", window, key]);
     sleep(Duration::from_millis(250));
 }
 
@@ -285,7 +285,19 @@ fn relaunch_exported_walk() {
         let (_player, window, clock) = launch(&path, Some(&slot));
         assert_eq!(save(&window, &slot), initial, "{name} spawn");
         fs::write(&slot, &bytes).unwrap();
+        // This isolated file has just one reader until we request F5. Reset
+        // atime so even relatime mounts report the actual F9 read. Do not
+        // overwrite the checkpoint until the player has consumed it.
+        let checkpoint_file = fs::File::open(&slot).unwrap();
+        let times = fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH);
+        checkpoint_file.set_times(times).unwrap();
         press(&window, "F9");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while checkpoint_file.metadata().unwrap().atime() == 0 {
+            assert!(Instant::now() < deadline, "{name} F9 did not read {slot:?}");
+            sleep(Duration::from_millis(50));
+        }
+        assert_eq!(checkpoint_file.metadata().unwrap().ino(), fs::metadata(&slot).unwrap().ino());
         assert_eq!(save(&window, &slot), checkpoint, "{name} F9");
         let resumed = walk(&window, &clock, "d", 1, &slot);
         assert_eq!(resumed, continued, "{name} continued movement");
