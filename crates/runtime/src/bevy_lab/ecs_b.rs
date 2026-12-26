@@ -47,19 +47,26 @@ fn relationships() -> String {
     let mut world = World::new();
     let a = world.spawn_empty().id();
     let b = world.spawn_empty().id();
-    let scout = world.spawn((Drone, Tracks(a))).id();
-    world.spawn((Drone, Tracks(a)));
-    let before = world.get::<TrackedBy>(a).unwrap().0.len();
+    let scout = world.spawn((Drone, Name::new("Scout"), Tracks(a))).id();
+    let guard = world.spawn((Drone, Name::new("Guard"), Tracks(a))).id();
+    let followers = |world: &World, target| {
+        world
+            .get::<TrackedBy>(target)
+            .unwrap()
+            .0
+            .iter()
+            .map(|&id| world.get::<Name>(id).unwrap().as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let before = followers(&world, a);
     world.entity_mut(scout).insert(Tracks(b));
-    let left = &world.get::<TrackedBy>(a).unwrap().0;
-    let right = &world.get::<TrackedBy>(b).unwrap().0;
-    assert_eq!(before, 2);
-    assert!(!left.contains(&scout));
-    assert_eq!(right.as_slice(), &[scout]);
+    assert_eq!(world.get::<TrackedBy>(a).unwrap().0, [guard]);
+    assert_eq!(world.get::<TrackedBy>(b).unwrap().0, [scout]);
     format!(
-        "Drones tracking A: {before} → {}; B: {}",
-        left.len(),
-        right.len()
+        "Before: A ← {before}\nAfter: A ← {}; B ← {}",
+        followers(&world, a),
+        followers(&world, b)
     )
 }
 
@@ -148,91 +155,106 @@ fn error_handling() -> String {
 
 fn startup_system() -> String {
     #[derive(Resource, Default)]
-    struct Frames {
-        startup: usize,
-        update: usize,
-    }
+    struct Frames(Vec<&'static str>);
 
     let mut app = App::new();
     app.init_resource::<Frames>()
-        .add_systems(Startup, |mut f: ResMut<Frames>| f.startup += 1)
-        .add_systems(Update, |mut f: ResMut<Frames>| f.update += 1);
+        .add_systems(Startup, |mut f: ResMut<Frames>| f.0.push("Startup"))
+        .add_systems(Update, |mut f: ResMut<Frames>| f.0.push("Update"));
     for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
         schedule.set_executor(SingleThreadedExecutor::new());
     }
     for _ in 0..3 {
         app.update();
     }
-    let f = app.world().resource::<Frames>();
-    assert_eq!((f.startup, f.update), (1, 3));
-    format!("Startup: {} run; Update: {} runs", f.startup, f.update)
+    app.world().resource::<Frames>().0.join(" → ")
 }
 
-#[derive(Component)]
-struct Signal(u32);
-
 fn system_piping() -> String {
-    fn sample(values: Query<&Signal>) -> u32 {
-        values.iter().map(|value| value.0).sum()
+    use std::num::ParseIntError;
+
+    #[derive(Resource)]
+    struct InputText(String);
+    fn parse(input: Res<InputText>) -> Result<usize, ParseIntError> {
+        input.0.parse()
     }
-    fn amplify(In(total): In<u32>) -> (u32, u32) {
-        (total, total * 3)
+    fn handle(In(result): In<Result<usize, ParseIntError>>) -> String {
+        match result {
+            Ok(value) => format!("parsed {value}"),
+            Err(error) => format!("handled parse error: {error}"),
+        }
     }
 
     let mut world = World::new();
-    world.spawn_batch([Signal(3), Signal(8)]);
-    let (raw, scaled) = world.run_system_once(sample.pipe(amplify)).unwrap();
-    assert_eq!((raw, scaled), (11, 33));
-    format!("Sensor sum {raw} → In<u32> × 3 → {scaled}")
+    let parser = world.register_system(parse.pipe(handle));
+    ["42", "not a number"]
+        .map(|text| {
+            world.insert_resource(InputText(text.to_owned()));
+            let outcome = world.run_system(parser).unwrap();
+            format!("{text:?} → {outcome}")
+        })
+        .join("\n")
 }
 
 fn system_closure() -> String {
-    let mut world = World::new();
-    world.init_resource::<Count>();
-    let mut schedule = local_schedule();
+    #[derive(Resource, Default)]
+    struct Readings(Vec<(usize, usize)>);
+
+    let mut app = App::new();
     let mut next = 1;
-    schedule.add_systems(move |mut output: ResMut<Count>| {
-        output.0 = next;
-        next *= 2;
-    });
-    let sequence = [(); 4].map(|_| {
-        schedule.run(&mut world);
-        world.resource::<Count>().0
-    });
-    assert_eq!(sequence, [1, 2, 4, 8]);
-    format!("Captured value over four runs: {sequence:?}")
+    app.init_resource::<Count>()
+        .init_resource::<Readings>()
+        .add_systems(
+            Update,
+            move |mut round: ResMut<Count>, mut readings: ResMut<Readings>| {
+                round.0 += 1;
+                readings.0.push((round.0, next));
+                next *= 2;
+            },
+        );
+    for _ in 0..4 {
+        app.update();
+    }
+    let sequence = &app.world().resource::<Readings>().0;
+    format!("(ECS round, captured value): {sequence:?}")
 }
 
 fn system_param() -> String {
+    #[derive(Component)]
+    struct Player;
     #[derive(SystemParam)]
-    struct Fleet<'w, 's> {
-        drones: Query<'w, 's, (), With<Drone>>,
+    struct Census<'w, 's> {
+        players: Query<'w, 's, (), With<Player>>,
         count: ResMut<'w, Count>,
     }
 
     let mut world = World::new();
     world.init_resource::<Count>();
-    world.spawn_batch([Drone, Drone, Drone]);
-    world.spawn(Signal(5));
+    world.spawn_batch([Player, Player, Player]);
+    world.spawn(Drone);
     world
-        .run_system_once(|mut fleet: Fleet| fleet.count.0 = fleet.drones.iter().count())
+        .run_system_once(|mut census: Census| census.count.0 = census.players.iter().count())
         .unwrap();
     let count = world.resource::<Count>().0;
-    assert_eq!(count, 3);
-    format!("Fleet parameter counted {count} drones, excluding the sensor")
+    format!("Player count: {count} (drone excluded)")
 }
 
 fn system_order() -> String {
-    fn increment(mut count: ResMut<Count>) {
+    #[derive(Resource, Default)]
+    struct Order(Vec<&'static str>);
+    fn increment(mut count: ResMut<Count>, mut order: ResMut<Order>) {
         count.0 += 1;
+        order.0.push("+1");
     }
-    fn double(mut count: ResMut<Count>) {
+    fn double(mut count: ResMut<Count>, mut order: ResMut<Order>) {
         count.0 *= 2;
+        order.0.push("×2");
     }
 
     let mut world = World::new();
     let [unordered, ordered] = [false, true].map(|chain| {
         world.insert_resource(Count(1));
+        world.insert_resource(Order::default());
         let mut schedule = local_schedule();
         if chain {
             schedule.add_systems((increment, double).chain());
@@ -240,15 +262,12 @@ fn system_order() -> String {
             schedule.add_systems((increment, double));
         }
         schedule.run(&mut world);
-        (
-            schedule.graph().conflicting_systems().len(),
-            world.resource::<Count>().0,
-        )
+        let conflicts = schedule.graph().conflicting_systems().len();
+        let value = world.resource::<Count>().0;
+        let order = world.resource::<Order>().0.join(" → ");
+        format!("1 → {order} = {value} (conflicts: {conflicts})")
     });
-    assert_eq!(unordered.0, 1);
-    assert!(matches!(unordered.1, 3 | 4));
-    assert_eq!(ordered, (0, 4));
-    format!("(Conflicts, value) unordered: {unordered:?}; +1 then ×2: {ordered:?}")
+    format!("Unordered (order not guaranteed): {unordered}\nChained: {ordered}")
 }
 
 fn observer_propagation() -> String {
@@ -258,8 +277,11 @@ fn observer_propagation() -> String {
         entity: Entity,
         damage: usize,
     }
+    #[derive(Resource, Default)]
+    struct Absorbed(usize);
 
     let mut world = World::new();
+    world.init_resource::<Absorbed>();
     world.insert_resource(Count(10));
     let hull = world
         .spawn(Drone)
@@ -267,55 +289,144 @@ fn observer_propagation() -> String {
         .id();
     let shield = world
         .spawn(ChildOf(hull))
-        .observe(|mut hit: On<Impact>| {
-            if hit.damage <= 3 {
+        .observe(|mut hit: On<Impact>, mut absorbed: ResMut<Absorbed>| {
+            absorbed.0 = hit.damage.min(3);
+            hit.damage -= absorbed.0;
+            if hit.damage == 0 {
                 hit.propagate(false);
-            } else {
-                hit.damage -= 3;
             }
         })
         .id();
     world.flush();
-    let health = [2, 7].map(|damage| {
-        world.trigger(Impact {
-            entity: shield,
-            damage,
-        });
-        world.resource::<Count>().0
-    });
-    assert_eq!(health, [10, 6]);
-    format!("Shield blocks 3 per hit; hull HP after hits 2 and 7: {health:?}")
+    [2, 7]
+        .map(|damage| {
+            let before = world.resource::<Count>().0;
+            world.trigger(Impact {
+                entity: shield,
+                damage,
+            });
+            let absorbed = world.resource::<Absorbed>().0;
+            let hp = world.resource::<Count>().0;
+            let received = before - hp;
+            format!("Hit {damage}: shield absorbed {absorbed}, hull took {received} (HP {hp})")
+        })
+        .join("\n")
 }
 
 fn contiguous_query() -> String {
     #[derive(Component)]
-    struct Gain(u32);
+    struct Health(f32);
+    #[derive(Component)]
+    struct Decay(f32);
+
+    fn decay(mut query: Query<(&mut Health, &Decay)>, mut batches: ResMut<Count>) {
+        for (mut health, decay) in query.contiguous_iter_mut().unwrap() {
+            assert_eq!(health.len(), decay.len());
+            for (hp, factor) in health.iter_mut().zip(decay) {
+                hp.0 *= factor.0;
+            }
+            batches.0 += 1;
+        }
+    }
 
     let mut world = World::new();
-    world.spawn_batch([(Signal(2), Gain(3)), (Signal(4), Gain(2))]);
-    world.spawn((Drone, Signal(5), Gain(4)));
-    let slices = world
-        .run_system_once(|mut channels: Query<(&mut Signal, &Gain)>| {
-            let mut slices = 0;
-            for (mut values, gains) in channels.contiguous_iter_mut().unwrap() {
-                assert_eq!(values.len(), gains.len());
-                for (signal, gain) in values.iter_mut().zip(gains) {
-                    signal.0 *= gain.0;
-                }
-                slices += 1;
-            }
-            slices
-        })
-        .unwrap();
-    let total: u32 = world.query::<&Signal>().iter(&world).map(|s| s.0).sum();
-    assert_eq!((slices, total), (2, 34));
-    format!("{slices} contiguous batches; amplified signal total: {total}")
+    world.init_resource::<Count>();
+    let first = world.spawn((Health(2.0), Decay(0.5))).id();
+    world.spawn((Health(8.0), Decay(0.5)));
+    world.spawn((Drone, Health(12.0), Decay(0.75)));
+    let baseline: Vec<_> = world
+        .query::<(Entity, &Health, &Decay)>()
+        .iter(&world)
+        .map(|(entity, hp, rate)| (entity, hp.0 * rate.0))
+        .collect();
+    world.run_system_once(decay).unwrap();
+    let batches = world.resource::<Count>().0;
+    for (entity, expected) in baseline {
+        assert_eq!(world.get::<Health>(entity).unwrap().0, expected);
+    }
+    // As in Bevy's finish_off_first, deal one more point of damage after decay.
+    let mut hp = world.get_mut::<Health>(first).unwrap();
+    hp.0 -= 1.0;
+    let mut removed = Vec::new();
+    if hp.0 <= 0.0 {
+        removed.push(hp.0);
+        assert!(world.despawn(first));
+    }
+    let mut remaining: Vec<_> = world
+        .query::<&Health>()
+        .iter(&world)
+        .map(|hp| hp.0)
+        .collect();
+    remaining.sort_by(f32::total_cmp);
+    format!(
+        "{batches} contiguous batches match per-entity decay\nRemoved at HP {removed:?}; remaining HP: {remaining:?}"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn pipe_handles_success_and_failure_in_the_same_system() {
+        let trace = run("system_piping").unwrap();
+        let (valid, invalid) = trace.split_once('\n').unwrap();
+        assert_eq!(valid, "\"42\" → parsed 42");
+        assert!(invalid.starts_with("\"not a number\" → handled parse error: "));
+    }
+
+    #[test]
+    fn update_keeps_captured_state_separate_from_the_ecs_counter() {
+        assert_eq!(
+            run("system_closure").unwrap(),
+            "(ECS round, captured value): [(1, 1), (2, 2), (3, 4), (4, 8)]"
+        );
+    }
+
+    #[test]
+    fn traces_show_startup_order_and_filtered_player_count() {
+        assert_eq!(
+            run("startup_system").unwrap(),
+            "Startup → Update → Update → Update"
+        );
+        assert_eq!(
+            run("system_param").unwrap(),
+            "Player count: 3 (drone excluded)"
+        );
+    }
+
+    #[test]
+    fn only_the_chained_order_is_guaranteed() {
+        let trace = run("nondeterministic_system_order").unwrap();
+        let (unordered, ordered) = trace.split_once('\n').unwrap();
+        assert!(unordered.contains("order not guaranteed"));
+        assert!(
+            unordered.ends_with("1 → +1 → ×2 = 4 (conflicts: 1)")
+                || unordered.ends_with("1 → ×2 → +1 = 3 (conflicts: 1)")
+        );
+        assert_eq!(ordered, "Chained: 1 → +1 → ×2 = 4 (conflicts: 0)");
+    }
+
+    #[test]
+    fn reverse_links_and_propagated_damage_show_both_sides() {
+        assert_eq!(
+            run("relationships").unwrap(),
+            "Before: A ← Scout, Guard\nAfter: A ← Guard; B ← Scout"
+        );
+        assert_eq!(
+            run("observer_propagation").unwrap(),
+            "Hit 2: shield absorbed 2, hull took 0 (HP 10)\nHit 7: shield absorbed 3, hull took 4 (HP 6)"
+        );
+    }
+
+    #[test]
+    fn decay_matches_scalar_updates_and_removes_at_the_threshold() {
+        assert_eq!(
+            run("contiguous_query").unwrap(),
+            "2 contiguous batches match per-entity decay\nRemoved at HP [0.0]; remaining HP: [4.0, 9.0]"
+        );
+    }
 
     fn frame(app: &mut App, key: Option<KeyCode>) {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
