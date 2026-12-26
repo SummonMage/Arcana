@@ -7,6 +7,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod bevy_camera;
+pub mod bevy_hud;
+pub mod bevy_light;
+pub mod bevy_mesh;
+pub mod bevy_motion;
 pub mod terrain;
 
 /// A data-only scene plugin that replaces its host entity's marker with a
@@ -699,6 +704,9 @@ pub fn validate_scene(scene: &Scene) -> Report {
     }
     let mut seen = std::collections::HashSet::new();
     let mut player_seen = false;
+    let mut light_count = 0;
+    let mut camera_count = 0;
+    let mut hud_count = 0;
     let mut sky_seen = false;
     let mut sun_shafts_seen = false;
     for (i, e) in scene.entities.iter().enumerate() {
@@ -712,7 +720,40 @@ pub fn validate_scene(scene: &Scene) -> Report {
         let mut particles_seen = false;
         let mut player_visual_seen = false;
         let mut player_customization_seen = false;
+        let mut native_kinds = std::collections::HashSet::new();
         for (j, component) in e.components.iter().enumerate() {
+            let native_valid = match component.kind.as_str() {
+                bevy_light::KIND => {
+                    light_count += 1;
+                    Some(light_count <= bevy_light::MAX_LIGHTS && bevy_light::valid(&component.data))
+                }
+                bevy_mesh::KIND => Some(bevy_mesh::valid(&component.data)),
+                bevy_motion::KIND => Some(bevy_motion::valid(&component.data)),
+                bevy_camera::KIND => {
+                    camera_count += 1;
+                    Some(camera_count == 1 && bevy_camera::valid(&component.data))
+                }
+                bevy_hud::KIND => {
+                    hud_count += 1;
+                    Some(hud_count == 1 && bevy_hud::valid(&component.data))
+                }
+                _ => None,
+            };
+            if let Some(valid) = native_valid {
+                let problem = if !native_kinds.insert(&component.kind) {
+                    Some("duplicate")
+                } else if !valid {
+                    Some("invalid or over-limit")
+                } else {
+                    None
+                };
+                if let Some(problem) = problem {
+                    report.push(
+                        Some(&format!("entities[{i}].components[{j}]")),
+                        format!("{problem} {} component", component.kind),
+                    );
+                }
+            }
             if component.kind.trim().is_empty() {
                 report.push(
                     Some(&format!("entities[{i}].components[{j}].kind")),
@@ -1340,6 +1381,59 @@ mod tests {
         assert_eq!(clouds.density, 0.2);
         assert_eq!(clouds.seed, 42);
         assert!(!clouds.animated);
+    }
+
+    #[test]
+    fn native_visual_limits_survive_round_trip_and_leave_extensions_alone() {
+        use serde_json::Value;
+
+        let scene_with = |kind: &str, data: Value, count| Scene {
+            name: "Studio".into(),
+            entities: (0..count)
+                .map(|i| Entity {
+                    id: EntityId(format!("subject-{i}")),
+                    prefab: None,
+                    components: vec![Component {
+                        kind: kind.into(),
+                        data: data.clone(),
+                    }],
+                })
+                .collect(),
+        };
+        for (kind, data, cap) in [
+            (
+                bevy_light::KIND,
+                serde_json::json!({"kind":"point"}),
+                bevy_light::MAX_LIGHTS,
+            ),
+            (bevy_camera::KIND, serde_json::json!({"fov_degrees":60}), 1),
+            (
+                bevy_hud::KIND,
+                serde_json::json!({"items":[{"text":"Hi"}]}),
+                1,
+            ),
+        ] {
+            let scene = scene_with(kind, data, cap + 1);
+            let mut decoded: Scene =
+                serde_json::from_slice(&serde_json::to_vec(&scene).unwrap()).unwrap();
+            assert!(!validate_scene(&decoded).is_valid(), "{kind} limit");
+            decoded.entities.pop();
+            assert!(validate_scene(&decoded).is_valid(), "{kind} at capacity");
+        }
+        for (kind, data) in [
+            (bevy_mesh::KIND, serde_json::json!({"shape":"sphere"})),
+            (
+                bevy_motion::KIND,
+                serde_json::json!({"spin":{"degrees_per_second":45}}),
+            ),
+        ] {
+            let mut scene = scene_with(kind, data, 1);
+            assert!(validate_scene(&scene).is_valid(), "{kind}");
+            let components = &mut scene.entities[0].components;
+            components.push(components[0].clone());
+            assert!(!validate_scene(&scene).is_valid(), "duplicate {kind}");
+        }
+        assert!(validate_scene(&scene_with("Extension", Value::Null, 1)).is_valid());
     }
 
     /// A scene with two checkpoint entities, for the race tests.
