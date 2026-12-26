@@ -1588,6 +1588,47 @@ mod tests {
             });
         }
 
+        fn verify_exports(id: &str, session: &mut StudioSession, folder: &Path) {
+            use arcana_package::{verify_manifest, GuestProfile, ReleaseManifest};
+
+            let project = folder.join("project");
+            let authored = session.scene().unwrap().to_json().unwrap();
+            session
+                .save_new_project(&project)
+                .unwrap_or_else(|err| panic!("{id}: save: {err}"));
+            let reopened = StudioSession::from_project(&project)
+                .unwrap_or_else(|err| panic!("{id}: reopen: {err}"));
+            let scene = reopened.scene().unwrap();
+            assert_eq!(scene, &Scene::from_json(&authored).unwrap(), "{id}: reopen");
+
+            // Exercise the real data bundles without building or copying a player.
+            let project = reopened.project_root().unwrap();
+            for (target, profile) in [
+                ("Independent", GuestProfile::Native),
+                ("Cosmos", GuestProfile::MeteredWasm),
+            ] {
+                let bundle = folder.join(target);
+                let exported = match profile {
+                    GuestProfile::Native => arcana_export::export_independent(project, &bundle),
+                    GuestProfile::MeteredWasm => arcana_export::export_cosmos(project, &bundle),
+                }
+                .unwrap_or_else(|err| panic!("{id}: {target} export: {err}"));
+                let release = ReleaseManifest::load(&bundle)
+                    .unwrap_or_else(|err| panic!("{id}: {target} release: {err}"));
+                assert_eq!(release, exported, "{id}: {target} release");
+                assert_eq!(release.guest_profile, profile, "{id}: {target}");
+                let report = verify_manifest(&bundle, &release);
+                assert!(report.is_valid(), "{id}: {target}: {report:?}");
+
+                let loaded = arcana_runtime::load_project(&bundle)
+                    .unwrap_or_else(|err| panic!("{id}: {target} load: {err}"));
+                assert!(loaded.errors.is_empty(), "{id}: {target}: {:?}", loaded.errors);
+                assert_eq!(loaded.scene_path, bundle.join(&release.entry_scene), "{id}: {target}");
+                assert_eq!(&loaded.scene, scene, "{id}: {target} scene");
+                bevy_examples::verify_player_scene(id, &loaded.scene);
+            }
+        }
+
         // Press the action on the actual panel, not a stand-in entity or a
         // direct execute() call. Missing/duplicated controls must fail.
         fn press(app: &mut App, action: Action) {
@@ -1612,6 +1653,7 @@ mod tests {
 
         let mut app = App::new();
         app.init_resource::<Editor>()
+            .init_resource::<StudioSession>()
             .init_resource::<live::LiveWalk>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<Font>>()
@@ -1630,9 +1672,6 @@ mod tests {
                 keyboard, panel_actions(), poll, chat::refresh, chat::sync_visibility,
                 update_readouts,
             ).chain());
-        let mut session = StudioSession::new();
-        session.set_scene("Chat examples").unwrap();
-        app.insert_resource(session);
         let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
         app.update();
         let review = app.world_mut().query_filtered::<Entity, With<chat::Review>>()
@@ -1644,6 +1683,9 @@ mod tests {
             let id = row["id"].as_str().unwrap();
             let prompt = format!("/example {}", row["prompt"].as_str().unwrap());
             assert_eq!(bevy_examples::local_request(&prompt).unwrap(), id);
+            let mut session = StudioSession::new();
+            session.set_scene("Chat examples").unwrap();
+            app.insert_resource(session);
             let mut editor = Editor::default();
             editor.scene_chat.chat_epoch = applied + unsupported + 1;
             app.insert_resource(editor);
@@ -1673,11 +1715,14 @@ mod tests {
             assert!(app.world().resource::<StudioSession>().scene().unwrap().entities.is_empty());
             press(&mut app, Action::Apply);
             assert_eq!(app.world().get::<Node>(review).unwrap().display, Display::None);
-            let scene = app.world().resource::<StudioSession>().scene().unwrap();
+            let folder = tempfile::tempdir().unwrap();
+            let mut session = app.world_mut().resource_mut::<StudioSession>();
+            let scene = session.scene().unwrap();
             assert!(!scene.entities.is_empty(), "{id}: {reply:?}");
             bevy_examples::verify_player_scene(id, scene);
-            app.world_mut().resource_mut::<StudioSession>().undo().unwrap();
-            assert!(app.world().resource::<StudioSession>().scene().unwrap().entities.is_empty(), "{id}");
+            verify_exports(id, &mut session, folder.path());
+            session.undo().unwrap();
+            assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             eprintln!("example-chat applied {id}");
             applied += 1;
         }
