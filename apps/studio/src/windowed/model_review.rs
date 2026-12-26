@@ -236,8 +236,12 @@ impl Review {
                 {
                     return Err("The candidate has no Hunyuan seed to discard.".into());
                 }
-                if let (true, Some(reason)) = (pass, &self.shown.as_ref().unwrap().structural_rejection) {
-                    return Err(format!("Cannot approve invalid mesh. {reason}. Revise the draft."));
+                if let (true, Some(reason)) =
+                    (pass, &self.shown.as_ref().unwrap().structural_rejection)
+                {
+                    return Err(format!(
+                        "Cannot approve invalid mesh. {reason}. Revise the draft."
+                    ));
                 }
                 let draft = self.shown.take().unwrap();
                 if discard_seed {

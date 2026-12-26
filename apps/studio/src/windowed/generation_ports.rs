@@ -87,36 +87,58 @@ impl Port {
     }
 
     pub(super) fn texture(self) -> bool {
-        matches!(self, Self::TrellisTexture | Self::DirectTexture | Self::TripoBake)
+        matches!(
+            self,
+            Self::TrellisTexture | Self::DirectTexture | Self::TripoBake
+        )
     }
 
     fn command(self) -> Result<Command, String> {
         let name = self.binary();
         let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         let installed = || {
-            let root = std::env::var_os("CARGO_HOME").map(PathBuf::from)
+            let root = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|p| p.join(".cargo")))?;
-            Some(root.join("arcana").join(revision(name)?).join("bin").join(&bin))
+            Some(
+                root.join("arcana")
+                    .join(revision(name)?)
+                    .join("bin")
+                    .join(&bin),
+            )
         };
         let exe = std::env::var_os("ARCANA_GENERATORS")
             .map(|dir| PathBuf::from(dir).join(&bin))
             .or_else(|| installed().filter(|p| p.is_file()))
             .or_else(|| std::env::current_exe().ok().map(|p| p.with_file_name(&bin)).filter(|p| p.is_file()))
             .ok_or_else(|| format!("Install {} with apps/studio/install-generators.sh {name} or set ARCANA_GENERATORS.", self.name()))?;
-        let key = format!("ARCANA_{}_MODELS", name.replace('-', "_").to_ascii_uppercase());
-        let weights = std::env::var_os(&key).map(PathBuf::from)
+        let key = format!(
+            "ARCANA_{}_MODELS",
+            name.replace('-', "_").to_ascii_uppercase()
+        );
+        let weights = std::env::var_os(&key)
+            .map(PathBuf::from)
             .or_else(|| match self {
                 Self::TrellisTexture => std::env::var_os("ARCANA_TRELLIS_MODELS")
-                    .map(PathBuf::from).or_else(|| dirs::cache_dir().map(|p| p.join("arcana/models/trellis2-gguf-q4"))
-                        .filter(|p| p.join("tex_flow_512.gguf").is_file())),
-                Self::Qwen => dirs::home_dir().map(|p| p.join("models/vision/Qwen3-VL-2B-Instruct"))
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        dirs::cache_dir()
+                            .map(|p| p.join("arcana/models/trellis2-gguf-q4"))
+                            .filter(|p| p.join("tex_flow_512.gguf").is_file())
+                    }),
+                Self::Qwen => dirs::home_dir()
+                    .map(|p| p.join("models/vision/Qwen3-VL-2B-Instruct"))
                     .filter(|p| p.is_dir()),
                 _ => None,
             })
             .or_else(|| dirs::cache_dir().map(|dir| dir.join("arcana/models").join(name)))
             .ok_or_else(|| format!("Set {key} to the local {} checkpoint folder.", self.name()))?;
         if !weights.is_dir() {
-            return Err(format!("{} weights not found. Set {key} or install in {}.", self.name(), weights.display()));
+            return Err(format!(
+                "{} weights not found. Set {key} or install in {}.",
+                self.name(),
+                weights.display()
+            ));
         }
         let mut cmd = Command::new(exe);
         cmd.arg("--weights").arg(weights);
@@ -131,10 +153,12 @@ fn run(cmd: &mut Command, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut out = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut err = tempfile::tempfile().map_err(|e| e.to_string())?;
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let mut child = cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
         .stderr(err.try_clone().map_err(|e| e.to_string())?)
-        .spawn().map_err(|e| format!("Cannot start {program}: {e}. Check ARCANA_GENERATORS."))?;
+        .spawn()
+        .map_err(|e| format!("Cannot start {program}: {e}. Check ARCANA_GENERATORS."))?;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -156,22 +180,33 @@ fn run(cmd: &mut Command, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         let _ = err.seek(SeekFrom::Start(offset));
         let mut message = Vec::new();
         let _ = err.take(2048).read_to_end(&mut message);
-        return Err(format!("{program} ({status}): {}", String::from_utf8_lossy(&message).trim()));
+        return Err(format!(
+            "{program} ({status}): {}",
+            String::from_utf8_lossy(&message).trim()
+        ));
     }
     out.rewind().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    out.take(16384).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    out.take(16384)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     Ok(bytes)
 }
 
 fn output(
-    port: Port, mut cmd: Command, dir: &Path, ext: &str, cancel: &AtomicBool,
+    port: Port,
+    mut cmd: Command,
+    dir: &Path,
+    ext: &str,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let staging = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
     let temp = staging.path().join(format!("result.{ext}"));
     run(cmd.arg("--output").arg(&temp), cancel)?;
-    let metadata = temp.symlink_metadata().map_err(|e| format!("Missing {} result: {e}", port.name()))?;
+    let metadata = temp
+        .symlink_metadata()
+        .map_err(|e| format!("Missing {} result: {e}", port.name()))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(format!("{} did not produce an asset.", port.name()));
     }
@@ -182,18 +217,30 @@ fn output(
         image::open(&temp).map_err(|e| format!("Invalid PNG: {e}"))?;
     } else {
         let mut header = [0; 12];
-        fs::File::open(&temp).and_then(|mut f| f.read_exact(&mut header)).map_err(|e| e.to_string())?;
+        fs::File::open(&temp)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .map_err(|e| e.to_string())?;
         if (ext == "wav" && (&header[..4] != b"RIFF" || &header[8..] != b"WAVE"))
-            || (ext == "mp4" && &header[4..8] != b"ftyp") {
+            || (ext == "mp4" && &header[4..8] != b"ftyp")
+        {
             return Err(format!("Invalid {ext} output from {}.", port.name()));
         }
     }
-    let path = dir.join(format!("{}-{:016x}.{ext}", port.binary(), rand::random::<u64>()));
+    let path = dir.join(format!(
+        "{}-{:016x}.{ext}",
+        port.binary(),
+        rand::random::<u64>()
+    ));
     fs::hard_link(temp, &path).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-pub(super) fn media(port: Port, prompt: &str, dir: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+pub(super) fn media(
+    port: Port,
+    prompt: &str,
+    dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     let ext = match port {
         Port::Ideogram | Port::OpenMoss | Port::ZImage => "png",
         Port::Wan | Port::Ltx => "mp4",
@@ -204,15 +251,26 @@ pub(super) fn media(port: Port, prompt: &str, dir: &Path, cancel: &AtomicBool) -
         return Err("Enter a prompt first.".into());
     }
     let mut cmd = port.command()?;
-    cmd.arg("--prompt").arg(prompt).arg("--seed").arg(rand::random::<u32>().to_string());
+    cmd.arg("--prompt")
+        .arg(prompt)
+        .arg("--seed")
+        .arg(rand::random::<u32>().to_string());
     output(port, cmd, dir, ext, cancel)
 }
 
-pub(super) fn mesh(port: Port, image: Option<&Path>, mesh: Option<&Path>, dir: &Path,
-    seed: u32, retry: bool, cancel: &AtomicBool) -> Result<PathBuf, String> {
+pub(super) fn mesh(
+    port: Port,
+    image: Option<&Path>,
+    mesh: Option<&Path>,
+    dir: &Path,
+    seed: u32,
+    retry: bool,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     let mut cmd = port.command()?;
     if port != Port::TripoSf {
-        cmd.arg("--image").arg(image.ok_or("Attach a reference image first.")?);
+        cmd.arg("--image")
+            .arg(image.ok_or("Attach a reference image first.")?);
     }
     if port.texture() || port == Port::TripoSf {
         cmd.arg("--mesh").arg(mesh.ok_or("Open a mesh first.")?);
@@ -230,7 +288,9 @@ pub(super) fn mesh(port: Port, image: Option<&Path>, mesh: Option<&Path>, dir: &
             }
         }
         Port::TripoBake | Port::TripoSr => {}
-        _ => { cmd.arg("--seed").arg(seed.to_string()); }
+        _ => {
+            cmd.arg("--seed").arg(seed.to_string());
+        }
     }
     output(port, cmd, dir, "glb", cancel)
 }
@@ -242,7 +302,12 @@ pub(super) struct Review {
     pub(super) reason: String,
 }
 
-pub(super) fn review(image: &Path, path: &Path, texture: bool, cancel: &AtomicBool) -> Result<Review, String> {
+pub(super) fn review(
+    image: &Path,
+    path: &Path,
+    texture: bool,
+    cancel: &AtomicBool,
+) -> Result<Review, String> {
     review_checked(model_review::visual_check(path)?, |png| {
         qwen_review(image, png, texture, cancel)
     })
@@ -266,13 +331,28 @@ fn review_checked(
     }
 }
 
-fn qwen_review(image: &Path, png: Vec<u8>, texture: bool, cancel: &AtomicBool) -> Result<Review, String> {
+fn qwen_review(
+    image: &Path,
+    png: Vec<u8>,
+    texture: bool,
+    cancel: &AtomicBool,
+) -> Result<Review, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let sheet = dir.path().join("views.png");
     fs::write(&sheet, png).map_err(|e| e.to_string())?;
-    let bytes = run(Port::Qwen.command()?.arg("--reference").arg(image)
-        .arg("--candidate").arg(sheet).arg("--task").arg(if texture {"texture"} else {"geometry"}), cancel)?;
-    let review: Review = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Qwen3-VL response: {e}"))?;
+    let bytes = run(
+        Port::Qwen
+            .command()?
+            .arg("--reference")
+            .arg(image)
+            .arg("--candidate")
+            .arg(sheet)
+            .arg("--task")
+            .arg(if texture { "texture" } else { "geometry" }),
+        cancel,
+    )?;
+    let review: Review =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Qwen3-VL response: {e}"))?;
     if review.score > 100 || review.reason.trim().is_empty() {
         return Err("Qwen3-VL returned an invalid score or missing reason.".into());
     }
@@ -286,10 +366,18 @@ mod tests {
     #[test]
     fn measured_edges_reach_the_visible_reason_even_if_the_critic_fails() {
         let report = "Position-welded: 12 boundary edges, 0 nonmanifold edges";
-        let ready = || model_review::VisualCheck::Ready { png: vec![], report: report.into() };
-        let review = review_checked(ready(), |_| Ok(Review {
-            accepted: true, score: 95, reason: "Reference matches.".into(),
-        })).unwrap();
+        let ready = || model_review::VisualCheck::Ready {
+            png: vec![],
+            report: report.into(),
+        };
+        let review = review_checked(ready(), |_| {
+            Ok(Review {
+                accepted: true,
+                score: 95,
+                reason: "Reference matches.".into(),
+            })
+        })
+        .unwrap();
         assert!(review.accepted);
         assert_eq!(review.score, 95);
         assert_eq!(review.reason, format!("{report}. Reference matches."));
@@ -300,15 +388,31 @@ mod tests {
     #[test]
     fn each_worker_has_one_revision_pin() {
         for port in [
-            Port::TripoSr, Port::TripoSf, Port::PartCrafter, Port::DirectS2,
-            Port::TrellisTexture, Port::DirectTexture, Port::TripoBake,
-            Port::Ideogram, Port::OpenMoss, Port::ZImage, Port::Wan,
-            Port::Ltx, Port::MossSound, Port::Dasheng, Port::Qwen,
+            Port::TripoSr,
+            Port::TripoSf,
+            Port::PartCrafter,
+            Port::DirectS2,
+            Port::TrellisTexture,
+            Port::DirectTexture,
+            Port::TripoBake,
+            Port::Ideogram,
+            Port::OpenMoss,
+            Port::ZImage,
+            Port::Wan,
+            Port::Ltx,
+            Port::MossSound,
+            Port::Dasheng,
+            Port::Qwen,
         ] {
             let rev = revision(port.binary()).expect("worker not pinned");
             assert_eq!(rev.len(), 40);
             assert!(rev.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            assert_eq!(PINS.lines().filter(|line| line.split_whitespace().next() == Some(port.binary())).count(), 1);
+            assert_eq!(
+                PINS.lines()
+                    .filter(|line| line.split_whitespace().next() == Some(port.binary()))
+                    .count(),
+                1
+            );
         }
     }
 
@@ -326,17 +430,27 @@ mod tests {
     fn installed_media_workers() {
         let names = std::env::var("ARCANA_TEST_PORTS").expect("choose workers to exercise");
         let ports = [
-            (Port::Wan, "light"), (Port::Ltx, "word"), (Port::MossSound, "wind"),
-            (Port::Dasheng, "wind"), (Port::Ideogram, "sun"), (Port::OpenMoss, "sun"),
+            (Port::Wan, "light"),
+            (Port::Ltx, "word"),
+            (Port::MossSound, "wind"),
+            (Port::Dasheng, "wind"),
+            (Port::Ideogram, "sun"),
+            (Port::OpenMoss, "sun"),
             (Port::ZImage, "sun"),
         ];
         let temp = tempfile::tempdir().unwrap();
         for name in names.split(',') {
-            let (port, prompt) = ports.iter().find(|(p, _)| p.binary() == name).expect("known worker");
+            let (port, prompt) = ports
+                .iter()
+                .find(|(p, _)| p.binary() == name)
+                .expect("known worker");
             let path = media(*port, prompt, temp.path(), &AtomicBool::new(false)).unwrap();
             let size = path.metadata().unwrap().len();
             assert!(size > 44);
-            eprintln!("Studio: {name} produced {size} bytes ({})", path.extension().unwrap().display());
+            eprintln!(
+                "Studio: {name} produced {size} bytes ({})",
+                path.extension().unwrap().display()
+            );
         }
     }
 }
