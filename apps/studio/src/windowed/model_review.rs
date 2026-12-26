@@ -8,15 +8,39 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod render;
+mod topology;
 
 pub(super) fn render_contact_sheet(bytes: &[u8]) -> Result<(Vec<u8>, Value), String> {
-    render::render(bytes)
+    let (png, mut metadata) = render::render(bytes)?;
+    let topology = topology::Topology::measure_validated(bytes)?;
+    metadata["position_welded_topology"] = json!(topology);
+    metadata["structural_rejection"] = json!(topology.invalid().then(|| topology.report()));
+    Ok((png, metadata))
 }
 
-pub(super) fn visual_check_sheet(path: &std::path::Path) -> Result<Vec<u8>, String> {
+pub(super) enum VisualCheck {
+    Rejected(String),
+    Ready { png: Vec<u8>, report: String },
+}
+
+pub(super) fn visual_check(path: &Path) -> Result<VisualCheck, String> {
     let asset = arcana_content::import_local(arcana_content::ContentFormat::Glb, path)
         .map_err(|error| format!("read visual check GLB: {error}"))?;
-    render::render_validated(&asset.bytes).map(|(png, _)| png)
+    let topology = topology::Topology::measure_validated(&asset.bytes)?;
+    let report = topology.report();
+    if topology.invalid() {
+        return Ok(VisualCheck::Rejected(report));
+    }
+    let (png, _) = render::render_validated(&asset.bytes).map_err(|e| format!("{report}. {e}"))?;
+    Ok(VisualCheck::Ready { png, report })
+}
+
+#[cfg(test)]
+fn visual_check_sheet(path: &Path) -> Result<Vec<u8>, String> {
+    match visual_check(path)? {
+        VisualCheck::Ready { png, .. } => Ok(png),
+        VisualCheck::Rejected(report) => Err(report),
+    }
 }
 
 pub(super) const SKILLS: &str = include_str!("modeling-skills.md");
@@ -80,6 +104,7 @@ struct Draft {
     placement: Option<Placement>,
     model: GeneratedModels,
     image: tempfile::NamedTempFile,
+    structural_rejection: Option<String>,
 }
 
 impl Review {
@@ -211,6 +236,9 @@ impl Review {
                 {
                     return Err("The candidate has no Hunyuan seed to discard.".into());
                 }
+                if let (true, Some(reason)) = (pass, &self.shown.as_ref().unwrap().structural_rejection) {
+                    return Err(format!("Cannot approve invalid mesh. {reason}. Revise the draft."));
+                }
                 let draft = self.shown.take().unwrap();
                 if discard_seed {
                     self.approved.remove(&draft.id);
@@ -294,7 +322,7 @@ impl Review {
                 model: model[&id].0.clone(),
             });
         }
-        let (png, metrics) = render::render(&model[&id].0.bytes)?;
+        let (png, metrics) = render_contact_sheet(&model[&id].0.bytes)?;
         let mut image = tempfile::Builder::new()
             .prefix("arcana-model-review-")
             .suffix(".png")
@@ -308,6 +336,7 @@ impl Review {
             placement: preview,
             model,
             image,
+            structural_rejection: metrics["structural_rejection"].as_str().map(str::to_owned),
         });
         Ok(json!({
             "id": id, "candidate": self.serial, "metrics": metrics,

@@ -238,9 +238,33 @@ pub(super) struct Review {
 }
 
 pub(super) fn review(image: &Path, path: &Path, texture: bool, cancel: &AtomicBool) -> Result<Review, String> {
+    review_checked(model_review::visual_check(path)?, |png| {
+        qwen_review(image, png, texture, cancel)
+    })
+}
+
+fn review_checked(
+    check: model_review::VisualCheck,
+    critic: impl FnOnce(Vec<u8>) -> Result<Review, String>,
+) -> Result<Review, String> {
+    match check {
+        model_review::VisualCheck::Rejected(report) => Ok(Review {
+            accepted: false,
+            score: 0,
+            reason: format!("Invalid mesh; visual critic skipped. {report}."),
+        }),
+        model_review::VisualCheck::Ready { png, report } => {
+            let mut review = critic(png).map_err(|err| format!("{report}. {err}"))?;
+            review.reason = format!("{report}. {}", review.reason);
+            Ok(review)
+        }
+    }
+}
+
+fn qwen_review(image: &Path, png: Vec<u8>, texture: bool, cancel: &AtomicBool) -> Result<Review, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let sheet = dir.path().join("views.png");
-    fs::write(&sheet, model_review::visual_check_sheet(path)?).map_err(|e| e.to_string())?;
+    fs::write(&sheet, png).map_err(|e| e.to_string())?;
     let bytes = run(Port::Qwen.command()?.arg("--reference").arg(image)
         .arg("--candidate").arg(sheet).arg("--task").arg(if texture {"texture"} else {"geometry"}), cancel)?;
     let review: Review = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Qwen3-VL response: {e}"))?;
@@ -253,6 +277,20 @@ pub(super) fn review(image: &Path, path: &Path, texture: bool, cancel: &AtomicBo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_edges_reach_the_visible_reason_even_if_the_critic_fails() {
+        let report = "Position-welded: 12 boundary edges, 0 nonmanifold edges";
+        let ready = || model_review::VisualCheck::Ready { png: vec![], report: report.into() };
+        let review = review_checked(ready(), |_| Ok(Review {
+            accepted: true, score: 95, reason: "Reference matches.".into(),
+        })).unwrap();
+        assert!(review.accepted);
+        assert_eq!(review.score, 95);
+        assert_eq!(review.reason, format!("{report}. Reference matches."));
+        let error = review_checked(ready(), |_| Err("No worker".into())).unwrap_err();
+        assert_eq!(error, format!("{report}. No worker"));
+    }
 
     #[test]
     fn each_worker_has_one_revision_pin() {
