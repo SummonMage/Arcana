@@ -2,19 +2,21 @@
 """Run the actual Studio command and dedicated Rust tests. Emit JSONL to stdout."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def run(*args, harness=()):
+def run(*args, harness=(), env=None):
     cmd = ["cargo", "test", "--locked", "--offline", *args,
            "--", "--test-threads=1", *harness]
-    result = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+    result = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, env=env,
                             text=True, stderr=subprocess.STDOUT)
     if result.returncode or "test result: ok." not in result.stdout:
         sys.stderr.write(result.stdout)
@@ -37,9 +39,26 @@ def main():
     ids = {row["id"] for row in rows}
     if len(ids) != len(rows) or len(ids) != 460:
         raise SystemExit("Expected 460 distinct example IDs")
+    with tempfile.TemporaryDirectory(prefix="arcana-coverage-") as corpus:
+        collect(args, rows, ids, corpus)
+
+
+def matched_frames(output, ids):
+    matches = re.findall(r"^(?:test \S+ \.\.\. )?matched (lab|editable) (\S+)$", output, re.M)
+    frames = {i: kind for kind, i in matches}
+    if len(matches) != len(ids) or frames.keys() != ids:
+        raise SystemExit("Incomplete or duplicate source/Independent/Cosmos comparisons")
+    return frames
+
+
+def collect(args, rows, ids, corpus):
+    env = os.environ.copy()
+    env.pop("ARCANA_TEST_BUNDLES", None)
+    if args.include_ignored:
+        env["ARCANA_TEST_BUNDLES"] = corpus
     studio = ["-p", "arcana-studio", "--bin", "arcana-studio"]
     chat = run(*studio, "example_starters_submit_catalogue_through_chat",
-               harness=("--nocapture",))
+               harness=("--nocapture",), env=env)
     reports = re.findall(r"example-chat (applied|unsupported) (\S+)$", chat, re.M)
     if len(reports) != len(ids) or {i for _, i in reports} != ids:
         raise SystemExit("Incomplete or duplicate Studio chat evidence")
@@ -52,7 +71,9 @@ def main():
     suites = sorted((ROOT / "crates/runtime/tests").glob("example_*.rs"))
     tests = [arg for path in suites for arg in ("--test", path.stem)]
     runtime = run("-p", "arcana-runtime", "--features", "sky", *tests,
-                  harness=("--include-ignored",) if args.include_ignored else ())
+                  harness=("--include-ignored", "--show-output") if args.include_ignored else (),
+                  env=env)
+    frames = matched_frames(runtime, ids) if args.include_ignored else {}
     passed = set(re.findall(r"^test (?:\w+::)*(\w+)(?: - should panic)? \.\.\. ok$", runtime, re.M))
     # Only exact IDs, with a single leading underscore for Rust's numeric identifiers.
     behavior = {i for i in ids if i in passed or (i[0].isdigit() and "_" + i in passed)}
@@ -85,13 +106,16 @@ def main():
     for row in rows:
         i = row["id"]
         print(json.dumps(dict(id=i, category=row["category"],
+                              reference=row["reference"], expected=row["expected"],
                               local_chat_apply_undo=i in starters,
+                              matched_bundle_frame=frames.get(i),
                               runtime_test=i in behavior, navigation_test=i in cameras,
                               upstream_showcase_test=i in showcase,
                               optional_ui_test=i in optional_ui,
                               upstream_library_test=i in libraries)))
     distinct = starters | behavior | cameras | showcase | libraries | optional_ui
     print(f"Studio local chat: {len(starters)} applied, {len(ids - starters)} unsupported; "
+          f"{len(frames)} matched bundle previews, "
           f"runtime {len(behavior)}, navigation {len(cameras)}, upstream showcase {len(showcase)}, "
           f"upstream libraries {len(libraries)}, optional UI {len(optional_ui)}; "
           f"distinct {len(distinct)}, remaining {len(ids - distinct)}", file=sys.stderr)

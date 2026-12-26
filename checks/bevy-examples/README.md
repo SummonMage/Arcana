@@ -110,6 +110,11 @@ interactions, not rendered pointer clicks or freeform model responses.
 `python3 checks/bevy-examples/coverage.py --include-ignored > /tmp/coverage.jsonl`
 runs that command loop, Studio navigation and `example_*.rs` targets. It counts
 passing exact-ID tests and completed review cycles, deduplicated by catalogue ID.
+With `--include-ignored`, the same run retains the Studio project and both exports
+in a private temporary directory for the Vulkan checks. Each row includes its
+reference and expected behavior. `matched_bundle_frame` records an exact preview
+match (`lab` or `editable`), not a comparison against upstream; it is null when
+the native checks are skipped. Missing or duplicate preview results fail the run.
 Omit `--include-ignored` to skip opt-in native checks. Use `--require-all` to fail
 on any unsupported command. Native checks need Xvfb, `xdotool`, Vulkan, X11
 libraries, FFmpeg and ALSA. Neither a starter nor a test ID proves full parity.
