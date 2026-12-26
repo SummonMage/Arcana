@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use arcana_project::{
-    bevy_motion::{Motion, KIND},
-    EntityId,
+use arcana_project::{bevy_motion::Motion, EntityId};
+use arcana_runtime::{
+    bevy_motion::{motion_for, sample},
+    scene::parse_transform,
 };
-use arcana_runtime::scene::parse_transform;
 use bevy::prelude::*;
 
 use super::{LiveSubject, StudioSession};
@@ -21,12 +21,7 @@ pub(super) fn sync(
         let previous = std::mem::take(&mut *tracks);
         let mut restore = HashMap::new();
         for entity in session.scene().into_iter().flat_map(|s| &s.entities) {
-            let motion = entity
-                .components
-                .iter()
-                .rev()
-                .find(|c| c.kind == KIND)
-                .and_then(|c| Motion::from_data(&c.data));
+            let motion = motion_for(entity);
             if motion.is_none() && !previous.contains_key(&entity.id) {
                 continue;
             }
@@ -62,65 +57,14 @@ pub(super) fn sync(
     }
 }
 
-// Reduce in f64 before converting to Bevy's f32 to keep long previews smooth.
-fn phase(seconds: f64, hz: f64) -> f32 {
-    ((seconds * hz).fract() * std::f64::consts::TAU) as f32
-}
-
-fn rotation(seconds: f64, axis: [f32; 3], degrees_per_second: f32) -> Quat {
-    Quat::from_axis_angle(
-        Vec3::from_array(axis).normalize(),
-        phase(seconds, f64::from(degrees_per_second) / 360.0),
-    )
-}
-
-fn sample(mut pose: Transform, motion: &Motion, seconds: f64) -> Transform {
-    if let Some(orbit) = &motion.orbit {
-        let center = Vec3::from_array(orbit.center);
-        let turn = rotation(seconds, orbit.axis, orbit.degrees_per_second);
-        pose.translation = center + turn * (pose.translation - center);
-    }
-    if let Some(spin) = &motion.spin {
-        pose.rotation *= rotation(seconds, spin.axis, spin.degrees_per_second);
-    }
-    if let Some(bob) = &motion.bob {
-        let offset = bob.amplitude * phase(seconds, bob.hz.into()).sin();
-        pose.translation += Vec3::from_array(bob.axis).normalize() * offset;
-    }
-    if let Some(breathe) = &motion.breathe {
-        pose.scale *= 1.0 + breathe.amplitude * phase(seconds, breathe.hz.into()).sin();
-    }
-    pose
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use arcana_mage_bridge::{Change, ChangeProposal};
+    use arcana_project::bevy_motion::KIND;
     use arcana_studio::{edit_history::EditSource, proposals::component};
     use serde_json::json;
     use std::time::Duration;
-
-    #[test]
-    fn composes_world_orbit_and_bob_with_local_spin_and_relative_scale() {
-        let motion = Motion::from_data(&json!({
-            "orbit":{"center":[1,0,0],"axis":[0,2,0],"degrees_per_second":90},
-            "spin":{"axis":[0,0,3],"degrees_per_second":-90},
-            "bob":{"axis":[4,0,0],"amplitude":2,"hz":0.25},
-            "breathe":{"amplitude":0.25,"hz":0.75}
-        }))
-        .unwrap();
-        let base = Transform::from_xyz(4.0, 1.0, 0.0)
-            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
-            .with_scale(Vec3::new(2.0, 3.0, 4.0));
-        let pose = sample(base, &motion, 1.0);
-        assert!(pose
-            .translation
-            .abs_diff_eq(Vec3::new(3.0, 1.0, -3.0), 1e-5));
-        assert!((pose.rotation * Vec3::X).abs_diff_eq(Vec3::NEG_Z, 1e-5));
-        assert_eq!(pose.scale, base.scale * 0.75);
-        assert_eq!(sample(base, &motion, 4.0), base);
-    }
 
     #[test]
     fn repeated_updates_do_not_drift_or_edit_the_scene_and_undo_restores_pose() {
