@@ -4,7 +4,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "display_and_visibility" => "Space toggles hidden and removed items",
         "overflow" => "Visible overflow vs. clipped overflow",
         "overflow_clip_margin" => "Up / Down adjusts the right clip margin",
-        "overflow_debug" => "Gold and cyan mark nested clipping boundaries",
+        "overflow_debug" => "O cycles clipping, S changes frame size, Space plays or pauses motion",
         "overflow_transform" => "Nested clips rotate and scale with their panels",
         "size_constraints" => "Resize the window: 240 px minimum, 600 px maximum",
         "flex_layout" => "Main-axis spacing and cross-axis alignment",

@@ -1,3 +1,4 @@
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{prelude::*, ui::experimental::GhostNode};
 
 const SLATE: Color = Color::srgb_u8(39, 52, 76);
@@ -27,7 +28,7 @@ enum Control {
 pub(super) struct ScaleSample(Option<f32>);
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (animate, adjust, scale_ui))
+    app.add_systems(Update, (animate, adjust, scale_ui, update_overflow_debug))
         .add_observer(restore_scale);
 }
 
@@ -122,7 +123,8 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
                 label(commands, bar, "Overflow");
             }
         }
-        "overflow_debug" | "overflow_transform" => {
+        "overflow_debug" => overflow_debug(commands, stage),
+        "overflow_transform" => {
             let mut parent = stage;
             for (size, color, edge, speed) in [(282, SLATE, GOLD, 0.25), (226, BLUE, CYAN, -0.6)] {
                 let mut node = centered(px(size), px(size));
@@ -132,13 +134,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
                 commands
                     .entity(parent)
                     .insert(Outline::new(px(3), px(0), edge));
-                if id == "overflow_transform" {
-                    commands.entity(parent).insert(Motion::Rotate(speed));
-                } else {
-                    commands
-                        .entity(parent)
-                        .insert(UiTransform::from_rotation(Rot2::radians(speed)));
-                }
+                commands.entity(parent).insert(Motion::Rotate(speed));
             }
             for n in ["A", "B", "C", "D", "E"] {
                 let mut stripe = centered(px(58), px(320));
@@ -299,30 +295,167 @@ fn grid(commands: &mut Commands, stage: Entity, named: bool) {
     }
 }
 
+#[derive(Component, Default)]
+struct OverflowDebug {
+    mode: usize,
+    size: usize,
+    playing: bool,
+    elapsed: f32,
+}
+
+#[derive(Component)]
+struct ClipFrame;
+
+#[derive(Component)]
+enum ClipMotion {
+    Move,
+    Scale,
+    Rotate,
+}
+
+fn overflow_debug(commands: &mut Commands, stage: Entity) {
+    commands.spawn((
+        ChildOf(stage),
+        OverflowDebug::default(),
+        Text::default(),
+        TextFont::from_font_size(17.),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: percent(3),
+            ..default()
+        },
+    ));
+    let grid = panel(
+        commands,
+        stage,
+        Node {
+            display: Display::Grid,
+            grid_template_columns: RepeatedGridTrack::px(3, 150.),
+            grid_template_rows: RepeatedGridTrack::px(2, 150.),
+            row_gap: px(80),
+            column_gap: px(80),
+            ..default()
+        },
+        Color::NONE,
+    );
+    commands.queue(move |world: &mut World| {
+        let image = world.resource_mut::<Assets<Image>>().add(roundel());
+        let mut commands = world.commands();
+        for row in 0..2 {
+            for motion in [ClipMotion::Move, ClipMotion::Scale, ClipMotion::Rotate] {
+                let mut node = centered(percent(100), percent(100));
+                node.overflow = Overflow::clip();
+                let frame = panel(&mut commands, grid, node, SLATE);
+                commands
+                    .entity(frame)
+                    .insert((ClipFrame, Outline::new(px(2), px(0), CYAN)));
+                let mut content = commands.spawn((
+                    ChildOf(frame),
+                    motion,
+                    Node {
+                        flex_shrink: 0.,
+                        ..default()
+                    },
+                ));
+                if row == 0 {
+                    content.insert(ImageNode::new(image.clone()));
+                } else {
+                    content.insert((
+                        Text::new("Bevy"),
+                        TextLayout::no_wrap(),
+                        TextFont::from_font_size(90.),
+                    ));
+                }
+            }
+        }
+    });
+}
+
+fn update_overflow_debug(
+    time: Res<Time>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut status: Query<(&mut OverflowDebug, &mut Text)>,
+    mut frames: Query<&mut Node, With<ClipFrame>>,
+    mut items: Query<(&ClipMotion, &mut UiTransform)>,
+) {
+    let Ok((mut state, mut text)) = status.single_mut() else {
+        return;
+    };
+    let modes = [
+        (Overflow::clip(), "Clip X + Y"),
+        (Overflow::visible(), "Visible"),
+        (Overflow::clip_y(), "Clip Y"),
+        (Overflow::clip_x(), "Clip X"),
+    ];
+    let sizes = [(100, 100), (100, 30), (30, 100)];
+    if let Some(keys) = keys.filter(|_| !blocked.is_some_and(|b| b.0)) {
+        if keys.just_pressed(KeyCode::KeyO) {
+            state.mode = (state.mode + 1) % modes.len();
+        }
+        if keys.just_pressed(KeyCode::KeyS) {
+            state.size = (state.size + 1) % sizes.len();
+        }
+        if keys.just_pressed(KeyCode::Space) {
+            state.playing = !state.playing;
+        }
+    }
+    if state.is_changed() {
+        let (overflow, mode) = modes[state.mode];
+        let (width, height) = sizes[state.size];
+        for mut frame in &mut frames {
+            frame.overflow = overflow;
+            frame.width = percent(width);
+            frame.height = percent(height);
+        }
+        let playback = if state.playing { "Playing" } else { "Paused" };
+        text.0 = format!("{mode}   |   {width}% × {height}%   |   {playback}");
+    }
+    if state.playing {
+        state.elapsed = (state.elapsed + time.delta_secs()) % 4.;
+    } else if !state.is_added() {
+        return;
+    }
+    let (sin, cos) = (state.elapsed * std::f32::consts::TAU / 4.).sin_cos();
+    for (motion, mut transform) in &mut items {
+        match motion {
+            ClipMotion::Move => transform.translation = Val2::percent(-50. * cos, -50. * sin),
+            ClipMotion::Scale => {
+                transform.scale = Vec2::new(1. + 0.5 * cos.max(0.), 1. + 0.5 * (-cos).max(0.));
+            }
+            ClipMotion::Rotate => transform.rotation = Rot2::radians(cos * 45.),
+        }
+    }
+}
+
+fn roundel() -> Image {
+    let mut image = Image::default();
+    let mut size = image.texture_descriptor.size;
+    size.width = 160;
+    size.height = 96;
+    image.resize(size);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let r = Vec2::new(x as f32 - 80., y as f32 - 48.).length();
+            let color = if r < 30. {
+                GOLD
+            } else if r < 38. {
+                TEAL
+            } else {
+                BLUE
+            };
+            image
+                .set_color_at(x, y, color)
+                .expect("in-bounds RGBA pixel");
+        }
+    }
+    image
+}
+
 fn image_frames(commands: &mut Commands, stage: Entity) {
     // Use a locally generated roundel so nonuniform stretching is easy to see.
     commands.queue(move |world: &mut World| {
-        let mut image = Image::default();
-        let mut size = image.texture_descriptor.size;
-        size.width = 160;
-        size.height = 96;
-        image.resize(size);
-        for y in 0..size.height {
-            for x in 0..size.width {
-                let r = Vec2::new(x as f32 - 80., y as f32 - 48.).length();
-                let color = if r < 30. {
-                    GOLD
-                } else if r < 38. {
-                    TEAL
-                } else {
-                    BLUE
-                };
-                image
-                    .set_color_at(x, y, color)
-                    .expect("in-bounds RGBA pixel");
-            }
-        }
-        let handle = world.resource_mut::<Assets<Image>>().add(image);
+        let handle = world.resource_mut::<Assets<Image>>().add(roundel());
         let mut commands = world.commands();
         for (name, mode) in [
             ("Auto", NodeImageMode::Auto),
@@ -444,6 +577,81 @@ fn restore_scale(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn debug_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, update_overflow_debug);
+        let world = app.world_mut();
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(1));
+        let root = world.spawn(Node::default()).id();
+        assert!(spawn("overflow_debug", root, &mut world.commands()));
+        world.flush();
+        app.update();
+        app
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        for &key in keys {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    #[test]
+    fn debug_frames_cycle_clipping_and_size() {
+        let mut app = debug_app();
+        let mut frames = app.world_mut().query_filtered::<&Node, With<ClipFrame>>();
+        for (mode, width, height) in [
+            (Overflow::clip(), 100, 100),
+            (Overflow::visible(), 100, 30),
+            (Overflow::clip_y(), 30, 100),
+            (Overflow::clip_x(), 100, 100),
+            (Overflow::clip(), 100, 30),
+        ] {
+            assert_eq!(frames.iter(app.world()).count(), 6);
+            for node in frames.iter(app.world()) {
+                assert_eq!(node.overflow, mode);
+                assert_eq!(node.width, percent(width));
+                assert_eq!(node.height, percent(height));
+            }
+            press(&mut app, &[KeyCode::KeyO, KeyCode::KeyS]);
+        }
+    }
+
+    #[test]
+    fn debug_controls_respect_gate_and_pause_motion() {
+        let mut app = debug_app();
+        let mut items = app
+            .world_mut()
+            .query_filtered::<&UiTransform, With<ClipMotion>>();
+        let initial: Vec<_> = items.iter(app.world()).copied().collect();
+        assert_eq!(initial.len(), 6);
+        app.insert_resource(ControlsBlocked(true));
+        press(&mut app, &[KeyCode::KeyO, KeyCode::KeyS, KeyCode::Space]);
+        let mut status = app.world_mut().query::<&OverflowDebug>();
+        let state = status.single(app.world()).unwrap();
+        assert_eq!((state.mode, state.size, state.playing), (0, 0, false));
+        assert!(items.iter(app.world()).eq(&initial));
+        app.insert_resource(ControlsBlocked(false));
+        press(&mut app, &[KeyCode::Space]);
+        let moved: Vec<_> = items.iter(app.world()).copied().collect();
+        assert!(initial.iter().zip(&moved).all(|(a, b)| a != b));
+        press(&mut app, &[KeyCode::Space]);
+        app.update();
+        assert!(items.iter(app.world()).eq(&moved));
+        press(&mut app, &[KeyCode::Space]);
+        assert_eq!(status.single(app.world()).unwrap().elapsed, 2.);
+    }
 
     #[test]
     fn named_areas_span_template_tracks() {
