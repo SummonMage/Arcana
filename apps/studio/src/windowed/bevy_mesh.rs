@@ -1,64 +1,13 @@
 //! Mirror native scene primitives without rebuilding the viewport on every edit.
 
 use super::{LiveSubject, StudioSession};
-use arcana_project::bevy_mesh::{MeshSpec, Shape, KIND};
+use arcana_project::bevy_mesh::MeshSpec;
+use arcana_runtime::bevy_extra_mesh::{material, primitive};
+use arcana_runtime::bevy_mesh::mesh_spec;
 use arcana_runtime::scene::parse_transform;
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use std::collections::HashMap;
-
-fn primitive(shape: Shape) -> Mesh {
-    match shape {
-        Shape::Cuboid => Cuboid::default().into(),
-        Shape::Sphere => Sphere::new(0.5).mesh().uv(32, 16),
-        Shape::Plane => Plane3d::default().mesh().size(1.0, 1.0).build(),
-        Shape::Cylinder => Cylinder::default().into(),
-        Shape::Cone => Cone::default().into(),
-        Shape::Frustum => ConicalFrustum {
-            height: 1.0,
-            ..default()
-        }
-        .into(),
-        // Normalize the native proportions so Transform.scale gives full extents.
-        Shape::Capsule => Mesh::from(Capsule3d::new(0.25, 0.5)).scaled_by(Vec3::new(2.0, 1.0, 2.0)),
-        Shape::Torus => Mesh::from(Torus::new(0.25, 0.5)).scaled_by(Vec3::new(1.0, 4.0, 1.0)),
-        Shape::Tetrahedron => Tetrahedron::new(
-            Vec3::new(0.5, 0.5, 0.5),
-            Vec3::new(-0.5, -0.5, 0.5),
-            Vec3::new(-0.5, 0.5, -0.5),
-            Vec3::new(0.5, -0.5, -0.5),
-        )
-        .into(),
-    }
-}
-
-fn material(spec: MeshSpec) -> StandardMaterial {
-    let [r, g, b] = spec.color.map(|v| v as f32);
-    let [er, eg, eb] = spec.emissive.map(|v| v as f32);
-    let emission = Color::srgb(er, eg, eb).to_linear();
-    let strength = spec.emissive_strength as f32;
-    let mut material = StandardMaterial {
-        base_color: Color::srgba(r, g, b, spec.alpha as f32),
-        metallic: spec.metallic as f32,
-        perceptual_roughness: spec.roughness as f32,
-        reflectance: spec.reflectance as f32,
-        emissive: LinearRgba::rgb(
-            emission.red * strength,
-            emission.green * strength,
-            emission.blue * strength,
-        ),
-        double_sided: spec.double_sided,
-        unlit: spec.unlit,
-        ..default()
-    };
-    if spec.alpha < 1.0 {
-        material.alpha_mode = AlphaMode::Blend;
-    }
-    if spec.double_sided {
-        material.cull_mode = None;
-    }
-    material
-}
 
 #[derive(Component, PartialEq)]
 pub(super) struct AuthoredMesh {
@@ -94,13 +43,7 @@ pub(super) fn sync(
         old.insert(&subject.0, (id, state, mat));
     }
     for entity in session.scene().into_iter().flat_map(|s| &s.entities) {
-        let Some(spec) = entity
-            .components
-            .iter()
-            .rev()
-            .find(|c| c.kind == KIND)
-            .and_then(|c| MeshSpec::parse(&c.data))
-        else {
+        let Some(spec) = mesh_spec(entity) else {
             continue;
         };
         let pose = entity
@@ -148,6 +91,7 @@ pub(super) fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcana_project::bevy_mesh::{Shape, KIND};
     use arcana_project::{Component, EntityId, Scene};
     use bevy::camera::primitives::MeshAabb;
     use serde_json::json;

@@ -419,7 +419,16 @@ fn has_viewport_geometry(entity: &SceneEntity) -> bool {
         return true;
     }
     // A scene-wide effect should not create a cube or affect camera bounds.
-    let effect = |kind: &str| matches!(kind, bevy_light::KIND | bevy_camera::KIND | bevy_hud::KIND);
+    let effect = |kind: &str| {
+        matches!(
+            kind,
+            bevy_light::KIND
+                | bevy_camera::KIND
+                | bevy_hud::KIND
+                | arcana_project::bevy_gizmo::KIND
+                | arcana_project::bevy_sprite::KIND
+        )
+    };
     if entity.components.iter().any(|c| effect(&c.kind))
         && entity
             .components

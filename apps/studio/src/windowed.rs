@@ -2,6 +2,7 @@
 
 mod author;
 mod bevy_camera;
+mod bevy_effects;
 mod bevy_hud;
 mod bevy_light;
 mod bevy_mesh;
@@ -11,12 +12,12 @@ mod chat;
 mod composer;
 mod content_tools;
 mod game_capture;
+mod generation_ports;
 mod live;
 mod material_tools;
 mod model_preview;
 mod model_refine;
 mod model_review;
-mod generation_ports;
 mod modeling;
 mod modeling_examples;
 mod modeling_gpu;
@@ -207,11 +208,19 @@ struct Editor {
 
 impl Editor {
     fn chat(&self) -> &chat::ChatState {
-        if self.modeling.open { &self.model_chat } else { &self.scene_chat }
+        if self.modeling.open {
+            &self.model_chat
+        } else {
+            &self.scene_chat
+        }
     }
 
     fn chat_mut(&mut self) -> &mut chat::ChatState {
-        if self.modeling.open { &mut self.model_chat } else { &mut self.scene_chat }
+        if self.modeling.open {
+            &mut self.model_chat
+        } else {
+            &mut self.scene_chat
+        }
     }
 
     fn has_visible_proposal(&self) -> bool {
@@ -292,7 +301,10 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             chat_open: preferences.chat_starts_open,
             ..default()
         },
-        model_chat: chat::ChatState { chat_open: true, ..default() },
+        model_chat: chat::ChatState {
+            chat_open: true,
+            ..default()
+        },
         status: "Ready".into(),
         ..default()
     };
@@ -329,6 +341,17 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             fog::FogPlugin,
         ))
         .add_plugins(settings::SettingsPlugin)
+        .add_plugins((
+            arcana_runtime::bevy_gizmo::BevyGizmoPlugin,
+            arcana_runtime::bevy_sprite::plugin,
+        ))
+        .init_resource::<arcana_runtime::bevy_controls::ControlsBlocked>()
+        .add_systems(
+            Update,
+            (bevy_effects::sync, arcana_runtime::bevy_controls::update)
+                .chain()
+                .after(bevy_motion::sync),
+        )
         .insert_resource(session)
         .insert_resource(editor)
         .insert_resource(preferences)
@@ -365,7 +388,12 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .add_systems(Startup, branding::set_app_icon)
         .add_systems(
             Update,
-            (modeling::sync, modeling::sync_sections, modeling::scroll, model_preview::update),
+            (
+                modeling::sync,
+                modeling::sync_sections,
+                modeling::scroll,
+                model_preview::update,
+            ),
         )
         .add_systems(
             PreUpdate,
@@ -587,14 +615,17 @@ fn build_ui(
                 .with_children(|body| {
                     scene_tree::build(body, &style);
                     body.spawn(divider(DockSide::Tree, &style));
-                    body.spawn((chat::Mount::Scene, Node {
-                        flex_grow: 1.0,
-                        flex_basis: Val::ZERO,
-                        min_width: Val::ZERO,
-                        padding: UiRect::all(Val::Px(12.0)),
-                        flex_direction: FlexDirection::Column,
-                        ..default()
-                    }))
+                    body.spawn((
+                        chat::Mount::Scene,
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: Val::ZERO,
+                            min_width: Val::ZERO,
+                            padding: UiRect::all(Val::Px(12.0)),
+                            flex_direction: FlexDirection::Column,
+                            ..default()
+                        },
+                    ))
                     .with_children(|view| {
                         chat::build(view, &style, editor.scene_chat.chat_open);
                         scene_tree::build_launcher(view, &style);
@@ -840,7 +871,8 @@ fn resize_docks(
         DockSide::ModelInspector => model_open,
     };
     let hovered = dividers.iter().find_map(|(divider, hit, _, _)| {
-        (enabled && cursor.is_some() && visible(divider.0) && hit.cursor_over()).then_some(divider.0)
+        (enabled && cursor.is_some() && visible(divider.0) && hit.cursor_over())
+            .then_some(divider.0)
     });
     if !enabled
         || !mouse.pressed(MouseButton::Left)
@@ -1041,9 +1073,11 @@ fn keyboard(
                             command.insert("\n");
                             None
                         }
-                        Key::Enter if !control && !super_key && !event.repeat => {
-                            Some(if media { Action::Model(modeling::Command::RunMedia) } else { Action::Author })
-                        }
+                        Key::Enter if !control && !super_key && !event.repeat => Some(if media {
+                            Action::Model(modeling::Command::RunMedia)
+                        } else {
+                            Action::Author
+                        }),
                         Key::Escape => {
                             editor.modeling.blur_prompt();
                             chat::dismiss(&mut editor);
@@ -1138,7 +1172,8 @@ fn dropped_proposals(
                 .iter()
                 .any(|supported| extension.eq_ignore_ascii_case(supported))
         });
-        if editor.chat().chat_open && (image_extension || (over_chat && extension != Some("json"))) {
+        if editor.chat().chat_open && (image_extension || (over_chat && extension != Some("json")))
+        {
             images.push(path_buf.clone());
             continue;
         }
@@ -1265,8 +1300,7 @@ fn record_submission(chat: &mut chat::ChatState) -> u64 {
         .collect();
     chat.reference_error = None;
     chat.command.submitted(prompt.clone());
-    chat
-        .chat_history
+    chat.chat_history
         .turns_mut(conversation)
         .push(author::Turn {
             prompt,
@@ -1683,7 +1717,10 @@ mod tests {
 
         let mut app = App::new();
         app.insert_resource(Editor {
-            scene_chat: chat::ChatState { command: "draft".into(), ..default() },
+            scene_chat: chat::ChatState {
+                command: "draft".into(),
+                ..default()
+            },
             ..default()
         })
         .insert_resource(StudioSession::new())
@@ -1731,7 +1768,10 @@ mod tests {
         assert!(editor.chat_open && editor.chat_focus);
         assert_eq!(editor.command.text(), "draft");
 
-        app.world_mut().resource_mut::<Editor>().chat_mut().chat_focus = false;
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .chat_mut()
+            .chat_focus = false;
         press_space(&mut app, primary, false);
         press_space(&mut app, primary, true);
         let editor = app.world().resource::<Editor>().chat();
@@ -1742,9 +1782,15 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .release(KeyCode::ControlRight);
         press_space(&mut app, primary, false);
-        assert_eq!(app.world().resource::<Editor>().chat().command.text(), "draft ");
+        assert_eq!(
+            app.world().resource::<Editor>().chat().command.text(),
+            "draft "
+        );
 
-        app.world_mut().resource_mut::<Editor>().chat_mut().chat_focus = false;
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .chat_mut()
+            .chat_focus = false;
         for (key_code, logical_key, state) in [
             (KeyCode::ControlLeft, Key::Control, ButtonState::Pressed),
             (KeyCode::Space, Key::Space, ButtonState::Pressed),
@@ -1802,7 +1848,10 @@ mod tests {
         image::RgbImage::new(2, 2).save(&image).unwrap();
         let mut app = App::new();
         app.insert_resource(Editor {
-            scene_chat: chat::ChatState { chat_open: true, ..default() },
+            scene_chat: chat::ChatState {
+                chat_open: true,
+                ..default()
+            },
             ..default()
         })
         .insert_resource(StudioSession::new())
@@ -1819,7 +1868,13 @@ mod tests {
         });
         app.update();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while app.world().resource::<Editor>().chat().reference_job.is_some() {
+        while app
+            .world()
+            .resource::<Editor>()
+            .chat()
+            .reference_job
+            .is_some()
+        {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
             app.update();
@@ -1855,7 +1910,9 @@ mod tests {
         editor.scene_chat.command = "Fix the proportions".into();
         record_chat_submission(&mut editor);
         assert_eq!(editor.scene_chat.references.len(), 1);
-        let staged = editor.scene_chat.references[0].write_to(temp.path(), 0).unwrap();
+        let staged = editor.scene_chat.references[0]
+            .write_to(temp.path(), 0)
+            .unwrap();
         assert_eq!(image::open(staged).unwrap().to_rgb8(), pixels);
         let turns = editor.scene_chat.chat_history.turns_mut(original);
         assert_eq!(turns.len(), 2);

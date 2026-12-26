@@ -575,7 +575,8 @@ pub(super) fn cancel(editor: &mut Editor) {
     }
     editor.model_draft = None;
     if let Some(turn) = editor
-        .scene_chat.chat_history
+        .scene_chat
+        .chat_history
         .turns_mut(editor.author_conversation)
         .last_mut()
     {
@@ -641,8 +642,14 @@ fn run_turn(
                     query.svg.as_deref(),
                     |image| {
                         model_seed::hunyuan(image, |message| {
-                            anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "authoring cancelled");
-                            anyhow::ensure!(Instant::now() < deadline, "{MAGE_TURN_TIMEOUT_MESSAGE}");
+                            anyhow::ensure!(
+                                !cancelled.load(Ordering::Relaxed),
+                                "authoring cancelled"
+                            );
+                            anyhow::ensure!(
+                                Instant::now() < deadline,
+                                "{MAGE_TURN_TIMEOUT_MESSAGE}"
+                            );
                             let _ = events.send(Event::Tool(message.to_owned()));
                             Ok(())
                         })
@@ -808,13 +815,19 @@ fn tool_loop_with_seed(
                 let result = seed(query, review);
                 let label = match &result {
                     Ok(value) if value["method"] == "Hunyuan" => "Hunyuan seed generated".into(),
-                    Ok(value) => value["reason"].as_str().unwrap_or("Direct Sculta fallback").to_owned(),
+                    Ok(value) => value["reason"]
+                        .as_str()
+                        .unwrap_or("Direct Sculta fallback")
+                        .to_owned(),
                     Err(_) => "Model seed not generated".into(),
                 };
-                (match result {
-                    Ok(value) => value,
-                    Err(error) => json!({"error": error}),
-                }, label)
+                (
+                    match result {
+                        Ok(value) => value,
+                        Err(error) => json!({"error": error}),
+                    },
+                    label,
+                )
             }
             Ok(ToolCall::ModelReview(action)) => {
                 if model_calls == MAX_MODEL_CALLS {
@@ -1317,6 +1330,9 @@ fn live_visual_edit(review: &Pending, session: &StudioSession) -> bool {
                 | bevy_motion::KIND
                 | bevy_camera::KIND
                 | bevy_hud::KIND
+                | arcana_project::bevy_controls::KIND
+                | arcana_project::bevy_gizmo::KIND
+                | arcana_project::bevy_sprite::KIND
         )
     };
     let visual = |entity: &arcana_project::Entity| {
@@ -1413,7 +1429,8 @@ pub(super) fn poll(
     let conversation = editor.author_conversation;
     let active = editor.scene_chat.chat_history.active_id() == conversation;
     let turn = editor
-        .scene_chat.chat_history
+        .scene_chat
+        .chat_history
         .turns_mut(conversation)
         .last_mut()
         .expect("a job has a chat turn");
@@ -1497,7 +1514,8 @@ pub(super) fn poll(
             };
             if let Some(error) = error {
                 editor
-                    .scene_chat.chat_history
+                    .scene_chat
+                    .chat_history
                     .turns_mut(conversation)
                     .last_mut()
                     .unwrap()
@@ -2307,7 +2325,10 @@ pyramid(0.9,0.5,0.1,0.35,1,1.35)"#;
             },
         ).unwrap();
         assert_eq!(rounds, 5);
-        assert_eq!(generation_count, 1, "both Sculta drafts reuse the same seed");
+        assert_eq!(
+            generation_count, 1,
+            "both Sculta drafts reuse the same seed"
+        );
         assert_eq!(
             review.seed_notes(),
             "Model `trail-lantern`: Hunyuan generated a 4-triangle seed.\n"
@@ -2391,7 +2412,9 @@ pyramid(0.9,0.5,0.1,0.35,1,1.35)"#;
         execute(Action::Apply, &mut editor, &mut session);
         assert!(editor.pending.is_none(), "{}", editor.status);
         assert_eq!(session.content_model_bytes("trail-lantern").unwrap(), bytes);
-        assert!(std::fs::read_to_string(seed_path).unwrap().contains("f 1 3 2"));
+        assert!(std::fs::read_to_string(seed_path)
+            .unwrap()
+            .contains("f 1 3 2"));
         assert_eq!(
             session.scene().unwrap().entities.len(),
             before.entities.len() + 2
