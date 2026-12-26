@@ -335,6 +335,21 @@ fn animate(
     }
 }
 
+// Bevy 0.20.1 swap-removes component data and queues a MeshTag write for the
+// displaced entity. When an entire grid is despawned together that entity
+// may already be gone. Remove from the tail of the actual GPU array first.
+#[derive(Component)]
+struct CellGrid;
+
+fn order_cells_for_teardown(
+    mut grids: Query<&mut Children, With<CellGrid>>,
+    tags: Query<&MeshTag, With<Cell>>,
+) {
+    for mut grid in &mut grids {
+        grid.sort_by_key(|e| std::cmp::Reverse(tags.get(*e).unwrap().value));
+    }
+}
+
 pub(super) fn plugin(app: &mut App) {
     if !app.world().contains_resource::<AssetServer>()
         || !app.world().contains_resource::<Assets<ShaderBuffer>>()
@@ -343,6 +358,7 @@ pub(super) fn plugin(app: &mut App) {
     {
         return;
     }
+    app.add_systems(Last, order_cells_for_teardown);
     let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
     for (index, source) in programs::sources().into_iter().enumerate() {
         shaders.insert(
@@ -622,6 +638,11 @@ fn spatial(world: &mut World, root: Entity, demo: Demo) {
                 };
                 material = Some(add(world, Palette { buffer }));
             }
+            let root = if demo == Demo::Components {
+                world.spawn((CellGrid, Transform::default(), Visibility::default(), ChildOf(root))).id()
+            } else {
+                root
+            };
             for i in 0..135 {
                 let transform = at((i % 15) as f32 * 0.68 - 4.76, (i / 15) as f32 * 0.64 - 2.56, 0.43);
                 let index = (i + i / 15 * 3) % palette.len();
