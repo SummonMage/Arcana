@@ -337,6 +337,7 @@ fn edit(
 fn inspect(
     samples: Query<EntityRef, With<Sample>>,
     mut panels: Query<(&Inspector, &mut Text), Without<Sample>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
 ) {
     for (panel, mut text) in &mut panels {
         let Ok(sample) = samples.get(panel.targets[panel.selected]) else {
@@ -355,9 +356,15 @@ fn inspect(
                 body.push_str(&format!("  {marker} {label}\n"));
             }
         }
+        // A Bevy allocator ID changes on every reload; use the stable scene
+        // position by default and expose the live ID for debugging on demand.
+        let identity = if keys.as_ref().is_some_and(|k| k.pressed(KeyCode::KeyI)) {
+            format!("{:?}", sample.id())
+        } else {
+            format!("#{} [I: ID]", panel.selected + 1)
+        };
         body.push_str(&format!(
-            "{name}   /   {:?}\nYaw   {:.1} deg\nScale   {:.2}",
-            sample.id(),
+            "{name}   /   {identity}\nYaw   {:.1} deg\nScale   {:.2}",
             yaw.to_degrees(),
             transform.scale.x
         ));

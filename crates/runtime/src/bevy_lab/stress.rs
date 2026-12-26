@@ -79,7 +79,13 @@ fn stage(world: &mut World, root: Entity, scene: Option<Scene>) -> Entity {
             View { camera, quadrant: split.then_some(index) },
             Camera {
                 is_active: false,
-                clear_color: ClearColorConfig::None,
+                // The 2D overlay can have its own main texture (different MSAA).
+                // Clear that layer before compositing, rather than loading old frames.
+                clear_color: if scene.is_none() {
+                    ClearColorConfig::Custom(Color::NONE)
+                } else {
+                    ClearColorConfig::None
+                },
                 ..default()
             },
             Msaa::Off,
@@ -145,6 +151,12 @@ fn follow(
 
 fn color(i: usize) -> Color {
     Color::hsl((185 + i * 13 % 180) as f32, 0.8, 0.62)
+}
+
+// Overlapping sprites are sorted by world z. Use the workload ordinal rather
+// than letting equal-depth ties depend on entity extraction order after reload.
+fn sprite_z(i: usize) -> f32 {
+    i as f32 * 0.001
 }
 
 enum Grid {
@@ -340,12 +352,11 @@ impl Population {
     fn spawn(&self, world: &mut World, stage: Entity, range: std::ops::Range<usize>) {
         match self {
             Self::Sprites => {
-                world.spawn_batch(range.map(|i| (
-                    Sprite::from_color(color(i), Vec2::splat(11.)),
-                    bouncing(i, 1., 0.),
-                    LAYER,
-                    ChildOf(stage),
-                )));
+                world.spawn_batch(range.map(|i| {
+                    let (mut transform, motion) = bouncing(i, 1., 0.);
+                    transform.translation.z = sprite_z(i);
+                    (Sprite::from_color(color(i), Vec2::splat(11.)), transform, motion, LAYER, ChildOf(stage))
+                }));
             }
             Self::Cubes(mesh, palette) => {
                 world.spawn_batch(range.map(|i| {
@@ -467,7 +478,7 @@ fn sprites(world: &mut World, root: Entity, bounce: bool) {
         return bevymark(world, root, stage, Population::Sprites);
     }
     world.spawn_batch((0..2048).map(|i| {
-        let pos = Vec3::new((i % 64) as f32 * 15. - 472.5, (i / 64) as f32 * 16. - 248., 0.);
+        let pos = Vec3::new((i % 64) as f32 * 15. - 472.5, (i / 64) as f32 * 16. - 248., sprite_z(i));
         let motion = (Transform::from_translation(pos), Motion::Wave(pos, i as f32 * 0.14));
         (Sprite::from_color(color(i), Vec2::splat(11.)), motion, LAYER, ChildOf(stage))
     }));
@@ -502,7 +513,7 @@ fn atlas(world: &mut World, root: Entity) {
         let mut sprite = Sprite::from_atlas_image(image.clone(), TextureAtlas { layout: layout.clone(), index: i % 8 });
         sprite.color = color(i);
         sprite.custom_size = Some(Vec2::splat(26.));
-        let pos = Vec3::new((i % 32) as f32 * 31. - 480.5, (i / 32) as f32 * 26. - 247., 0.);
+        let pos = Vec3::new((i % 32) as f32 * 31. - 480.5, (i / 32) as f32 * 26. - 247., sprite_z(i));
         (sprite, Frame(i % 8), Transform::from_translation(pos), Motion::Wave(pos, i as f32 * 0.3), LAYER, ChildOf(stage))
     }));
 }
@@ -527,7 +538,7 @@ fn components(world: &mut World, root: Entity) {
         let phase = i as f32 * 0.1;
         (
             Sprite::from_color(color(i), Vec2::splat(18.)),
-            Transform::from_xyz((i % 32) as f32 * 30. - 465., (i / 32) as f32 * 32. - 240., 0.),
+            Transform::from_xyz((i % 32) as f32 * 30. - 465., (i / 32) as f32 * 32. - 240., sprite_z(i)),
             Channel::<0>(phase),
             Channel::<1>(phase * 1.1),
             Channel::<2>(phase * 1.2),
@@ -726,6 +737,27 @@ mod tests {
 
     fn count<T: Component>(world: &mut World) -> usize {
         world.query::<&T>().iter(world).count()
+    }
+
+    #[test]
+    fn sprite_fields_start_with_a_clean_layer_and_no_depth_ties() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<TextureAtlasLayout>>();
+        let camera = world.spawn(Camera3d::default()).id();
+        for id in ["bevymark", "many_sprites", "many_animated_sprites", "many_components"] {
+            let root = world.spawn((Node::default(), UiTargetCamera(camera))).id();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            let view = world.query_filtered::<&Camera, With<Camera2d>>().single(&world).unwrap();
+            assert!(matches!(view.clear_color, ClearColorConfig::Custom(c) if c == Color::NONE), "{id}");
+            let mut depths: Vec<_> = world.query_filtered::<&Transform, With<Sprite>>()
+                .iter(&world).map(|t| t.translation.z).collect();
+            depths.sort_unstable_by(f32::total_cmp);
+            assert!(depths.len() > 1 && depths.windows(2).all(|pair| pair[0] < pair[1]), "{id}");
+            world.despawn(root);
+            world.flush();
+        }
     }
 
     #[test]

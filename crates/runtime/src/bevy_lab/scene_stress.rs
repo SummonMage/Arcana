@@ -52,7 +52,9 @@ fn setup(
         ));
         let side = grid.side;
         let spacing = 14. / side as f32;
-        let mesh = meshes.add(Cuboid::new(spacing * 0.91, spacing * 0.91, 0.2));
+        // The wall is 11 units high. Overlapping rows would have coplanar
+        // front faces, leaving their colour up to the GPU's draw order.
+        let mesh = meshes.add(Cuboid::new(spacing * 0.91, 10. / side as f32, 0.2));
         let white = materials.add(StandardMaterial { base_color: Color::WHITE, ..default() });
         if !grid.lights {
             commands.spawn((DirectionalLight::default(), Transform::from_xyz(2., 1., 4.).looking_at(Vec3::ZERO, Vec3::Y), LAYER, ChildOf(root)));
