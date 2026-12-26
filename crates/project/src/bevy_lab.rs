@@ -96,6 +96,9 @@ pub const IDS: &[&str] = &[
     "feathers_counter", "feathers_number_input",
     "feathers_gallery", "feathers_system_fonts", "feathers_fallback_fonts", "feathers_dock",
     "testbed_feathers",
+    "meshlet", "many_meshlet_materials", "hotpatching_systems", "solari", "solari_reflections",
+    "render_recovery", "web_asset", "custom_phase_item", "custom_render_phase",
+    "mesh_shader_intro",
     "bevy_city", "bistro", "caldera_hotel", "zero_day", "mipmap_generator",
     "mipmap_generator:load_gltf", "mipmap_generator:test_image", "mipmap_generator:test_compression",
 ];

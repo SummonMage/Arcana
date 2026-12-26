@@ -90,6 +90,9 @@ fn lab_update_and_undo() {
         "feathers_gallery", "feathers_number_input", "feathers_dock", "gltf_extension_mesh_2d",
         "gltf_extension_blend_graph", "custom_gltf_vertex_attribute", "manual_material",
         "custom_shader_instancing", "specialized_mesh_pipeline", "fullscreen_material",
+        "custom_render_phase", "custom_phase_item", "meshlet", "solari_reflections",
+        "hotpatching_systems", "render_recovery", "web_asset",
+        "mesh_shader_intro",
     ] {
         eprintln!("updating lab {id}");
         let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[

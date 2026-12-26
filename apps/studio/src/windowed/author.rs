@@ -1682,7 +1682,7 @@ mod tests {
             applied += 1;
         }
         assert_eq!(applied + unsupported, 460);
-        assert!(applied >= 72);
+        assert_eq!(unsupported, 0, "missing Studio example starters");
         eprintln!("Studio chat: {applied} applied and undone, {unsupported} unsupported");
     }
 
@@ -1707,7 +1707,7 @@ mod tests {
             assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             count += 1;
         }
-        assert!(count >= 72, "only {count} executable examples");
+        assert_eq!(count, 460, "only {count} executable examples");
         eprintln!("Applied and undid {count} native example starters");
     }
 

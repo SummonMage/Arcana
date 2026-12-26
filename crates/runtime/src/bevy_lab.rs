@@ -8,6 +8,7 @@ mod animation;
 mod app_extra;
 mod assets;
 mod cameras;
+mod clusters;
 mod compress;
 mod compute;
 mod devtools;
@@ -25,13 +26,17 @@ mod large;
 mod layout;
 mod lifecycle;
 mod lighting;
+mod live_swap;
 mod math;
 mod materials;
+mod mesh_shader;
 mod mobile;
 pub use mobile::mobile_main;
 mod pacing;
 mod picking;
 mod postfx;
+mod raytrace;
+mod recovery;
 mod reflection;
 mod remote;
 mod shaders;
@@ -43,6 +48,8 @@ mod textedit;
 mod typography;
 mod ui_fx;
 mod usage;
+mod visualtools;
+mod webasset;
 mod widgets;
 mod window;
 
@@ -54,6 +61,7 @@ pub fn plugin(app: &mut App) {
     animation::plugin(app);
     app_extra::plugin(app);
     cameras::plugin(app);
+    clusters::plugin(app);
     compress::plugin(app);
     compute::plugin(app);
     devtools::plugin(app);
@@ -67,12 +75,16 @@ pub fn plugin(app: &mut App) {
     large::plugin(app);
     layout::plugin(app);
     lighting::plugin(app);
+    live_swap::plugin(app);
     math::plugin(app);
     materials::plugin(app);
+    mesh_shader::plugin(app);
     mobile::plugin(app);
     pacing::plugin(app);
     picking::plugin(app);
     postfx::plugin(app);
+    raytrace::plugin(app);
+    recovery::plugin(app);
     shaders::plugin(app);
     sound::plugin(app);
     stepping::plugin(app);
@@ -81,6 +93,8 @@ pub fn plugin(app: &mut App) {
     typography::plugin(app);
     ui_fx::plugin(app);
     usage::plugin(app);
+    visualtools::plugin(app);
+    webasset::plugin(app);
     widgets::plugin(app);
     window::plugin(app);
 }
@@ -91,6 +105,7 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || animation::spawn(id, root, commands)
         || app_extra::spawn(id, root, commands)
         || cameras::spawn(id, root, commands)
+        || clusters::spawn(id, root, commands)
         || compress::spawn(id, root, commands)
         || compute::spawn(id, root, commands)
         || devtools::spawn(id, root, commands)
@@ -103,12 +118,16 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || headless::spawn(id, root, commands)
         || large::spawn(id, root, commands)
         || lighting::spawn(id, root, commands)
+        || live_swap::spawn(id, root, commands)
         || math::spawn(id, root, commands)
         || materials::spawn(id, root, commands)
+        || mesh_shader::spawn(id, root, commands)
         || mobile::spawn(id, root, commands)
         || pacing::spawn(id, root, commands)
         || picking::spawn(id, root, commands)
         || postfx::spawn(id, root, commands)
+        || raytrace::spawn(id, root, commands)
+        || recovery::spawn(id, root, commands)
         || shaders::spawn(id, root, commands)
         || sound::spawn(id, root, commands)
         || stepping::spawn(id, root, commands)
@@ -117,6 +136,8 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || typography::spawn(id, root, commands)
         || ui_fx::spawn(id, root, commands)
         || usage::spawn(id, root, commands)
+        || visualtools::spawn(id, root, commands)
+        || webasset::spawn(id, root, commands)
         || widgets::spawn(id, root, commands)
         || window::spawn(id, root, commands)
 }

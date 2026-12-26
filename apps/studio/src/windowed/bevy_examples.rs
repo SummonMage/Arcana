@@ -9,6 +9,7 @@ mod animation;
 mod app_extra;
 mod assets;
 mod cameras;
+mod clusters;
 mod compress;
 mod compute;
 mod devtools;
@@ -27,13 +28,17 @@ mod large;
 mod layout;
 mod lifecycle;
 mod lighting;
+mod live_swap;
 mod math;
 mod materials;
+mod mesh_shader;
 mod mobile;
 mod movement;
 mod pacing;
 mod picking;
 mod postfx;
+mod raytrace;
+mod recovery;
 mod reflection;
 mod remote;
 mod scenes;
@@ -48,6 +53,8 @@ mod textedit;
 mod typography;
 mod ui_fx;
 mod usage;
+mod visualtools;
+mod webasset;
 mod widgets;
 mod window;
 
@@ -306,8 +313,15 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| foxes::starter(id))
                 .or_else(|| math::starter(id))
                 .or_else(|| materials::starter(id))
+                .or_else(|| mesh_shader::starter(id))
                 .or_else(|| picking::starter(id))
                 .or_else(|| postfx::starter(id))
+                .or_else(|| clusters::starter(id))
+                .or_else(|| live_swap::starter(id))
+                .or_else(|| raytrace::starter(id))
+                .or_else(|| recovery::starter(id))
+                .or_else(|| visualtools::starter(id))
+                .or_else(|| webasset::starter(id))
                 .or_else(|| devtools::starter(id))
                 .or_else(|| gameplay::starter(id))
                 .or_else(|| gltf::starter(id))
