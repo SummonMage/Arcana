@@ -4,8 +4,6 @@ use crate::bevy_controls::{self, ControlsBlocked};
 use bevy::{
     app::{MainScheduleOrder, SubApp},
     ecs::{
-        batching::BatchingStrategy,
-        entity_disabling::Disabled,
         error::{BevyError, ErrorContext},
         query::{QueryData, QueryFilter},
         schedule::{
@@ -14,7 +12,6 @@ use bevy::{
         system::{RunSystemOnce, SystemId},
     },
     prelude::*,
-    tasks::{ComputeTaskPool, TaskPool},
 };
 
 pub(super) fn run(id: &str) -> Option<String> {
@@ -30,12 +27,8 @@ pub(super) fn run(id: &str) -> Option<String> {
         "custom_query_param" => custom_query(&mut world),
         "dynamic" => dynamic(&mut world),
         "message" => messages(&mut world),
-        "entity_disabling" => disabling(&mut world),
         "generic_system" => generic(&mut world),
-        "hierarchy" => hierarchy(&mut world),
         "immutable_components" => immutable(&mut world),
-        "iter_combinations" => combinations(&mut world),
-        "parallel_query" => parallel(&mut world),
         _ => return None,
     })
 }
@@ -366,19 +359,6 @@ fn messages(world: &mut World) -> String {
     )
 }
 
-fn disabling(world: &mut World) -> String {
-    world.spawn(Points(1));
-    let hidden = world.spawn((Points(2), Disabled)).id();
-    let mut normal = world.query::<&Points>();
-    let mut all = world.query_filtered::<&Points, Allow<Disabled>>();
-    let before = normal.iter(world).count();
-    let included = all.iter(world).count();
-    world.entity_mut(hidden).remove::<Disabled>();
-    let after = normal.iter(world).count();
-    assert_eq!((before, included, after), (1, 2, 2));
-    format!("Default: {before}; Allow<Disabled>: {included}; re-enabled: {after}")
-}
-
 fn generic(world: &mut World) -> String {
     #[derive(Component)]
     struct Menu;
@@ -401,27 +381,6 @@ fn generic(world: &mut World) -> String {
     assert_eq!((menus, levels), (2, 1));
     assert!(world.get_entity(level).is_err());
     format!("Menu closed: {menus} removed; level unloaded: {levels} removed")
-}
-
-fn hierarchy(world: &mut World) -> String {
-    let parent = world.spawn(Transform::from_xyz(4., 0., 0.)).id();
-    let child = world
-        .spawn((Transform::from_xyz(2., 0., 0.), ChildOf(parent)))
-        .id();
-    let locate = world.register_system(move |helper: TransformHelper| {
-        helper
-            .compute_global_transform(child)
-            .unwrap()
-            .translation()
-            .x
-    });
-    let before = world.run_system(locate).unwrap();
-    world.get_mut::<Transform>(parent).unwrap().translation.x += 3.;
-    let after = world.run_system(locate).unwrap();
-    assert_eq!((before, after), (6., 9.));
-    world.despawn(parent);
-    assert!(world.get_entity(child).is_err());
-    format!("Child world x: {before} → {after}; removing the parent also removed the child")
 }
 
 fn immutable(world: &mut World) -> String {
@@ -451,33 +410,6 @@ fn immutable(world: &mut World) -> String {
     assert_eq!(grid.get(&end), Some(&entity));
     assert!(!grid.contains_key(&start));
     format!("Tile moved {start} → {end}; {} indexed cell", grid.len())
-}
-
-#[derive(Component)]
-struct Velocity(Vec3);
-
-fn combinations(world: &mut World) -> String {
-    for x in [-2., 0., 2.] {
-        world.spawn((Transform::from_xyz(x, 0., 0.), Velocity(Vec3::ZERO)));
-    }
-    let mut bodies = world.query::<(&Transform, &mut Velocity)>();
-    let mut pairs = bodies.iter_combinations_mut::<2>(world);
-    let mut count = 0;
-    while let Some([(a, mut va), (b, mut vb)]) = pairs.fetch_next() {
-        let delta = b.translation - a.translation;
-        let impulse = delta.normalize() / delta.length_squared();
-        va.0 += impulse;
-        vb.0 -= impulse;
-        count += 1;
-    }
-    let mut speeds: Vec<_> = bodies.iter(world).map(|(_, v)| v.0.x).collect();
-    speeds.sort_by(f32::total_cmp);
-    assert_eq!(count, 3);
-    assert_eq!(speeds, [-0.3125, 0., 0.3125]);
-    format!(
-        "{count} gravitational pairs; x velocities {speeds:?}, net {}",
-        speeds.iter().sum::<f32>()
-    )
 }
 
 #[derive(Component)]
@@ -553,27 +485,6 @@ fn trigger_callbacks(
             commands.run_system(callback.1);
         }
     }
-}
-
-fn parallel(world: &mut World) -> String {
-    ComputeTaskPool::get_or_init(TaskPool::new);
-    for x in 0..128 {
-        world.spawn((
-            Transform::from_xyz(x as f32, 0., 0.),
-            Velocity(Vec3::Y * 4.),
-        ));
-    }
-    let mut sprites = world.query::<(&mut Transform, &Velocity)>();
-    sprites
-        .par_iter_mut(world)
-        .batching_strategy(BatchingStrategy::fixed(16))
-        .for_each(|(mut transform, velocity)| transform.translation += velocity.0 * 0.5);
-    let moved = sprites
-        .iter(world)
-        .filter(|(t, _)| t.translation.y == 2.)
-        .count();
-    assert_eq!(moved, 128);
-    format!("{moved} transforms moved +2 on Y in 0.5 s (batch size 16)")
 }
 
 #[cfg(test)]

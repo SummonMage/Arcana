@@ -9,10 +9,10 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "generic_reflection" => "Inspect a generic parameter and its concrete field type.",
         "reflection_types" => "Walk a reflected struct and list its field types.",
         "type_data" => "Construct a default pilot through registered type data.",
-        "mutation_by_reflection" => "Change an ECS component through its type ID and field path.",
+        "mutation_by_reflection" => "T: select height · S: select opacity · hold Up / Down to edit the same sprite through reflection.",
         "auto_register_static" => "Look up a derived type in Bevy’s automatic startup registry.",
-        "world_serialization" => "Save an ECS world to RON and restore it into a fresh world.",
-        "bsn" => "Spawn two BSN buttons and simulate pointer presses on their observers.",
+        "world_serialization" => "Left / Right: edit the amber mesh's X in a temporary RON save · Enter: reload both meshes in place.",
+        "bsn" => "Click OK or Cancel in the Bevy Scene Notation dialog to print and display the action.",
         _ => return None,
     };
     Some(super::lab(id, caption))

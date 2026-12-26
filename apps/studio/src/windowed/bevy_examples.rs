@@ -357,8 +357,9 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
     use arcana_runtime::{bevy_controls, bevy_gizmo, bevy_mesh, bevy_motion, bevy_sprite};
     use bevy::prelude::*;
     let mut app = App::new();
-    if id.starts_with("feathers_") || id == "testbed_feathers" {
+    if id.starts_with("feathers_") || matches!(id, "testbed_feathers" | "bsn" | "world_serialization") {
         app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default(), bevy::scene::ScenePlugin))
+            .register_type::<Transform>()
             .init_asset::<Font>()
             .init_asset::<Image>()
             .init_resource::<bevy::feathers::theme::UiTheme>()

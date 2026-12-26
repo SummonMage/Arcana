@@ -6,28 +6,17 @@ use bevy::{
     },
     input::common_conditions::input_just_pressed,
     prelude::*,
-    state::{
-        state::{setup_state_transitions_in_world, FreelyMutableState},
-        state_scoped::despawn_entities_on_exit_state,
-    },
-    time::{check_delayed_command_queues, DelayedCommandsExt},
 };
-use std::time::Duration;
 
 pub(super) fn run(id: &str) -> Option<String> {
     Some(match id {
         "relationships" => relationships(),
-        "removal_detection" => removal_detection(),
-        "fallible_params" => fallible_params(),
         "error_handling" => error_handling(),
         "startup_system" => startup_system(),
-        "delayed_commands" => delayed_commands(),
         "system_piping" => system_piping(),
-        "state_scoped" => state_scoped(),
         "system_closure" => system_closure(),
         "system_param" => system_param(),
         "nondeterministic_system_order" => system_order(),
-        "observers" => observers(),
         "observer_propagation" => observer_propagation(),
         "contiguous_query" => contiguous_query(),
         _ => return None,
@@ -71,25 +60,6 @@ fn relationships() -> String {
         "Drones tracking A: {before} → {}; B: {}",
         left.len(),
         right.len()
-    )
-}
-
-fn removal_detection() -> String {
-    #[derive(Component)]
-    struct Shield;
-
-    let mut world = World::new();
-    let drone = world.spawn((Drone, Shield)).id();
-    world.entity_mut(drone).remove::<Shield>();
-    let removed = world
-        .run_system_once(|mut lost: RemovedComponents<Shield>| lost.read().collect::<Vec<_>>())
-        .unwrap();
-    let alive = world.get::<Drone>(drone).is_some();
-    assert_eq!(removed, [drone]);
-    assert!(alive);
-    format!(
-        "Shield removals: {}; drone still alive: {alive}",
-        removed.len()
     )
 }
 
@@ -156,26 +126,6 @@ fn count_inputs(mut panels: Query<(&mut InputCounter, &mut Text)>) {
     }
 }
 
-fn fallible_params() -> String {
-    fn locate(drone: Single<Entity, With<Drone>>) -> Entity {
-        *drone
-    }
-
-    let mut world = World::new();
-    let outcomes = [0, 1, 2].map(|n| {
-        if n > 0 {
-            world.spawn(Drone);
-        }
-        match world.run_system_once(locate) {
-            Ok(_) => "ran",
-            Err(RunSystemError::Skipped(_)) => "skipped",
-            Err(error) => panic!("Unexpected Single failure: {error:?}"),
-        }
-    });
-    assert_eq!(outcomes, ["skipped", "ran", "skipped"]);
-    format!("Single (0 / 1 / 2 drones): {}", outcomes.join(" / "))
-}
-
 fn error_handling() -> String {
     fn launch(fuel: Res<Count>) -> Result {
         if fuel.0 == 0 {
@@ -218,26 +168,6 @@ fn startup_system() -> String {
     format!("Startup: {} run; Update: {} runs", f.startup, f.update)
 }
 
-fn delayed_commands() -> String {
-    let mut world = World::new();
-    world.init_resource::<Time>();
-    world
-        .run_system_once(|mut commands: Commands| {
-            commands.delayed().secs(1.0).spawn(Drone);
-        })
-        .unwrap();
-    let mut drones = world.query::<&Drone>();
-    let counts = [0, 500, 500].map(|ms| {
-        world
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(ms));
-        world.run_system_once(check_delayed_command_queues).unwrap();
-        drones.iter(&world).count()
-    });
-    assert_eq!(counts, [0, 0, 1]);
-    format!("Drones at 0 / 500 / 1000 ms: {counts:?}")
-}
-
 #[derive(Component)]
 struct Signal(u32);
 
@@ -254,36 +184,6 @@ fn system_piping() -> String {
     let (raw, scaled) = world.run_system_once(sample.pipe(amplify)).unwrap();
     assert_eq!((raw, scaled), (11, 33));
     format!("Sensor sum {raw} → In<u32> × 3 → {scaled}")
-}
-
-fn state_scoped() -> String {
-    #[derive(States, Clone, Debug, Hash, PartialEq, Eq)]
-    enum Screen {
-        Menu,
-        Flight,
-    }
-
-    let mut world = World::new();
-    world.init_resource::<Messages<StateTransitionEvent<Screen>>>();
-    world.insert_resource(State::new(Screen::Menu));
-    world.insert_resource(NextState::Pending(Screen::Flight));
-    setup_state_transitions_in_world(&mut world);
-    world.schedule_scope(StateTransition, |_, schedule| {
-        schedule.set_executor(SingleThreadedExecutor::new());
-        Screen::register_state(schedule);
-    });
-    let menu = world.spawn(DespawnOnExit(Screen::Menu)).id();
-    let drone = world.spawn(Drone).id();
-    world.run_schedule(StateTransition);
-    world
-        .run_system_once(despawn_entities_on_exit_state::<Screen>)
-        .unwrap();
-    let screen = world.resource::<State<Screen>>().get();
-    let menu_alive = world.get_entity(menu).is_ok();
-    let drone_alive = world.get_entity(drone).is_ok();
-    assert_eq!(*screen, Screen::Flight);
-    assert!(!menu_alive && drone_alive);
-    format!("{screen:?} | menu alive: {menu_alive}; drone alive: {drone_alive}")
 }
 
 fn system_closure() -> String {
@@ -351,37 +251,6 @@ fn system_order() -> String {
     format!("(Conflicts, value) unordered: {unordered:?}; +1 then ×2: {ordered:?}")
 }
 
-fn observers() -> String {
-    #[derive(EntityEvent)]
-    struct Ping {
-        entity: Entity,
-    }
-    #[derive(Resource, Default)]
-    struct Hits {
-        global: usize,
-        local: usize,
-    }
-
-    let mut world = World::new();
-    world.init_resource::<Hits>();
-    world.add_observer(|_: On<Ping>, mut hits: ResMut<Hits>| hits.global += 1);
-    let a = world
-        .spawn(Drone)
-        .observe(|_: On<Ping>, mut hits: ResMut<Hits>| hits.local += 1)
-        .id();
-    let b = world.spawn(Drone).id();
-    world.flush();
-    for entity in [a, b] {
-        world.trigger(Ping { entity });
-    }
-    let hits = world.resource::<Hits>();
-    assert_eq!((hits.global, hits.local), (2, 1));
-    format!(
-        "Pings heard globally: {}; on A only: {}",
-        hits.global, hits.local
-    )
-}
-
 fn observer_propagation() -> String {
     #[derive(EntityEvent)]
     #[entity_event(propagate, auto_propagate)]
@@ -446,6 +315,7 @@ fn contiguous_query() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn frame(app: &mut App, key: Option<KeyCode>) {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();

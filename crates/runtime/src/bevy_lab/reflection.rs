@@ -1,8 +1,6 @@
 use std::any::TypeId;
 
 use bevy::{
-    asset::AssetPlugin,
-    ecs::entity::EntityHashMap,
     prelude::*,
     reflect::{
         func::ArgList,
@@ -10,7 +8,6 @@ use bevy::{
         structs::DynamicStruct,
         ReflectRef, TypeRegistry, Typed,
     },
-    world_serialization::serde::WorldDeserializer,
 };
 use serde::de::DeserializeSeed;
 
@@ -141,17 +138,6 @@ pub(super) fn run(id: &str) -> Option<String> {
                 value.name, value.fuel
             )
         }
-        "mutation_by_reflection" => {
-            let mut app = App::new();
-            app.register_type::<Pilot>();
-            let world = app.world_mut();
-            let entity = world.spawn(pilot()).id();
-            let before = world.get::<Pilot>(entity)?.fuel;
-            let mut component = world.get_reflect_mut(entity, TypeId::of::<Pilot>()).ok()?;
-            *component.path_mut::<u32>("fuel").ok()? -= 12;
-            let after = world.get::<Pilot>(entity)?.fuel;
-            format!("ECS component · Pilot.fuel {before} → {after}")
-        }
         "auto_register_static" => {
             let app = App::new();
             let registry = app.world().resource::<AppTypeRegistry>().read();
@@ -161,111 +147,8 @@ pub(super) fn run(id: &str) -> Option<String> {
                 registration.type_info().type_path()
             )
         }
-        "world_serialization" => world_serialization()?,
-        "bsn" => bsn_buttons()?,
         _ => return None,
     })
-}
-
-fn world_serialization() -> Option<String> {
-    let mut registry = TypeRegistry::new();
-    registry.register::<Pilot>();
-    let mut source = World::new();
-    let entity = source.spawn(pilot()).id();
-    let scene = DynamicWorld::from_world_with(&source, &registry);
-    let text = scene.serialize(&registry).ok()?;
-
-    // Bevy requires an asset loader even for an asset-free world.
-    let mut app = App::new();
-    app.add_plugins(AssetPlugin::default());
-    let mut input = ron::Deserializer::from_str(&text).ok()?;
-    let scene = WorldDeserializer {
-        type_registry: &registry,
-        load_from_path: &mut app.world().resource::<AssetServer>(),
-    }
-    .deserialize(&mut input)
-    .ok()?;
-    let mut restored = World::new();
-    let mut map = EntityHashMap::default();
-    scene
-        .write_to_world_with(&mut restored, &mut map, &registry)
-        .ok()?;
-    let value = restored.get::<Pilot>(*map.get(&entity)?)?;
-    Some(format!(
-        "World RON · {} bytes → {} · fuel {}",
-        text.len(),
-        value.name,
-        value.fuel
-    ))
-}
-
-fn bsn_buttons() -> Option<String> {
-    use bevy::{
-        camera::NormalizedRenderTarget,
-        picking::{
-            backend::HitData,
-            events::{Pointer, PointerPress},
-            pointer::{Location, PointerButton, PointerId},
-        },
-        scene::ScenePlugin,
-        ui_widgets::Button,
-    };
-
-    #[derive(Resource, Default)]
-    struct Presses(Vec<String>);
-
-    fn button(label: &str) -> impl Scene {
-        bsn! {
-            Button
-            Children [ Text(label) ]
-        }
-    }
-
-    let mut app = App::new();
-    app.add_plugins((AssetPlugin::default(), ScenePlugin::default()))
-        .init_resource::<Presses>();
-    let world = app.world_mut();
-    let root = world
-        .spawn_scene(bsn! {
-            Node
-            Children [
-                @button("Ok")
-                on(|_: On<PointerPress>, mut log: ResMut<Presses>| {
-                    log.0.push("Ok".into());
-                })
-                --
-                @button("Cancel")
-                on(|_: On<PointerPress>, mut log: ResMut<Presses>| {
-                    log.0.push("Cancel".into());
-                })
-            ]
-        })
-        .ok()?
-        .id();
-    world.flush();
-    let buttons = world.get::<Children>(root)?.to_vec();
-    for entity in buttons {
-        world.trigger(PointerPress {
-            entity,
-            pointer: Pointer::new(
-                PointerId::Mouse,
-                Location {
-                    target: NormalizedRenderTarget::None {
-                        width: 1,
-                        height: 1,
-                    },
-                    position: Vec2::ZERO,
-                },
-            ),
-            button: PointerButton::Primary,
-            hit: HitData::new(Entity::PLACEHOLDER, 0.0, None, None),
-            count: 1,
-        });
-    }
-    Some(format!(
-        "BSN · simulated presses: {}",
-        world.resource::<Presses>().0.join(" → ")
-    ))
 }
 
 #[cfg(test)]
@@ -284,10 +167,7 @@ mod tests {
             ("generic_reflection", "Cargo<T> · item: u32"),
             ("reflection_types", "fuel: u32"),
             ("type_data", "fuel 0"),
-            ("mutation_by_reflection", "72 → 60"),
             ("auto_register_static", "::Pilot"),
-            ("world_serialization", "Nova · fuel 72"),
-            ("bsn", "Ok → Cancel"),
         ] {
             let result = run(id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(result.contains(expected), "{id}: {result}");

@@ -7,6 +7,7 @@ mod advanced;
 mod animation;
 mod app_extra;
 mod assets;
+mod async_work;
 mod cameras;
 mod clusters;
 mod compress;
@@ -14,6 +15,9 @@ mod compute;
 mod devtools;
 mod ecs_a;
 mod ecs_b;
+mod ecs_events;
+mod ecs_motion;
+mod ecs_tree;
 mod extra3d;
 mod feathers;
 mod flat_extra;
@@ -26,6 +30,7 @@ mod large;
 mod layout;
 mod lifecycle;
 mod lighting;
+mod live_reflection;
 mod live_swap;
 mod math;
 mod materials;
@@ -34,6 +39,7 @@ mod mobile;
 pub use mobile::mobile_main;
 mod pacing;
 mod picking;
+mod play_states;
 mod postfx;
 mod raytrace;
 mod recovery;
@@ -88,6 +94,12 @@ pub fn plugin(app: &mut App) {
     recovery::plugin(app);
     ecs_a::plugin(app);
     ecs_b::plugin(app);
+    ecs_events::plugin(app);
+    ecs_motion::plugin(app);
+    ecs_tree::plugin(app);
+    play_states::plugin(app);
+    live_reflection::plugin(app);
+    async_work::plugin(app);
     tasks::plugin(app);
     assets::alter::plugin(app);
     assets::compound::plugin(app);
@@ -145,6 +157,12 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || recovery::spawn(id, root, commands)
         || ecs_a::spawn(id, root, commands)
         || ecs_b::spawn(id, root, commands)
+        || ecs_events::spawn(id, root, commands)
+        || ecs_motion::spawn(id, root, commands)
+        || ecs_tree::spawn(id, root, commands)
+        || play_states::spawn(id, root, commands)
+        || live_reflection::spawn(id, root, commands)
+        || async_work::spawn(id, root, commands)
         || tasks::spawn(id, root, commands)
         || assets::alter::spawn(id, root, commands)
         || assets::compound::spawn(id, root, commands)
