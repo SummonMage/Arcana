@@ -1,6 +1,11 @@
 //! The window is a view of the session, not a second editable scene.
 
 mod author;
+mod bevy_camera;
+mod bevy_hud;
+mod bevy_light;
+mod bevy_mesh;
+mod bevy_motion;
 mod branding;
 mod chat;
 mod composer;
@@ -53,6 +58,9 @@ use serde_json::json;
 
 const TITLE_HEIGHT: f32 = 42.0;
 const DIVIDER_WIDTH: f32 = 6.0;
+
+#[derive(Component)]
+struct LiveSubject(arcana_project::EntityId);
 
 #[derive(Resource)]
 struct DockLayout {
@@ -343,6 +351,12 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
                 .chain()
                 .before(bevy::transform::TransformSystems::Propagate),
         )
+        .add_systems(
+            PostUpdate,
+            bevy_camera::sync
+                .after(viewport_navigation::apply_view)
+                .before(bevy::camera::CameraUpdateSystems),
+        )
         .init_resource::<viewport_navigation::Navigation>()
         .add_systems(
             Startup,
@@ -388,6 +402,17 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .add_systems(
             Update,
             (viewport::grid, viewport::preview_edits, resize_window),
+        )
+        .add_systems(
+            Update,
+            (
+                bevy_mesh::sync,
+                bevy_light::sync,
+                bevy_hud::sync,
+                bevy_motion::sync,
+            )
+                .chain()
+                .after(viewport::sync_scene),
         )
         .add_systems(
             PostUpdate,

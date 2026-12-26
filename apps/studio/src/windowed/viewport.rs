@@ -397,6 +397,19 @@ fn marker_pose(entity: &SceneEntity) -> Transform {
 }
 
 fn sky_only(entity: &SceneEntity) -> bool {
+    use arcana_project::{bevy_camera, bevy_hud, bevy_light, bevy_mesh, bevy_motion};
+
+    // Native meshes provide their own geometry. A light or a scene-wide
+    // effect should not create a placeholder cube just to carry a transform.
+    let effect = |kind: &str| matches!(kind, bevy_light::KIND | bevy_camera::KIND | bevy_hud::KIND);
+    if entity.components.iter().any(|c| c.kind == bevy_mesh::KIND)
+        || (entity.components.iter().any(|c| effect(&c.kind))
+            && entity.components.iter().all(|c| {
+                effect(&c.kind) || matches!(c.kind.as_str(), "Transform" | bevy_motion::KIND)
+            }))
+    {
+        return true;
+    }
     entity
         .components
         .iter()
@@ -535,13 +548,25 @@ pub(super) fn sync_scene(
             } else if markers.revision != Some(session.revision()) {
                 commands.entity(*bevy_id).despawn();
                 let bevy_id = commands
-                    .spawn((SceneMarker, Mesh3d(markers.mesh.clone()), material, pose))
+                    .spawn((
+                        SceneMarker,
+                        super::LiveSubject(entity.id.clone()),
+                        Mesh3d(markers.mesh.clone()),
+                        material,
+                        pose,
+                    ))
                     .id();
                 markers.entities.insert(entity.id.clone(), bevy_id);
             }
         } else {
             let bevy_id = commands
-                .spawn((SceneMarker, Mesh3d(markers.mesh.clone()), material, pose))
+                .spawn((
+                    SceneMarker,
+                    super::LiveSubject(entity.id.clone()),
+                    Mesh3d(markers.mesh.clone()),
+                    material,
+                    pose,
+                ))
                 .id();
             markers.entities.insert(entity.id.clone(), bevy_id);
         }

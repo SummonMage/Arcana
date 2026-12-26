@@ -39,6 +39,31 @@ struct ComponentSpec {
 
 const COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec {
+        kind: arcana_project::bevy_mesh::KIND,
+        describe: arcana_project::bevy_mesh::DESCRIBE,
+        validate: arcana_project::bevy_mesh::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_light::KIND,
+        describe: arcana_project::bevy_light::DESCRIBE,
+        validate: arcana_project::bevy_light::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_motion::KIND,
+        describe: arcana_project::bevy_motion::DESCRIBE,
+        validate: arcana_project::bevy_motion::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_camera::KIND,
+        describe: arcana_project::bevy_camera::DESCRIBE,
+        validate: arcana_project::bevy_camera::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_hud::KIND,
+        describe: arcana_project::bevy_hud::DESCRIBE,
+        validate: arcana_project::bevy_hud::valid,
+    },
+    ComponentSpec {
         kind: "Transform",
         describe: r#"{"translation":[x,y,z],"rotation":[x,y,z,w],"scale":[x,y,z]}; translation required, unit quaternion and positive scale optional (identity/ones by default). Checkpoint translations are measured at the player's feet."#,
         validate: |data| {
