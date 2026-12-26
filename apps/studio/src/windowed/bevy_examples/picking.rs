@@ -4,7 +4,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "mesh_picking" => "Hover a mesh for surface normals. Drag to rotate.",
         "custom_hit_data" => "Point at the sphere to inspect its triangles and barycentric coordinates.",
         "debug_picking" => "Inspect pointer hits. Click a shape to select it.",
-        "dragdrop_picking" => "Drag a tile onto the board. Click placed tiles to remove them.",
+        "dragdrop_picking" => "Drag across the two targets. Release to place a dot, then click it to remove it.",
         "draggable_slider" => "Drag across the buttons with pointer capture on and off.",
         "sprite_picking" => "Drag the overlapping rings. Pick through transparent pixels.",
         "mesh_ray_cast" => "Aim at the mirrors to trace reflected mesh rays.",

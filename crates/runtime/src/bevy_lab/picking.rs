@@ -4,6 +4,7 @@ use bevy::{
     picking::{
         PickingSystems,
         backend::{HitData, PointerHits, ray::RayMap},
+        events::PointerState,
         mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings},
         pointer::{PointerInteraction, PointerLocation},
     },
@@ -66,6 +67,9 @@ pub(super) fn plugin(app: &mut App) {
                 .run_if(resource_exists::<Assets<Mesh>>)
                 .run_if(resource_exists::<RayMap>),
             project_2d.run_if(any_with_component::<ProjectionView>),
+            preview_drop
+                .run_if(any_with_component::<DragSource>)
+                .run_if(resource_exists::<PointerState>),
         ),
     );
 }
@@ -335,51 +339,85 @@ fn show_hits(
 }
 
 #[derive(Component)]
-struct Tile(Color);
+struct DragSource;
 
 #[derive(Component)]
-struct Cell;
+struct DropPreview;
+
+#[derive(Component)]
+struct Dropped;
 
 fn board(commands: &mut Commands, root: Entity) {
-    for (i, color) in [TEAL, GOLD, BLUE].into_iter().enumerate() {
-        let tile = commands.spawn((
-            Tile(color), BackgroundColor(color),
-            panel(12., 30. + i as f32 * 17., 18., 14.), ChildOf(root),
-        )).observe(lift).observe(move_tile).observe(reset_tile).id();
-        label(commands, tile, "Drag");
+    let source = commands.spawn((
+        DragSource, BackgroundColor(BLUE), panel(5., 41., 22., 18.), ChildOf(root),
+    )).id();
+    label(commands, source, "Drag me");
+    for left in [32., 65.] {
+        let target = commands.spawn((
+            BackgroundColor(DARK), panel(left, 25., 30., 50.), ChildOf(root),
+        )).observe(place).id();
+        label(commands, target, "Drop here");
+        commands.spawn((
+            DropPreview, circle(None), BackgroundColor(GOLD.with_alpha(0.5)),
+            Pickable::IGNORE, ChildOf(target),
+        ));
     }
-    for row in 0..3 {
-        for col in 0..4 {
-            commands.spawn((
-                Cell, BackgroundColor(DARK), ChildOf(root),
-                panel(39. + col as f32 * 12., 30. + row as f32 * 17., 11., 15.),
-            )).observe(place).observe(clear);
+}
+
+fn circle(position: Option<Vec3>) -> impl Bundle {
+    let mut node = Node {
+        position_type: PositionType::Absolute,
+        width: px(50),
+        height: px(50),
+        border_radius: BorderRadius::MAX,
+        ..default()
+    };
+    position_circle(&mut node, position);
+    (node, UiTransform::from_translation(Val2::percent(-50., -50.)))
+}
+
+fn position_circle(node: &mut Node, position: Option<Vec3>) {
+    if let Some(hit) = position {
+        node.display = Display::Flex;
+        // UI hit positions are relative to the target's center.
+        node.left = percent((hit.x + 0.5) * 100.);
+        node.top = percent((hit.y + 0.5) * 100.);
+    } else {
+        node.display = Display::None;
+    }
+}
+
+fn preview_drop(
+    pointers: Res<PointerState>,
+    mut sources: Query<(Entity, &mut BackgroundColor), With<DragSource>>,
+    mut previews: Query<(&ChildOf, &mut Node), With<DropPreview>>,
+) {
+    let Ok((source, mut color)) = sources.single_mut() else { return };
+    // Cancellation clears PointerState even when the source gets no DragEnd.
+    let drag = pointers.pointer_buttons.values().find(|state| state.dragging.contains_key(&source));
+    color.set_if_neq(BackgroundColor(if drag.is_some() { TEAL } else { BLUE }));
+    for (target, mut node) in &mut previews {
+        let position = drag
+            .and_then(|state| state.dragging_over.get(&target.parent()))
+            .and_then(|hit| hit.position);
+        if position.is_some() || node.display != Display::None {
+            position_circle(&mut node, position);
         }
     }
 }
 
-fn lift(event: On<PointerDragStart>, mut commands: Commands) {
-    commands.entity(event.entity).insert((Pickable::IGNORE, ZIndex(6)));
-}
-
-fn move_tile(event: On<PointerDrag>, mut tiles: Query<&mut UiTransform, With<Tile>>) {
-    if let Ok(mut transform) = tiles.get_mut(event.entity) {
-        transform.translation = Val2::px(event.distance.x, event.distance.y);
+fn place(event: On<PointerDragDrop>, sources: Query<(), With<DragSource>>, mut commands: Commands) {
+    // A hit bubbling from a placed circle isn't in the target's coordinate space.
+    if event.original_event_target() != event.entity || !sources.contains(event.dropped) {
+        return;
     }
-}
-
-fn reset_tile(event: On<PointerDragEnd>, mut commands: Commands) {
-    commands.entity(event.entity).insert((Pickable::default(), ZIndex(0), UiTransform::default()));
-}
-
-fn place(event: On<PointerDragDrop>, tiles: Query<&Tile>, mut cells: Query<&mut BackgroundColor, With<Cell>>) {
-    if let (Ok(tile), Ok(mut color)) = (tiles.get(event.dropped), cells.get_mut(event.entity)) {
-        color.0 = tile.0;
-    }
-}
-
-fn clear(event: On<PointerClick>, mut cells: Query<&mut BackgroundColor, With<Cell>>) {
-    if let Ok(mut color) = cells.get_mut(event.entity) { color.0 = DARK; }
+    let Some(position) = event.hit.position else { return };
+    commands.spawn((
+        Dropped, circle(Some(position)), BackgroundColor(GOLD), ChildOf(event.entity),
+        Pickable { should_block_lower: false, ..default() },
+    )).observe(|click: On<PointerClick>, mut commands: Commands| {
+        commands.entity(click.entity).despawn();
+    });
 }
 
 #[derive(Component)]
@@ -526,6 +564,131 @@ fn project_2d(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::{
+        camera::{CameraPlugin, RenderTarget, RenderTargetInfo},
+        picking::pointer::{Location, PointerAction, PointerId, PointerInput},
+        ui::UiPlugin,
+        window::{WindowPlugin, WindowRef},
+    };
+
+    fn drag_app() -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            TransformPlugin,
+            bevy::input::InputPlugin,
+            WindowPlugin::default(),
+            ImagePlugin::default(),
+            bevy::image::TextureAtlasPlugin,
+            bevy::mesh::MeshPlugin,
+            CameraPlugin,
+            bevy::picking::DefaultPickingPlugins,
+            bevy::text::TextPlugin,
+            UiPlugin,
+        ));
+        plugin(&mut app);
+        let world = app.world_mut();
+        let window = world.query_filtered::<Entity, With<Window>>().single(world).unwrap();
+        world.get_mut::<Window>(window).unwrap().resolution.set(1000., 600.);
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1000, 600), scale_factor: 1.,
+        });
+        world.spawn((Camera2d, camera, RenderTarget::Window(WindowRef::Entity(window))));
+        let root = world.spawn((panel(0., 0., 100., 100.), Pickable::IGNORE)).id();
+        assert!(spawn("dragdrop_picking", root, &mut world.commands()));
+        world.flush();
+        let source = world.query_filtered::<Entity, With<DragSource>>().single(world).unwrap();
+        app.update();
+        app.update();
+        (app, window, source)
+    }
+
+    fn input(app: &mut App, window: Entity, position: Vec2, action: PointerAction) {
+        app.world_mut().write_message(PointerInput::new(
+            PointerId::Mouse,
+            Location { target: WindowRef::Entity(window).normalize(None).unwrap().into(), position },
+            action,
+        ));
+        app.update();
+    }
+
+    fn begin_drag(app: &mut App, window: Entity) {
+        let start = Vec2::new(160., 300.);
+        input(app, window, start, PointerAction::Move { delta: start });
+        input(app, window, start, PointerAction::Press(PointerButton::Primary));
+        input(app, window, start + Vec2::X, PointerAction::Move { delta: Vec2::X });
+    }
+
+    fn preview(world: &mut World) -> Option<(Entity, Val, Val)> {
+        let mut query = world.query_filtered::<(&ChildOf, &Node), With<DropPreview>>();
+        let mut visible = query.iter(world).filter(|(_, node)| node.display != Display::None);
+        let result = visible.next().map(|(target, node)| (target.parent(), node.left, node.top));
+        assert!(visible.next().is_none(), "the previous target retained its preview");
+        result
+    }
+
+    #[test]
+    fn drag_across_both_targets_then_drop_and_click_to_remove() {
+        let (mut app, window, source) = drag_app();
+        begin_drag(&mut app, window);
+        assert_eq!(app.world().get::<BackgroundColor>(source).unwrap().0, TEAL);
+        let left = Vec2::new(395., 225.);
+        input(&mut app, window, left, PointerAction::Move { delta: left - Vec2::new(161., 300.) });
+        let (first, x, y) = preview(app.world_mut()).unwrap();
+        assert_eq!((x, y), (percent(25.), percent(25.)));
+        let right = Vec2::new(875., 375.);
+        input(&mut app, window, right, PointerAction::Move { delta: right - left });
+        let (second, x, y) = preview(app.world_mut()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!((x, y), (percent(75.), percent(75.)));
+        let end = Vec2::new(800., 300.);
+        input(&mut app, window, end, PointerAction::Move { delta: end - right });
+        assert_eq!(preview(app.world_mut()), Some((second, percent(50.), percent(50.))));
+        input(&mut app, window, end, PointerAction::Release(PointerButton::Primary));
+        let world = app.world_mut();
+        assert_eq!(preview(world), None);
+        assert_eq!(world.get::<BackgroundColor>(source).unwrap().0, BLUE);
+        let (dot, target, node) = world.query_filtered::<(Entity, &ChildOf, &Node), With<Dropped>>()
+            .single(world).unwrap();
+        assert_eq!(target.parent(), second);
+        assert_eq!((node.left, node.top), (percent(50.), percent(50.)));
+        input(&mut app, window, end, PointerAction::Press(PointerButton::Primary));
+        input(&mut app, window, end, PointerAction::Release(PointerButton::Primary));
+        assert!(app.world().get_entity(dot).is_err());
+    }
+
+    #[test]
+    fn cancelled_drag_clears_preview_and_highlight_without_placing() {
+        let (mut app, window, source) = drag_app();
+        begin_drag(&mut app, window);
+        let target = Vec2::new(470., 300.);
+        input(&mut app, window, target, PointerAction::Move { delta: Vec2::new(309., 0.) });
+        assert!(preview(app.world_mut()).is_some());
+        input(&mut app, window, target, PointerAction::Cancel);
+        let world = app.world_mut();
+        assert_eq!(preview(world), None);
+        assert_eq!(world.get::<BackgroundColor>(source).unwrap().0, BLUE);
+        assert_eq!(world.query::<&Dropped>().iter(world).count(), 0);
+    }
+
+    #[test]
+    fn leaving_both_targets_before_release_discards_the_preview() {
+        let (mut app, window, source) = drag_app();
+        begin_drag(&mut app, window);
+        let target = Vec2::new(470., 300.);
+        input(&mut app, window, target, PointerAction::Move { delta: Vec2::new(309., 0.) });
+        assert!(preview(app.world_mut()).is_some());
+        let outside = Vec2::new(470., 100.);
+        input(&mut app, window, outside, PointerAction::Move { delta: outside - target });
+        assert_eq!(preview(app.world_mut()), None);
+        assert_eq!(app.world().get::<BackgroundColor>(source).unwrap().0, TEAL);
+        input(&mut app, window, outside, PointerAction::Release(PointerButton::Primary));
+        let world = app.world_mut();
+        assert_eq!(world.get::<BackgroundColor>(source).unwrap().0, BLUE);
+        assert_eq!(world.query::<&Dropped>().iter(world).count(), 0);
+    }
 
     #[test]
     fn ring_hit_mask_has_an_open_center() {
