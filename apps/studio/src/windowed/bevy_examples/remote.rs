@@ -7,8 +7,10 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "remote_inspector" => "Mirror a hierarchy and edit a child",
         _ => return None,
     };
-    Some(super::lab(
-        id,
-        &format!("{caption} | Local JSON-RPC subset, no network or BRP plugin"),
-    ))
+    let protocol = if matches!(id, "app_under_test" | "integration_test") {
+        "Local JSON-RPC subset, no network or BRP plugin"
+    } else {
+        "Bevy Remote Protocol, in-memory only"
+    };
+    Some(super::lab(id, &format!("{caption} | {protocol}")))
 }

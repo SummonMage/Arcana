@@ -1,5 +1,5 @@
 //! Closed, in-memory JSON-RPC examples. Only the fixtures below can issue calls.
-use std::{any::TypeId, time::Duration};
+use std::time::Duration;
 
 use bevy::{
     camera::NormalizedRenderTarget,
@@ -14,18 +14,26 @@ use bevy::{
         pointer::{Location, PointerButton, PointerId},
     },
     prelude::*,
+    reflect::TypePath,
     ui_widgets::{Activate, Button, ButtonPlugin},
+};
+use bevy_remote::{
+    builtin_methods::{
+        BrpQueryResponse, BrpQueryRow, BRP_MUTATE_COMPONENTS_METHOD, BRP_QUERY_METHOD,
+        BRP_REMOVE_COMPONENTS_METHOD, BRP_REPARENT_ENTITIES_METHOD, BRP_WRITE_MESSAGE_METHOD,
+    },
+    BrpMessage, BrpRequest, BrpResponse, BrpSender, RemotePlugin,
 };
 use serde_json::{json, Value};
 
-#[derive(Component)]
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 struct Cube;
 
 #[derive(Resource, Default)]
 struct Activations(u32);
 
-// Both ends serialize to bytes. There is no listener, general-purpose command
-// executor, or access to the host World. Paths and inputs are fixed here.
+// Only the button fixtures use these local input commands.
 fn request(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
     let bytes = serde_json::to_vec(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
@@ -35,46 +43,6 @@ fn request(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value>
     let world = app.world_mut();
     let params = &req["params"];
     let result = match req["method"].as_str()? {
-        "world.query" => {
-            let filter = params["filter"].as_str()?;
-            let mut query = world.query::<(
-                Entity,
-                &Name,
-                Option<&Transform>,
-                Option<&ChildOf>,
-                Has<Cube>,
-            )>();
-            let rows: Vec<_> = query
-                .iter(world)
-                .filter(|(_, _, transform, parent, cube)| match filter {
-                    "all" => true,
-                    "roots" => parent.is_none(),
-                    "transforms" => transform.is_some(),
-                    "cubes" => *cube,
-                    _ => false,
-                })
-                .map(|(entity, name, transform, parent, _)| {
-                    json!({
-                        "entity": entity.to_bits(), "name": name.as_str(),
-                        "parent": parent.map(|p| p.parent().to_bits()),
-                        "translation": transform.map(|t| t.translation.to_array()),
-                    })
-                })
-                .collect();
-            Value::Array(rows)
-        }
-        "world.mutate_components" if params["path"] == ".translation.x" => {
-            let entity = Entity::try_from_bits(params["entity"].as_u64()?)?;
-            let mut transform = world
-                .get_reflect_mut(entity, TypeId::of::<Transform>())
-                .ok()?;
-            *transform.path_mut::<f32>("translation.x").ok()? = params["value"].as_f64()? as f32;
-            Value::Null
-        }
-        "world.write_message" if params["message"] == "AppExit" => {
-            world.write_message(AppExit::Success)?;
-            Value::Null
-        }
         "input.click" => {
             let button = world
                 .query_filtered::<Entity, With<Button>>()
@@ -176,20 +144,65 @@ fn buttons(app: &mut App, keyboard: bool) -> Option<String> {
     ))
 }
 
-fn query(app: &mut App, id: u32, filter: &str) -> Option<Vec<Value>> {
-    match request(app, id, "world.query", json!({"filter":filter}))? {
-        Value::Array(rows) => Some(rows),
-        _ => None,
+// A one-shot transport for the scratch app's BRP mailbox. No HTTP plugin or
+// listener is installed, and the host World is never passed to this module.
+fn brp(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
+    let bytes = serde_json::to_vec(&BrpRequest {
+        method: method.to_owned(),
+        id: Some(json!(id)),
+        params: Some(params),
+    })
+    .ok()?;
+    let req: BrpRequest = serde_json::from_slice(&bytes).ok()?;
+    let (sender, receiver) = async_channel::bounded(1);
+    app.world()
+        .get_resource::<BrpSender>()?
+        .try_send(BrpMessage {
+            method: req.method,
+            params: req.params,
+            sender,
+        })
+        .ok()?;
+    app.update();
+    let response = BrpResponse::new(req.id, receiver.try_recv().ok()?);
+    let bytes = serde_json::to_vec(&response).ok()?;
+    let mut response: Value = serde_json::from_slice(&bytes).ok()?;
+    if response["jsonrpc"] != "2.0" || response["id"] != id {
+        return None;
     }
+    Some(response.get_mut("result")?.take())
 }
 
-fn edit(app: &mut App, id: u32, row: &Value) -> Option<()> {
-    request(
+fn query(app: &mut App, id: u32, filter: Value) -> Option<BrpQueryResponse> {
+    let rows = brp(
         app,
         id,
-        "world.mutate_components",
+        BRP_QUERY_METHOD,
         json!({
-            "entity":row["entity"], "path":".translation.x", "value":7.0
+            "data": {
+                "components": [Name::type_path()],
+                "option": [Transform::type_path(), ChildOf::type_path()],
+            },
+            "filter": filter,
+        }),
+    )?;
+    serde_json::from_value(rows).ok()
+}
+
+fn translation(row: &BrpQueryRow) -> Option<&Value> {
+    row.components
+        .get(Transform::type_path())?
+        .get("translation")
+}
+
+fn edit(app: &mut App, id: u32, entity: Entity) -> Option<()> {
+    brp(
+        app,
+        id,
+        BRP_MUTATE_COMPONENTS_METHOD,
+        json!({
+            "entity": entity, "component": Transform::type_path(),
+            "path": "translation.x", "value": 7.0
         }),
     )?;
     Some(())
@@ -205,21 +218,24 @@ fn server(app: &mut App) -> Option<String> {
             *tick += 1;
         },
     );
-    let cube = app
-        .world_mut()
-        .spawn((Cube, Name::new("Cube"), Transform::IDENTITY))
-        .id();
-    app.update();
-    let before = query(app, 1, "cubes")?;
-    edit(app, 2, before.first()?)?;
-    app.update();
-    let after = query(app, 3, "cubes")?;
-    app.world_mut().entity_mut(cube).remove::<Cube>();
-    let remaining = query(app, 4, "cubes")?.len();
+    app.world_mut()
+        .spawn((Cube, Name::new("Cube"), Transform::IDENTITY));
+    let cubes = json!({"with": [Cube::type_path()]});
+    let before = query(app, 1, cubes.clone())?;
+    let cube = before.first()?.entity;
+    edit(app, 2, cube)?;
+    let after = query(app, 3, cubes.clone())?;
+    brp(
+        app,
+        4,
+        BRP_REMOVE_COMPONENTS_METHOD,
+        json!({"entity": cube, "components": [Cube::type_path()]}),
+    )?;
+    let remaining = query(app, 5, cubes)?.len();
     Some(format!(
         "Cube translation: {} -> {}\nAfter marker removal: {remaining} cubes",
-        before.first()?["translation"],
-        after.first()?["translation"]
+        translation(before.first()?)?,
+        translation(after.first()?)?
     ))
 }
 
@@ -228,14 +244,28 @@ fn hierarchy(app: &mut App, inspector: bool) -> Option<String> {
         .world_mut()
         .spawn((Name::new("Base"), Transform::from_xyz(2., 3., 4.)))
         .id();
-    app.world_mut()
-        .spawn((Name::new("Child"), ChildOf(root), Transform::IDENTITY));
+    let child = app
+        .world_mut()
+        .spawn((Name::new("Child"), Transform::IDENTITY))
+        .id();
     app.world_mut().spawn(Name::new("Label"));
-    let all = query(app, 1, "all")?;
+    brp(
+        app,
+        1,
+        BRP_REPARENT_ENTITIES_METHOD,
+        json!({"entities": [child], "parent": root}),
+    )?;
+    let all = query(app, 2, json!({}))?;
+    let transforms = json!({"with": [Transform::type_path()]});
     if !inspector {
-        let transforms = query(app, 2, "transforms")?.len();
-        let roots = query(app, 3, "roots")?.len();
-        request(app, 4, "world.write_message", json!({"message":"AppExit"}))?;
+        let transforms = query(app, 3, transforms)?.len();
+        let roots = query(app, 4, json!({"without": [ChildOf::type_path()]}))?.len();
+        brp(
+            app,
+            5,
+            BRP_WRITE_MESSAGE_METHOD,
+            json!({"message": AppExit::type_path(), "value": "Success"}),
+        )?;
         return Some(format!(
             "{} named entities, {transforms} transforms, {roots} roots\nScratch exit: {:?}",
             all.len(),
@@ -245,27 +275,27 @@ fn hierarchy(app: &mut App, inspector: bool) -> Option<String> {
     let mut mirror = World::new();
     let mut ids = std::collections::HashMap::new();
     for row in &all {
-        let entity = mirror
-            .spawn(Name::new(row["name"].as_str()?.to_owned()))
-            .id();
-        ids.insert(row["entity"].as_u64()?, entity);
+        let name = row.components.get(Name::type_path())?.as_str()?;
+        ids.insert(row.entity, mirror.spawn(Name::new(name.to_owned())).id());
     }
-    let child = all.iter().find(|row| !row["parent"].is_null())?;
-    let local = *ids.get(&child["entity"].as_u64()?)?;
-    let parent = *ids.get(&child["parent"].as_u64()?)?;
-    mirror.entity_mut(local).insert(ChildOf(parent));
-    edit(app, 2, child)?;
-    let updated = query(app, 3, "transforms")?;
-    let row = updated
+    let child = all
         .iter()
-        .find(|row| row["entity"] == child["entity"])?;
+        .find(|row| row.components.contains_key(ChildOf::type_path()))?;
+    let local = *ids.get(&child.entity)?;
+    let relation: ChildOf =
+        serde_json::from_value(child.components.get(ChildOf::type_path())?.clone()).ok()?;
+    let parent = *ids.get(&relation.parent())?;
+    mirror.entity_mut(local).insert(ChildOf(parent));
+    edit(app, 3, child.entity)?;
+    let updated = query(app, 4, transforms)?;
+    let row = updated.iter().find(|row| row.entity == child.entity)?;
     let parent = mirror.get::<ChildOf>(local)?.parent();
     Some(format!(
         "Mirror: {} > {}\nChild translation: {} -> {}",
         mirror.get::<Name>(parent)?,
         mirror.get::<Name>(local)?,
-        child["translation"],
-        row["translation"]
+        translation(child)?,
+        translation(row)?
     ))
 }
 
@@ -279,9 +309,39 @@ pub(super) fn run(id: &str) -> Option<String> {
         _ => return None,
     };
     let mut app = App::new();
-    app.register_type::<Transform>();
+    let protocol = if matches!(id, "app_under_test" | "integration_test") {
+        "Local JSON-RPC subset (no network or BRP plugin)"
+    } else {
+        app.register_type::<Transform>()
+            .register_type::<Name>()
+            .register_type::<ChildOf>()
+            .register_type::<Cube>()
+            .register_type::<AppExit>()
+            .add_plugins(RemotePlugin::default());
+        app.update(); // PreStartup creates the BRP mailbox.
+        "Bevy Remote Protocol (in-memory, no network)"
+    };
     let result = example(&mut app).unwrap_or_else(|| "Scratch request failed".to_owned());
-    Some(format!(
-        "Local JSON-RPC subset (no network or BRP plugin)\n{result}"
-    ))
+    Some(format!("{protocol}\n{result}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    #[test]
+    fn scratch_brp_round_trips_filters_hierarchy_and_edits() {
+        let client = run("client").unwrap();
+        assert!(
+            client.contains("3 named entities, 2 transforms, 2 roots"),
+            "{client}"
+        );
+        assert!(client.contains("Scratch exit: Success"), "{client}");
+        let server = run("server").unwrap();
+        assert!(server.contains(" -> [7.0,"), "{server}");
+        assert!(server.contains("After marker removal: 0 cubes"), "{server}");
+        let inspector = run("remote_inspector").unwrap();
+        assert!(inspector.contains("Mirror: Base > Child"), "{inspector}");
+        assert!(inspector.contains(" -> [7.0,0.0,0.0]"), "{inspector}");
+    }
 }
