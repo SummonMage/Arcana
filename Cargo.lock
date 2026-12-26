@@ -14046,10 +14046,13 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "candle-core",
+ "clap",
+ "gltf",
  "half",
  "image",
  "mage-inference",
  "pollster",
+ "serde_json",
  "wgpu",
 ]
 
