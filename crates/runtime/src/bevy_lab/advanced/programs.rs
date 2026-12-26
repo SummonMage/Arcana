@@ -112,14 +112,26 @@ import bevy_pbr::render::forward_io::VertexOutput;
 }
 "#,
     r#"
+import bevy_render::view::View;
+@group(0) @binding(0) var<uniform> view: View;
+struct GalleryVertex {
+    @if(PACKED) @location(0) packed: vec4<f32>,
+    @else @location(0) local: vec3<f32>,
+    @if(VERTEX_COLORS) @location(1) color: vec4<f32>,
+    @location(2) transform: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+}
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec3<f32>,
 }
-@vertex fn vertex(@location(0) local: vec3<f32>, @location(1) instance: vec4<f32>) -> Out {
-    let p = instance.xy + local.xy * instance.z * vec2<f32>(0.5625, 1.0);
-    let color = 0.52 + 0.42 * cos(vec3<f32>(1.1, 3.2, 5.9) + instance.w);
-    return Out(vec4<f32>(p, 0.0, 1.0), color * (0.8 + 0.2 * local.y));
+@vertex fn vertex(input: GalleryVertex) -> Out {
+    @if(PACKED) let position = input.packed.xyz;
+    @else let position = input.local;
+    @if(VERTEX_COLORS) let color = input.color.rgb * input.tint.rgb;
+    @else let color = input.tint.rgb;
+    let world = position * input.transform.w + input.transform.xyz;
+    return Out(view.clip_from_world * vec4<f32>(world, 1.0), color);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);

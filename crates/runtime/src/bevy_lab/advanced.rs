@@ -148,7 +148,8 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         )).id();
         if scene >= 4 {
             let gallery = pipeline::Gallery::new(&mut world.resource_mut::<Assets<Mesh>>(), scene == 5);
-            world.entity_mut(camera).insert(gallery);
+            let distance = if scene == 5 { 15.0 } else { 3.0 };
+            world.entity_mut(camera).insert((gallery, Transform::from_xyz(0.0, 0.0, distance)));
             return;
         }
         if scene == 3 && !world.get_resource::<RenderDevice>().is_some_and(|device| {
