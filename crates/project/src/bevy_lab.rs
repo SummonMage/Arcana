@@ -77,6 +77,14 @@ pub const IDS: &[&str] = &[
     "render_depth_to_texture",
     "ime_support", "text_input", "editable_text_filter", "multiline_text_input",
     "multiple_text_inputs", "virtual_keyboard", "viewport_node",
+    "drag_and_drop", "empty_defaults", "logs", "log_layers", "log_layers_ecs", "return_after_run",
+    "thread_pool_resources", "no_renderer", "settings", "persisting_window_settings", "two_passes",
+    "blur", "camera_sub_view", "rotate_environment_map", "mirror", "light_probe_blending", "pccm",
+    "client", "server", "app_under_test", "integration_test", "remote_inspector",
+    "headless_renderer", "externally_driven_headless_renderer",
+    "system_stepping", "auto_register_static:main",
+    "bevy_city", "bistro", "caldera_hotel", "zero_day", "mipmap_generator",
+    "mipmap_generator:load_gltf", "mipmap_generator:test_image", "mipmap_generator:test_compression",
 ];
 
 pub fn parse(data: &Value) -> Option<Lab<'_>> {

@@ -5,15 +5,19 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 mod animation;
+mod app_extra;
 mod assets;
 mod cameras;
 mod devtools;
 mod ecs_a;
 mod ecs_b;
+mod extra3d;
 mod flat;
 mod flat_extra;
 mod gameplay;
+mod headless;
 mod inputs;
+mod large;
 mod layout;
 mod lifecycle;
 mod lighting;
@@ -23,10 +27,12 @@ mod movement;
 mod picking;
 mod postfx;
 mod reflection;
+mod remote;
 mod scenes;
 mod shaders;
 mod sound;
 mod sprites;
+mod stepping;
 mod stress;
 mod tasks;
 mod text_gizmos;
@@ -277,6 +283,12 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| sound::starter(id))
                 .or_else(|| usage::starter(id))
                 .or_else(|| textedit::starter(id))
+                .or_else(|| app_extra::starter(id))
+                .or_else(|| extra3d::starter(id))
+                .or_else(|| headless::starter(id))
+                .or_else(|| remote::starter(id))
+                .or_else(|| large::starter(id))
+                .or_else(|| stepping::starter(id))
                 .or_else(|| stress::starter(id))
                 .or_else(|| window::starter(id))
                 .or_else(|| movement::starter(id))

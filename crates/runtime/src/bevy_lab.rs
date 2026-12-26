@@ -4,13 +4,17 @@ use arcana_project::{bevy_lab, Scene};
 use bevy::{prelude::*, ui::FocusPolicy};
 
 mod animation;
+mod app_extra;
 mod assets;
 mod cameras;
 mod devtools;
 mod ecs_a;
 mod ecs_b;
+mod extra3d;
 mod flat_extra;
 mod gameplay;
+mod headless;
+mod large;
 mod layout;
 mod lifecycle;
 mod lighting;
@@ -19,8 +23,10 @@ mod materials;
 mod picking;
 mod postfx;
 mod reflection;
+mod remote;
 mod shaders;
 mod sound;
+mod stepping;
 mod stress;
 mod tasks;
 mod textedit;
@@ -35,10 +41,14 @@ pub struct LabRoot;
 
 pub fn plugin(app: &mut App) {
     animation::plugin(app);
+    app_extra::plugin(app);
     cameras::plugin(app);
     devtools::plugin(app);
+    extra3d::plugin(app);
     flat_extra::plugin(app);
     gameplay::plugin(app);
+    headless::plugin(app);
+    large::plugin(app);
     layout::plugin(app);
     lighting::plugin(app);
     math::plugin(app);
@@ -47,6 +57,7 @@ pub fn plugin(app: &mut App) {
     postfx::plugin(app);
     shaders::plugin(app);
     sound::plugin(app);
+    stepping::plugin(app);
     stress::plugin(app);
     textedit::plugin(app);
     typography::plugin(app);
@@ -59,10 +70,14 @@ pub fn plugin(app: &mut App) {
 fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
     layout::spawn(id, root, commands)
         || animation::spawn(id, root, commands)
+        || app_extra::spawn(id, root, commands)
         || cameras::spawn(id, root, commands)
         || devtools::spawn(id, root, commands)
+        || extra3d::spawn(id, root, commands)
         || flat_extra::spawn(id, root, commands)
         || gameplay::spawn(id, root, commands)
+        || headless::spawn(id, root, commands)
+        || large::spawn(id, root, commands)
         || lighting::spawn(id, root, commands)
         || math::spawn(id, root, commands)
         || materials::spawn(id, root, commands)
@@ -70,6 +85,7 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || postfx::spawn(id, root, commands)
         || shaders::spawn(id, root, commands)
         || sound::spawn(id, root, commands)
+        || stepping::spawn(id, root, commands)
         || stress::spawn(id, root, commands)
         || textedit::spawn(id, root, commands)
         || typography::spawn(id, root, commands)
@@ -85,6 +101,7 @@ fn trace(id: &str) -> Option<String> {
         .or_else(|| ecs_b::run(id))
         .or_else(|| tasks::run(id))
         .or_else(|| reflection::run(id))
+        .or_else(|| remote::run(id))
         .or_else(|| assets::run(id))
 }
 
