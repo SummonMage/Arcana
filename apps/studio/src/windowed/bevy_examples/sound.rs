@@ -1,0 +1,14 @@
+pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
+    let caption = match id {
+        "audio" => "Space: play a short test tone. Check your output device.",
+        "audio_control" => "Space: play / pause / resume | M: mute | Up / Down: volume",
+        "decodable" => "Space: play a sine wave from a custom Bevy decoder.",
+        "soundtrack" => "Space: switch scenes and crossfade short wind and rain effects.",
+        "spatial_audio_2d" => "Space: sound at gold emitter | Left / Right: move blue listener",
+        "spatial_audio_3d" => "Space: sound at gold emitter | Arrows: move | Q / E: height",
+        "pitch" => "Up / Down: change frequency | Space: play one tone",
+        "play_sound_effect" => "Space: trigger a fresh noise burst on each press.",
+        _ => return None,
+    };
+    Some(super::lab(id, caption))
+}

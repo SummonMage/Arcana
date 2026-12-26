@@ -1,0 +1,429 @@
+//! Finite, key-triggered sources. No asset files or background playback.
+use crate::bevy_controls::ControlsBlocked;
+use bevy::{
+    audio::{AddAudioSource, AudioPlugin, ChannelCount, SampleRate, Source, Volume},
+    prelude::*,
+};
+use std::{f32::consts::TAU, time::Duration};
+
+#[derive(Asset, TypePath, Clone, Copy, PartialEq)]
+enum Effect {
+    Sine,
+    Burst,
+    Wind,
+    Rain,
+}
+
+impl Effect {
+    fn frames(self) -> u32 {
+        match self {
+            Self::Burst => 4_800,
+            Self::Sine => 48_000,
+            Self::Wind | Self::Rain => 96_000,
+        }
+    }
+}
+
+struct Samples {
+    effect: Effect,
+    frame: u32,
+    seed: u32,
+    filtered: f32,
+}
+
+impl Decodable for Effect {
+    type Decoder = Samples;
+
+    fn decoder(&self) -> Samples {
+        Samples {
+            effect: *self,
+            frame: 0,
+            seed: 73,
+            filtered: 0.,
+        }
+    }
+}
+
+const RATE: u32 = 24_000;
+
+impl Iterator for Samples {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let remaining = self.effect.frames().checked_sub(self.frame + 1)?;
+        let fade = self.frame.min(remaining).min(240) as f32 / 240.;
+        let sample = if self.effect == Effect::Sine {
+            (TAU * 330. * self.frame as f32 / RATE as f32).sin()
+        } else {
+            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = self.seed as f32 / u32::MAX as f32 * 2. - 1.;
+            self.filtered += (noise - self.filtered) * 0.045;
+            match self.effect {
+                Effect::Wind => self.filtered * 2.,
+                Effect::Burst => noise * remaining as f32 / self.effect.frames() as f32,
+                _ => noise,
+            }
+        };
+        self.frame += 1;
+        Some(sample * fade)
+    }
+}
+
+impl Source for Samples {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(1).unwrap()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(Duration::from_secs_f64(
+            self.effect.frames() as f64 / RATE as f64,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Audio,
+    Control,
+    Decoder,
+    Soundtrack,
+    Spatial2d,
+    Spatial3d,
+    Pitch,
+    Burst,
+}
+
+#[derive(Component)]
+struct Demo {
+    mode: Mode,
+    frequency: i32,
+    volume: i32,
+    muted: bool,
+    presses: u32,
+    listener: Option<Entity>,
+}
+
+#[derive(Component)]
+struct Voice {
+    gain: f32,
+    outgoing: bool,
+    queued: f32,
+}
+
+pub(super) fn plugin(app: &mut App) {
+    if app.is_plugin_added::<AudioPlugin>() {
+        app.add_audio_source::<Effect>();
+    }
+    app.add_systems(Update, update.run_if(any_with_component::<Demo>));
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    let mode = match id {
+        "audio" => Mode::Audio,
+        "audio_control" => Mode::Control,
+        "decodable" => Mode::Decoder,
+        "soundtrack" => Mode::Soundtrack,
+        "spatial_audio_2d" => Mode::Spatial2d,
+        "spatial_audio_3d" => Mode::Spatial3d,
+        "pitch" => Mode::Pitch,
+        "play_sound_effect" => Mode::Burst,
+        _ => return false,
+    };
+    let listener = matches!(mode, Mode::Spatial2d | Mode::Spatial3d).then(|| {
+        commands
+            .spawn((
+                ChildOf(root),
+                SpatialListener::new(0.8),
+                Transform::from_xyz(-1., 0., 0.),
+            ))
+            .id()
+    });
+    if listener.is_some() {
+        commands.queue(move |world: &mut World| {
+            let Some(mut assets) = world.get_resource_mut::<Assets<GizmoAsset>>() else {
+                return;
+            };
+            let handle = assets.add(GizmoAsset::new());
+            if let Ok(mut entity) = world.get_entity_mut(root) {
+                entity.insert(Gizmo {
+                    handle,
+                    ..default()
+                });
+            }
+        });
+    }
+    commands.spawn((
+        ChildOf(root),
+        Demo {
+            mode,
+            frequency: 440,
+            volume: 20,
+            muted: false,
+            presses: 0,
+            listener,
+        },
+        Text::new("Ready"),
+        TextFont::from_font_size(20.),
+        Node {
+            position_type: PositionType::Absolute,
+            left: percent(6),
+            bottom: percent(8),
+            padding: UiRect::all(px(12)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.02, 0.04, 0.08, 0.94)),
+        Pickable::IGNORE,
+    ));
+    true
+}
+
+fn update(
+    mut commands: Commands,
+    time: Res<Time>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    pitches: Option<ResMut<Assets<Pitch>>>,
+    effects: Option<ResMut<Assets<Effect>>>,
+    mut demos: Query<(&ChildOf, &mut Demo, &mut Text)>,
+    mut voices: Query<(
+        Entity,
+        &ChildOf,
+        &mut Voice,
+        Option<&mut AudioSink>,
+        Has<SpatialAudioSink>,
+    )>,
+    mut listeners: Query<&mut Transform, With<SpatialListener>>,
+    views: Query<(&UiTargetCamera, &Gizmo)>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut drawings: Option<ResMut<Assets<GizmoAsset>>>,
+) {
+    let keys = keys.filter(|_| !blocked.is_some_and(|b| b.0));
+    let pressed = |key| keys.as_ref().is_some_and(|k| k.just_pressed(key));
+    let held = |key| keys.as_ref().is_some_and(|k| k.pressed(key)) as i32;
+    let delta = pressed(KeyCode::ArrowUp) as i32 - pressed(KeyCode::ArrowDown) as i32;
+    let dt = time.delta_secs();
+    let (Some(mut pitches), Some(mut effects)) = (pitches, effects) else {
+        for (_, _, mut text) in &mut demos {
+            text.0 = "Audio plugin unavailable".into();
+        }
+        return;
+    };
+    for (parent, mut demo, mut text) in &mut demos {
+        let root = parent.parent();
+        let mut trigger = pressed(KeyCode::Space);
+        let mode = demo.mode;
+        let mut detail = String::new();
+        if let Some(listener) = demo.listener {
+            let Ok(mut transform) = listeners.get_mut(listener) else {
+                continue;
+            };
+            let p = &mut transform.translation;
+            p.x += (held(KeyCode::ArrowRight) - held(KeyCode::ArrowLeft)) as f32 * dt;
+            if mode == Mode::Spatial3d {
+                p.z += (held(KeyCode::ArrowDown) - held(KeyCode::ArrowUp)) as f32 * dt;
+                p.y += (held(KeyCode::KeyE) - held(KeyCode::KeyQ)) as f32 * dt;
+            }
+            *p = p.clamp(Vec3::splat(-1.5), Vec3::splat(1.5));
+            detail = format!("Listener ({:.1}, {:.1}, {:.1})", p.x, p.y, p.z);
+            if let Ok((target, gizmo)) = views.get(root) {
+                let lines = drawings.as_mut().and_then(|a| a.get_mut(&gizmo.handle));
+                if let (Ok(camera), Some(mut lines)) = (cameras.get(target.0), lines) {
+                    draw(&mut lines, camera, *p, mode == Mode::Spatial3d);
+                }
+            }
+        } else if mode == Mode::Pitch {
+            demo.frequency = (demo.frequency + delta * 20).clamp(100, 1000);
+            detail = format!("{} Hz", demo.frequency);
+            if trigger || delta != 0 {
+                info!("Pitch: {detail}");
+            }
+        } else if mode == Mode::Control {
+            demo.volume = (demo.volume + delta * 5).clamp(0, 50);
+            demo.muted ^= pressed(KeyCode::KeyM);
+            detail = format!("{}% {}", demo.volume, if demo.muted { "muted" } else { "" });
+        }
+        let mut status = "Ready";
+        let gain = demo.volume as f32 / 100.;
+        for (entity, owner, mut voice, sink, spatial) in &mut voices {
+            if owner.parent() != root {
+                continue;
+            }
+            if sink.is_none() && !spatial {
+                // A plugin can be installed even when no device is available.
+                voice.queued += dt;
+                status = "Waiting for output";
+                if voice.queued > 1. {
+                    commands.entity(entity).despawn();
+                }
+                continue;
+            }
+            status = "Playing";
+            let Some(mut sink) = sink else { continue };
+            if mode == Mode::Control {
+                if trigger {
+                    sink.toggle_playback();
+                    trigger = false;
+                }
+                if pressed(KeyCode::KeyM) {
+                    sink.toggle_mute();
+                }
+                if delta != 0 {
+                    sink.set_volume(Volume::Linear(gain));
+                }
+                if sink.is_paused() {
+                    status = "Paused";
+                }
+            } else if mode == Mode::Soundtrack {
+                voice.outgoing |= trigger;
+                let step = if voice.outgoing { -dt } else { dt };
+                voice.gain = (voice.gain + step * 2.).clamp(0., 1.);
+                sink.set_volume(Volume::Linear(gain * voice.gain));
+                if voice.outgoing && voice.gain == 0. {
+                    commands.entity(entity).despawn();
+                }
+            }
+        }
+        if trigger {
+            demo.presses += 1;
+            let fade = mode == Mode::Soundtrack;
+            let settings = PlaybackSettings::DESPAWN
+                .with_spatial(demo.listener.is_some())
+                .with_volume(Volume::Linear(if fade { 0. } else { gain }));
+            let mut player = commands.spawn((
+                ChildOf(root),
+                Transform::default(),
+                Voice {
+                    gain: 0.,
+                    outgoing: false,
+                    queued: 0.,
+                },
+                if demo.muted {
+                    settings.muted()
+                } else {
+                    settings
+                },
+            ));
+            if matches!(mode, Mode::Audio | Mode::Pitch) {
+                let pitch = Pitch::new(demo.frequency as f32, Duration::from_millis(350));
+                player.insert(AudioPlayer(pitches.add(pitch)));
+            } else {
+                let effect = match mode {
+                    Mode::Burst => Effect::Burst,
+                    Mode::Soundtrack if demo.presses % 2 == 1 => Effect::Wind,
+                    Mode::Soundtrack => Effect::Rain,
+                    _ => Effect::Sine,
+                };
+                player.insert(AudioPlayer(effects.add(effect)));
+            }
+            status = "Queued";
+        }
+        if mode == Mode::Soundtrack && demo.presses > 0 {
+            detail = if demo.presses % 2 == 1 {
+                "Wind"
+            } else {
+                "Rain"
+            }
+            .into();
+        }
+        text.0 = format!("{status}  |  Triggers: {}  {detail}", demo.presses);
+    }
+}
+
+fn draw(lines: &mut GizmoAsset, camera: &GlobalTransform, listener: Vec3, depth: bool) {
+    lines.clear();
+    let tilt = if depth {
+        Quat::from_rotation_x(0.5)
+    } else {
+        Quat::IDENTITY
+    };
+    let point = |p| camera.transform_point(Vec3::NEG_Z * 7. + tilt * p);
+    let blue = Color::srgb(0.2, 0.8, 1.);
+    let gold = Color::srgb(1., 0.75, 0.15);
+    if depth {
+        for i in -3..=3 {
+            let x = i as f32 * 0.5;
+            let grid = Color::srgb(0.25, 0.35, 0.45);
+            lines.line(
+                point(Vec3::new(x, 0., -1.5)),
+                point(Vec3::new(x, 0., 1.5)),
+                grid,
+            );
+            lines.line(
+                point(Vec3::new(-1.5, 0., x)),
+                point(Vec3::new(1.5, 0., x)),
+                grid,
+            );
+        }
+    }
+    lines.sphere(point(Vec3::ZERO), 0.15, gold);
+    lines.sphere(point(listener), 0.12, blue);
+    lines.line(
+        point(listener - Vec3::X * 0.4),
+        point(listener + Vec3::X * 0.4),
+        blue,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procedural_sources_have_finite_non_silent_envelopes() {
+        for effect in [Effect::Sine, Effect::Burst, Effect::Wind, Effect::Rain] {
+            let mut samples = effect.decoder();
+            assert_eq!(samples.next(), Some(0.));
+            assert!(samples.by_ref().take(240).any(|v| v.abs() > 0.01));
+            assert_eq!(samples.last(), Some(0.));
+            assert_eq!(effect.decoder().count(), effect.frames() as usize);
+        }
+    }
+
+    #[test]
+    fn space_is_gated_and_players_are_owned_by_the_scene() {
+        // Use in-memory asset stores only. Never install AudioPlugin or open a device.
+        for id in [
+            "audio",
+            "audio_control",
+            "decodable",
+            "soundtrack",
+            "spatial_audio_2d",
+            "spatial_audio_3d",
+            "pitch",
+            "play_sound_effect",
+        ] {
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .init_resource::<Assets<Pitch>>()
+                .init_resource::<Assets<Effect>>()
+                .init_resource::<ButtonInput<KeyCode>>();
+            plugin(&mut app);
+            let root = app.world_mut().spawn_empty().id();
+            assert!(spawn(id, root, &mut app.world_mut().commands()));
+            app.world_mut().flush();
+            let mut players = app
+                .world_mut()
+                .query_filtered::<(&ChildOf, &PlaybackSettings), With<Voice>>();
+            app.update();
+            assert_eq!(players.iter(app.world()).count(), 0);
+            app.insert_resource(ControlsBlocked(true));
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Space);
+            app.update();
+            assert_eq!(players.iter(app.world()).count(), 0);
+            app.insert_resource(ControlsBlocked(false));
+            app.update();
+            let (parent, settings) = players.single(app.world()).unwrap();
+            assert_eq!(parent.parent(), root);
+            assert_eq!(settings.spatial, id.starts_with("spatial_audio_"));
+            app.world_mut().despawn(root);
+            assert_eq!(players.iter(app.world()).count(), 0);
+        }
+    }
+}
