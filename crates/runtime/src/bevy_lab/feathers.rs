@@ -1,0 +1,329 @@
+//! Feathers controls and their state belong to the current lab tree.
+use bevy::{
+    feathers::{
+        FeathersCorePlugin,
+        containers::{pane, pane_body, pane_header},
+        controls::{
+            ButtonVariant, FeathersButton, FeathersCheckbox, FeathersNumberInput, FeathersSlider,
+            FeathersToggleSwitch, NumberInputPrecision, NumberInputStep, NumberInputValue,
+        },
+        dark_theme::create_dark_theme,
+        display::{caption, label},
+        theme::{ThemeBackgroundColor, UiTheme},
+        tokens,
+    },
+    input_focus::tab_navigation::TabGroup,
+    picking::cursor::{DefaultCursor, OverrideCursor},
+    prelude::*,
+    text::FontSource,
+    ui::{Checked, InteractionDisabled},
+    ui_widgets::{Activate, SliderValue, ValueChange, checkbox_self_update, slider_self_update},
+};
+
+pub(super) fn plugin(app: &mut App) {
+    // widgets::plugin already installs tab navigation.
+    if !app.is_plugin_added::<FeathersCorePlugin>() {
+        if !app.world().contains_resource::<UiTheme>() {
+            app.insert_resource(UiTheme(create_dark_theme()));
+        }
+        // Core installs a desktop-wide pointer style. Preserve the host's choice.
+        let cursor = app.world().get_resource::<DefaultCursor>().cloned();
+        app.add_plugins(FeathersCorePlugin);
+        if let Some(cursor) = cursor {
+            app.insert_resource(cursor)
+                .init_resource::<OverrideCursor>();
+        }
+    }
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    let setup: fn(&mut Commands, Entity) = match id {
+        "feathers_gallery" => gallery,
+        "feathers_system_fonts" => system_fonts,
+        "feathers_fallback_fonts" => fallback_fonts,
+        "feathers_counter" => counter,
+        "feathers_dock" => dock,
+        "feathers_number_input" => numbers,
+        "testbed_feathers" => testbed,
+        _ => return false,
+    };
+    let panel = commands
+        .spawn((
+            ChildOf(root),
+            Node {
+                position_type: PositionType::Absolute,
+                top: percent(22),
+                bottom: percent(3),
+                left: percent(7),
+                right: percent(7),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(12),
+                ..default()
+            },
+            TabGroup::new(0),
+            ThemeBackgroundColor(tokens::WINDOW_BG),
+        ))
+        .id();
+    setup(commands, panel);
+    true
+}
+
+#[derive(Component)]
+struct Count(i32);
+
+fn row(commands: &mut Commands, panel: Entity) -> Entity {
+    commands
+        .spawn((
+            ChildOf(panel),
+            Node {
+                column_gap: px(14),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
+        .id()
+}
+
+fn counter(commands: &mut Commands, panel: Entity) {
+    let row = row(commands, panel);
+    let output = commands.spawn_scene(label("0")).insert(Count(0)).id();
+    for (title, delta) in [("-1", -1), ("+1", 1)] {
+        commands
+            .spawn_scene(bsn! {
+                @FeathersButton {
+                    @variant: ButtonVariant::selected(delta > 0),
+                    @caption: bsn! { @caption(title) },
+                }
+            })
+            .insert(ChildOf(row))
+            .observe(
+                move |_: On<Activate>, mut labels: Query<(&mut Count, &mut Text)>| {
+                    if let Ok((mut count, mut text)) = labels.get_mut(output) {
+                        count.0 += delta;
+                        text.0 = count.0.to_string();
+                    }
+                },
+            );
+        if delta < 0 {
+            commands.entity(output).insert(ChildOf(row));
+        }
+    }
+}
+
+fn numbers(commands: &mut Commands, panel: Entity) {
+    for (title, precision, step) in [("Whole units", 0, 1.0), ("Hundredths", 2, 0.01)] {
+        commands.spawn_scene(label(title)).insert(ChildOf(panel));
+        commands
+            .spawn_scene(bsn! {
+                @FeathersNumberInput
+                NumberInputValue::F32(6.0)
+                NumberInputPrecision(precision)
+                NumberInputStep(step)
+                Node { width: px(160) }
+            })
+            .insert(ChildOf(panel))
+            .observe(|change: On<ValueChange<f32>>, mut commands: Commands| {
+                commands
+                    .entity(change.event_target())
+                    .insert(NumberInputValue::F32(change.value));
+            });
+    }
+}
+
+fn gallery(commands: &mut Commands, panel: Entity) {
+    counter(commands, panel);
+    let controls = row(commands, panel);
+    commands
+        .spawn_scene(bsn! {
+            @FeathersCheckbox { @caption: bsn! { @caption("Snap") } }
+        })
+        .insert((ChildOf(controls), Checked))
+        .observe(checkbox_self_update);
+    commands
+        .spawn_scene(label("Grid"))
+        .insert(ChildOf(controls));
+    commands
+        .spawn_scene(bsn! { @FeathersToggleSwitch })
+        .insert(ChildOf(controls))
+        .observe(checkbox_self_update);
+    let gain = row(commands, panel);
+    commands.spawn_scene(label("Gain")).insert(ChildOf(gain));
+    commands
+        .spawn_scene(bsn! {
+            @FeathersSlider
+            SliderValue(0.6)
+            Node { width: px(180) }
+        })
+        .insert(ChildOf(gain))
+        .observe(slider_self_update);
+}
+
+fn testbed(commands: &mut Commands, panel: Entity) {
+    let buttons = row(commands, panel);
+    let checks = row(commands, panel);
+    for (title, selected) in [("Normal", false), ("Primary", true), ("Disabled", false)] {
+        let button = commands
+            .spawn_scene(bsn! {
+                @FeathersButton {
+                    @variant: ButtonVariant::selected(selected),
+                    @caption: bsn! { @caption(title) },
+                }
+            })
+            .insert(ChildOf(buttons))
+            .id();
+        let mut check = commands.spawn_scene(bsn! {
+            @FeathersCheckbox { @caption: bsn! { @caption("Check") } }
+        });
+        check.insert(ChildOf(checks)).observe(checkbox_self_update);
+        if selected {
+            check.insert(Checked);
+        }
+        if title == "Disabled" {
+            check.insert(InteractionDisabled);
+            commands.entity(button).insert(InteractionDisabled);
+        } else {
+            let target = check.id();
+            commands.entity(button).observe(
+                move |_: On<Activate>, checks: Query<(), With<Checked>>, mut commands: Commands| {
+                    if checks.contains(target) {
+                        commands.entity(target).remove::<Checked>();
+                    } else {
+                        commands.entity(target).insert(Checked);
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn sample(commands: &mut Commands, panel: Entity, text: &'static str, font: FontSource) {
+    commands.spawn_scene(label(text)).insert((
+        ChildOf(panel),
+        TextFont {
+            font,
+            font_size: 20.0.into(),
+            ..default()
+        },
+    ));
+}
+
+fn system_fonts(commands: &mut Commands, panel: Entity) {
+    for (text, font) in [
+        ("System UI    Aa Bb Cc 01234", FontSource::system_ui()),
+        ("Serif    Aa Bb Cc 01234", FontSource::serif()),
+        ("Monospace    Aa Bb Cc 01234", FontSource::monospace()),
+    ] {
+        sample(
+            commands,
+            panel,
+            text,
+            FontSource::List(vec![font, FontSource::default()]),
+        );
+    }
+}
+
+fn fallback_fonts(commands: &mut Commands, panel: Entity) {
+    const TEXT: &str = "Latin    Καλημέρα    Привет    こんにちは";
+    for text in [
+        "Fira Sans / bundled",
+        TEXT,
+        "Default + Noto Sans + system UI",
+    ] {
+        commands.spawn_scene(label(text)).insert(ChildOf(panel));
+    }
+    sample(
+        commands,
+        panel,
+        TEXT,
+        FontSource::List(vec![
+            FontSource::default(),
+            FontSource::family("Noto Sans"),
+            FontSource::family("Noto Sans CJK JP"),
+            FontSource::system_ui(),
+        ]),
+    );
+}
+
+#[derive(Component)]
+struct DockTab(&'static str);
+
+#[derive(Component)]
+struct DockBody(Entity);
+
+fn select_tab(
+    on: On<Activate>,
+    tabs: Query<(&DockTab, &ChildOf)>,
+    strips: Query<&DockBody>,
+    mut labels: Query<&mut Text>,
+) {
+    let Ok((tab, parent)) = tabs.get(on.entity) else {
+        return;
+    };
+    let Ok(body) = strips.get(parent.parent()) else {
+        return;
+    };
+    if let Ok(mut label) = labels.get_mut(body.0) {
+        label.0 = tab.0.to_owned();
+    }
+}
+
+fn dock(commands: &mut Commands, panel: Entity) {
+    let workspace = row(commands, panel);
+    for (first, second) in [("Scene", "Assets"), ("Inspector", "Log")] {
+        let frame = commands
+            .spawn_scene(bsn! { @pane() Node { width: px(235), height: px(150) } })
+            .insert(ChildOf(workspace))
+            .id();
+        let strip = commands
+            .spawn_scene(bsn! { @pane_header() Node { flex_wrap: FlexWrap::Wrap } })
+            .insert(ChildOf(frame))
+            .id();
+        let body = commands
+            .spawn_scene(pane_body())
+            .insert(ChildOf(frame))
+            .id();
+        let text = commands
+            .spawn_scene(label(first))
+            .insert(ChildOf(body))
+            .id();
+        commands
+            .entity(strip)
+            .insert(DockBody(text))
+            .observe(drop_tab);
+        for title in [first, second] {
+            commands
+                .spawn_scene(bsn! { @FeathersButton { @caption: bsn! { @caption(title) } } })
+                .insert((ChildOf(strip), DockTab(title)))
+                .observe(select_tab);
+        }
+    }
+}
+
+fn drop_tab(
+    on: On<PointerDragDrop>,
+    tabs: Query<(&DockTab, &ChildOf)>,
+    strips: Query<&DockBody>,
+    mut labels: Query<&mut Text>,
+    mut commands: Commands,
+) {
+    let Ok((tab, from)) = tabs.get(on.dropped) else {
+        return;
+    };
+    let Ok([previous, next]) = strips.get_many([from.parent(), on.entity]) else {
+        return;
+    };
+    let Ok([mut old, mut new]) = labels.get_many_mut([previous.0, next.0]) else {
+        return;
+    };
+    if old.0 == tab.0 {
+        old.0 = tabs
+            .iter()
+            .find(|(item, parent)| parent.parent() == from.parent() && item.0 != tab.0)
+            .map_or("Drop a tab here", |(item, _)| item.0)
+            .to_owned();
+    }
+    new.0 = tab.0.to_owned();
+    commands.entity(on.dropped).insert(ChildOf(on.entity));
+}
