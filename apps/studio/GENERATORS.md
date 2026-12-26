@@ -58,3 +58,24 @@ to these external workers.
 expects a dense Hugging Face safetensors directory, not a GGUF or prequantized checkpoint.
 It quantizes eligible language layers to Q4K at startup; vision and other tensors remain
 full precision. Allow extra system RAM for loading and conversion.
+
+Studio passes `--q4` for TripoSR generation and rebaking. Set `ARCANA_TRIPOSR_Q4=0`
+for the F32 comparison path. This is CPU inference: eligible DINO and triplane matrix
+projections use Q4_K, not the entire model. Older worker overrides may not accept this flag.
+
+### Production checkpoint checks
+
+The following are local worker results, not synthetic tests or a GPU certification.
+The AMD adapter exposed 20 GiB. Host RSS and an 8 GiB systemd memory limit are **not**
+VRAM measurements. CPU timings varied with concurrent work.
+
+| Worker | Observed result |
+| --- | --- |
+| TripoSR | Q4_K projections produced 8,712 triangles. Rebaking preserved triangle count and embedded a 1024² texture. |
+| TripoSF | CPU F32 reconstruction produced 4,007,284 triangles. More triangles did not restore missing shapes. |
+| PartCrafter | CPU F32, one part, 5 steps, 64 tokens, grid 24: 332 triangles, 5 disconnected components. Weld fix removed 20 boundary edges. Two-part run failed to find a zero surface. |
+| TRELLIS texture | Mixed Q4_K/Q6_K flow with higher-precision encoders and decoder produced a textured mesh. Total sampled adapter usage peaked at 3.56 GiB, including the desktop. |
+| Qwen3-VL | CPU mixed Q4_K/F32 accepted geometry and texture at 95/100 despite visible distortion and 12 boundary edges in the F32 TripoSR bake. Inspect the measured topology and render, not just the score. |
+| Direct3D-S2, Direct3D-V3 texture | CPU timeouts at 360 and 475 seconds respectively. V3 used W8G32 texture weights, not Q4. |
+| MOSS-SoundEffect, Dasheng-AudioGen | CPU timeouts at 280 and 260 seconds respectively. No audio output to evaluate. |
+| Ideogram, OpenMOSS, Z-Image, Wan, LTX | No production output verified. Do not infer Q4 compatibility from worker installation. |
