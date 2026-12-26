@@ -35,7 +35,7 @@ struct View {
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(
         Update,
-        (animate, update_bevymark, flipbook, blend, channels, hover, reflow),
+        (animate, update_bevymark, line_controls, flipbook, blend, channels, hover, reflow),
     )
     .add_systems(PostUpdate, follow.before(CameraUpdateSystems));
 }
@@ -596,17 +596,64 @@ fn chains(world: &mut World, root: Entity) {
     }
 }
 
-fn lines(world: &mut World, root: Entity) {
-    let Some(mut assets) = world.get_resource_mut::<Assets<GizmoAsset>>() else { return };
+#[derive(Component)]
+struct LineBatch {
+    handle: Handle<GizmoAsset>,
+    count: usize,
+    hidden: bool,
+}
+
+fn line_controls(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    mut batches: Query<(&mut LineBatch, &mut Text)>,
+    assets: Option<ResMut<Assets<GizmoAsset>>>,
+) {
+    let (Some(keys), Some(mut assets)) = (keys, assets) else { return };
+    if blocked.is_some_and(|b| b.0) {
+        return;
+    }
+    for (mut batch, mut text) in &mut batches {
+        let previous = (batch.count, batch.hidden);
+        if keys.just_pressed(KeyCode::ArrowUp) {
+            batch.count = (batch.count * 2).min(16_384);
+        }
+        if keys.just_pressed(KeyCode::ArrowDown) {
+            batch.count = (batch.count / 2).max(1);
+        }
+        batch.hidden ^= keys.just_pressed(KeyCode::Space);
+        if previous != (batch.count, batch.hidden) {
+            if let Some(mut asset) = assets.get_mut(&batch.handle) {
+                *asset = line_asset(batch.count, batch.hidden);
+                text.0 = format!("{} lines · {}", batch.count * 8,
+                    if batch.hidden { "offscreen" } else { "visible" });
+            }
+        }
+    }
+}
+
+fn line_asset(count: usize, hidden: bool) -> GizmoAsset {
     let mut lines = GizmoAsset::new();
-    for i in 0..256 {
-        let angle = TAU * i as f32 / 256.;
-        let start = Vec2::from_angle(angle) * 38.;
-        let end = Vec2::from_angle(angle * 3.) * 108.;
+    let offset = if hidden { Vec2::X * 2000. } else { Vec2::ZERO };
+    for i in 0..count {
+        let angle = TAU * i as f32 / count as f32;
+        let start = offset + Vec2::from_angle(angle) * 38.;
+        let end = offset + Vec2::from_angle(angle * 3.) * 108.;
         lines.line_gradient(start.extend(0.), end.extend(0.), color(i), color(i + 4));
     }
-    let handle = assets.add(lines);
+    lines
+}
+
+fn lines(world: &mut World, root: Entity) {
+    let Some(mut assets) = world.get_resource_mut::<Assets<GizmoAsset>>() else { return };
+    let handle = assets.add(line_asset(256, false));
     let stage = stage(world, root, None);
+    world.spawn((
+        ChildOf(root),
+        LineBatch { handle: handle.clone(), count: 256, hidden: false },
+        Text::new("2048 lines · visible"),
+        Node { position_type: PositionType::Absolute, left: px(8.), bottom: px(8.), ..default() },
+    ));
     world.spawn_batch((0..8).map(|i| (
         Gizmo { handle: handle.clone(), ..default() },
         Transform::from_xyz((i % 4) as f32 * 250. - 375., (i / 4) as f32 * 260. - 130., 0.),
@@ -614,6 +661,36 @@ fn lines(world: &mut World, root: Entity) {
         LAYER,
         ChildOf(stage),
     )));
+}
+
+#[test]
+fn line_batches_resize_and_move_offscreen_without_replacing_the_shared_handle() {
+    use crate::bevy_controls::ControlsBlocked;
+    let mut app = App::new();
+    app.init_resource::<Assets<GizmoAsset>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(ControlsBlocked(true))
+        .add_systems(Update, line_controls);
+    let handle = app.world_mut().resource_mut::<Assets<GizmoAsset>>().add(line_asset(256, false));
+    let panel = app.world_mut().spawn((
+        LineBatch { handle: handle.clone(), count: 256, hidden: false },
+        Text::default(),
+    )).id();
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    keys.press(KeyCode::ArrowUp);
+    keys.press(KeyCode::Space);
+    app.update();
+    assert_eq!(app.world().get::<LineBatch>(panel).unwrap().count, 256);
+    app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+    app.update();
+    assert_eq!(app.world().get::<Text>(panel).unwrap().0, "4096 lines · offscreen");
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    keys.reset_all();
+    keys.press(KeyCode::ArrowDown);
+    keys.press(KeyCode::Space);
+    app.update();
+    assert_eq!(app.world().get::<LineBatch>(panel).unwrap().handle, handle);
+    assert_eq!(app.world().get::<Text>(panel).unwrap().0, "2048 lines · visible");
 }
 
 #[derive(Clone, Copy, PartialEq)]
