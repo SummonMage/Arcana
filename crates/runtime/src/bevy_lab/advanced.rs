@@ -125,7 +125,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
             return;
         }
         let target = world.resource_mut::<Assets<Image>>().add(Image::new_target_texture(
-            960, 540, TextureFormat::Bgra8UnormSrgb, None,
+            960, 540, TextureFormat::Rgba8UnormSrgb, None,
         ));
         world.spawn((
             ImageNode::new(target.clone()),

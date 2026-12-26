@@ -49,9 +49,11 @@ pub(super) const SOURCES: [&str; 5] = [
     r#"
 import bevy_pbr::{
     prepass::io::VertexOutput,
-    render::{mesh_view_bindings::{view, globals}, pbr_types::pbr_input_new},
+    render::{mesh_view_bindings::view, pbr_types::pbr_input_new},
     deferred::functions::deferred_gbuffer_from_pbr_input,
-}
+};
+import bevy_render::globals::Globals;
+@group(0) @binding(1) var<uniform> globals: Globals;
 @group(3) @binding(0) var<uniform> tint: vec4<f32>;
 
 fn field(p: vec3<f32>) -> f32 {
@@ -103,7 +105,8 @@ import bevy_pbr::render::forward_io::VertexOutput;
 "#,
     r#"
 import bevy_pbr::render::forward_io::VertexOutput;
-@group(3) @binding(0) var palette: binding_array<texture_2d<f32>>;
+enable wgpu_binding_array;
+@group(3) @binding(0) var palette: binding_array<texture_2d<f32>, 4>;
 @group(3) @binding(1) var tex_sampler: sampler;
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let tile = in.uv * vec2<f32>(4.0, 2.0);
