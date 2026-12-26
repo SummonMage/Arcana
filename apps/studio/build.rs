@@ -2,7 +2,33 @@ use std::{env, fs, io::ErrorKind, path::PathBuf, process::Command};
 
 const VERSION: &str = "sculta 0.4.7";
 
+// Both path dependencies still use version 0.1.0 for their single-view
+// and multi-view APIs. Track each checkout independently until versioned.
+fn detect_multiview(cfg: &str, source: &str, function: &str) {
+    println!("cargo:rustc-check-cfg=cfg({cfg})");
+    println!("cargo:rerun-if-changed={source}");
+    let contents =
+        fs::read_to_string(source).unwrap_or_else(|err| panic!("cannot inspect {source}: {err}"));
+    let declaration = format!("pub fn {function}(");
+    if contents
+        .lines()
+        .any(|line| line.trim_start().starts_with(&declaration))
+    {
+        println!("cargo:rustc-cfg={cfg}");
+    }
+}
+
 fn main() {
+    detect_multiview(
+        "trellis_multiview",
+        "../../../TRELLIS.2-rs/src/generation.rs",
+        "generate_cropped_multi",
+    );
+    detect_multiview(
+        "triposg_multiview",
+        "../../../TripoSG-rs/src/model.rs",
+        "generate_multi_with_progress_and_vram_limit",
+    );
     println!("cargo:rerun-if-env-changed=ARCANA_SCULTA");
     println!("cargo:rerun-if-env-changed=ARCANA_DESKTOP_LIBRARY_PATH");
     println!("cargo:rerun-if-env-changed=PATH");

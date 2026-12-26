@@ -663,6 +663,17 @@ impl<F: Fn(Event)> TrellisStages<'_, F> {
     }
 }
 
+#[cfg(any(test, not(trellis_multiview), not(triposg_multiview)))]
+fn single_reference<'a, T>(views: &'a [T], backend: &str) -> io::Result<&'a T> {
+    match views {
+        [view] => Ok(view),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("This {backend} build requires exactly one reference image."),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate(
     paths: &Paths,
@@ -716,9 +727,16 @@ fn generate(
         .map(trellis_background::frame)
         .collect::<io::Result<Vec<_>>>()?;
     stages.finish();
-    let mut generated = generation::generate_cropped_multi(
+    #[cfg(trellis_multiview)]
+    let (generate_cropped, views) = (generation::generate_cropped_multi, images.as_slice());
+    #[cfg(not(trellis_multiview))]
+    let (generate_cropped, views) = (
+        generation::generate_cropped,
+        single_reference(&images, "TRELLIS.2")?,
+    );
+    let mut generated = generate_cropped(
         models,
-        &images,
+        views,
         generation::Options {
             resolution: match resolution {
                 Resolution::R512 => generation::Resolution::R512,
@@ -732,7 +750,7 @@ fn generate(
             vram_bytes: job_bytes,
         },
         cancel,
-        |phase, name, percent| {
+        |phase: generation::Phase, name: &str, percent: Option<u8>| {
             use generation::Phase as Shared;
             let phase = match phase {
                 Shared::EncodeCoarse => Phase::EncodeCoarse,
@@ -829,9 +847,19 @@ fn generate_triposg(
     let mut mesh_started = None;
     let mut last_mesh_update = None;
     let mut was_tiled = false;
-    let mut mesh = model::generate_multi_with_progress_and_vram_limit(
+    #[cfg(triposg_multiview)]
+    let (generate_mesh, views) = (
+        model::generate_multi_with_progress_and_vram_limit,
+        images.as_slice(),
+    );
+    #[cfg(not(triposg_multiview))]
+    let (generate_mesh, views) = (
+        model::generate_with_progress_and_vram_limit,
+        single_reference(&images, "TripoSG")?,
+    );
+    let mut mesh = generate_mesh(
         models,
-        &images,
+        views,
         Options {
             resolution: side,
             seed,
@@ -839,7 +867,7 @@ fn generate_triposg(
             ..Options::default()
         },
         vram_limit,
-        |update| {
+        |update: model::Progress| {
             if cancel.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
             }
@@ -1004,6 +1032,13 @@ fn refine_direct3d(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_view_backends_never_silently_discard_references() {
+        assert_eq!(*single_reference(&[7], "backend").unwrap(), 7);
+        assert!(single_reference::<u8>(&[], "backend").is_err());
+        assert!(single_reference(&[1, 2], "backend").is_err());
+    }
 
     fn candidate(name: &str) -> Generated {
         Generated {
