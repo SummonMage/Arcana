@@ -35,6 +35,9 @@ for example in camera_orbit projection_zoom; do
         "$examples/$example.rs" >"$tmp/src/$example.rs"
 done
 cp checks/bevy-examples/compare-camera.rs "$tmp/src/main.rs"
+# scenes::starter also uses its parent module's lab helper for many_lights.
+sed -n '/^use serde_json::/p; /^fn lab(/,/^}/p' \
+    apps/studio/src/windowed/bevy_examples.rs >>"$tmp/src/main.rs"
 cp apps/studio/src/windowed/bevy_examples/scenes.rs "$tmp/src/scenes.rs"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$root/target"}
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}

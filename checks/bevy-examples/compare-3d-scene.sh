@@ -59,6 +59,9 @@ EOF
         app.init_resource::<CameraSettings>().add_systems(Startup, (setup, instructions)).add_systems(Update, orbit);
     }'
     echo '}'
+    # scenes::starter also uses its parent module's lab helper for many_lights.
+    sed -n '/^use serde_json::/p; /^fn lab(/,/^}/p' \
+        apps/studio/src/windowed/bevy_examples.rs
     cat <<EOF
 #[path = "$root/apps/studio/src/windowed/bevy_examples/scenes.rs"]
 mod scenes;
