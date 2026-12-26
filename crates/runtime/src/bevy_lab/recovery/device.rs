@@ -27,7 +27,7 @@ struct Trial {
     app: App,
     restarted: std::sync::mpsc::Receiver<RenderDevice>,
     target: Handle<Image>,
-    capturing: bool,
+    restarted_device: bool,
     deadline: Instant,
 }
 
@@ -59,28 +59,40 @@ impl Trial {
         device.wgpu_device().destroy();
         let _ = device.poll(PollType::wait_indefinitely());
         Self {
-            owner, app, restarted: rx, target, capturing: false,
+            owner, app, restarted: rx, target, restarted_device: false,
             deadline: Instant::now() + Duration::from_secs(30),
         }
     }
 
     fn tick(&mut self) -> Option<bool> {
         self.app.update();
-        if !self.capturing && self.restarted.try_recv().is_ok() {
-            self.capturing = true;
-            self.app.world_mut().spawn(Screenshot::image(self.target.clone()))
-                .observe(|shot: On<ScreenshotCaptured>, mut state: ResMut<Progress>| {
-                    state.frame = Some(shot.image.clone());
-                });
-        }
         let state = self.app.world().resource::<Progress>();
         if state.failed || Instant::now() > self.deadline {
-            warn!("recovery failed; device lost: {}, restarted: {}", state.lost, self.capturing);
+            warn!("recovery failed; device lost: {}, restarted: {}", state.lost, self.restarted_device);
             return Some(false);
         }
-        let image = state.frame.as_ref()?;
-        let center = image.get_color_at(80, 45).ok()?.to_srgba();
-        Some(state.lost && center.green > 0.9 && center.red < 0.1 && center.blue < 0.1)
+        if self.restarted_device {
+            let image = state.frame.as_ref()?;
+            let Ok(center) = image.get_color_at(80, 45) else {
+                return Some(false);
+            };
+            let center = center.to_srgba();
+            if center.green > 0.9 && center.red < 0.1 && center.blue < 0.1 {
+                return Some(state.lost);
+            }
+            // RenderStartup precedes asynchronous sprite pipeline compilation. A
+            // clear-only first frame is not proof of failure or of recovery.
+            self.app.world_mut().resource_mut::<Progress>().frame = None;
+        } else {
+            self.restarted.try_recv().ok()?;
+            self.restarted_device = true;
+        }
+        // Only one readback in flight; the same deadline bounds all attempts.
+        self.app.world_mut().spawn(Screenshot::image(self.target.clone()))
+            .observe(|shot: On<ScreenshotCaptured>, mut state: ResMut<Progress>| {
+                state.frame = Some(shot.image.clone());
+            });
+        None
     }
 }
 
@@ -128,7 +140,7 @@ fn actual_device_loss_recovers_pixels() {
         if let Some(ok) = trial.tick() {
             let state = trial.app.world().resource::<Progress>();
             assert!(ok, "device lost: {}, failed: {}, restarted: {}, image: {:?}",
-                state.lost, state.failed, trial.capturing,
+                state.lost, state.failed, trial.restarted_device,
                 state.frame.as_ref().map(|i| i.get_color_at(80,45)));
             break;
         }
