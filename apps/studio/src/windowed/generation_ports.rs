@@ -217,6 +217,11 @@ pub(super) fn mesh(port: Port, image: Option<&Path>, mesh: Option<&Path>, dir: &
     if port.texture() || port == Port::TripoSf {
         cmd.arg("--mesh").arg(mesh.ok_or("Open a mesh first.")?);
     }
+    if matches!(port, Port::TripoBake | Port::TripoSr)
+        && std::env::var("ARCANA_TRIPOSR_Q4").as_deref() != Ok("0")
+    {
+        cmd.arg("--q4");
+    }
     match port {
         Port::TripoBake | Port::TripoSr if retry => {
             cmd.args(["--texture-size", "2048"]);
