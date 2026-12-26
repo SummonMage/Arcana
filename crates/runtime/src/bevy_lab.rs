@@ -37,6 +37,7 @@ mod picking;
 mod postfx;
 mod raytrace;
 mod recovery;
+mod scene_stress;
 mod reflection;
 mod remote;
 mod shaders;
@@ -85,6 +86,7 @@ pub fn plugin(app: &mut App) {
     postfx::plugin(app);
     raytrace::plugin(app);
     recovery::plugin(app);
+    scene_stress::plugin(app);
     shaders::plugin(app);
     sound::plugin(app);
     stepping::plugin(app);
@@ -181,7 +183,7 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
         Pickable::IGNORE,
         FocusPolicy::Pass,
     )).id();
-    let text = if visual(lab.id, root, commands) {
+    let text = if scene_stress::spawn(&lab, root, commands) || visual(lab.id, root, commands) {
         lab.caption.to_owned()
     } else if let Some(output) = trace(lab.id) {
         info!("Bevy {}: {output}", lab.id);

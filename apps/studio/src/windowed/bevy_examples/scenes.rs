@@ -136,7 +136,18 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     {"kind":"BevyMotion","data":{"spin":{"axis":[0,0,1],"degrees_per_second":12}}}]));
             }
         }
-        "many_lights" | "rect_light" | "spherical_area_lights" | "shadow_biases" => {
+        "many_lights" | "many_materials" => {
+            let caption = if id == "many_lights" {
+                "Many lights · Watch the colored pools travel across the curved wall."
+            } else {
+                "Many materials · One shared cube mesh, independently animated colors."
+            };
+            let mut ops = super::lab(id, caption);
+            ops[0]["components"][0]["data"]["grid_size"] =
+                json!(arcana_project::bevy_lab::DEFAULT_GRID_SIZE);
+            return Some(ops);
+        }
+        "rect_light" | "spherical_area_lights" | "shadow_biases" => {
             spawn(
                 json!([{"kind":"Transform","data":{"translation":[0,-0.6,0],"scale":[10,1,8]}},
                 {"kind":"BevyMesh","data":{"shape":"plane","color":[0.45,0.45,0.45]}}]),
@@ -155,27 +166,16 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                         "kind":"point","range":2.5,"intensity":12000,"radius":r}}]));
                     }
                 }
-                _ => {
-                    let count = arcana_project::bevy_light::MAX_LIGHTS;
-                    for i in 0..count {
-                        let (s, c) = (std::f32::consts::TAU * i as f32 / count as f32).sin_cos();
-                        spawn(json!([at(2.7*c,0.7,2.7*s),{"kind":"BevyLight","data":{
-                        "kind":"point","range":2.4,"intensity":12000,"color":[0.5+0.5*c,0.5+0.5*s,0.6]}}]));
-                    }
-                }
+                _ => unreachable!(),
             }
         }
-        "many_materials" | "random_sampling" => {
+        "random_sampling" => {
             for i in 0..25 {
                 let t = i as f32 / 24.;
-                let (x, y) = if id == "many_materials" {
-                    ((i % 5) as f32 - 2., (i / 5) as f32 - 2.)
-                } else {
-                    // Deterministic disk sample: uniform area, not uniform radius.
-                    let (s, c) = (i as f32 * 2.399963).sin_cos();
-                    (2. * t.sqrt() * s, 2. * t.sqrt() * c)
-                };
-                let size = if id == "many_materials" { 0.85 } else { 0.14 };
+                // Deterministic disk sample: uniform area, not uniform radius.
+                let (s, c) = (i as f32 * 2.399963).sin_cos();
+                let (x, y) = (2. * t.sqrt() * s, 2. * t.sqrt() * c);
+                let size = 0.14;
                 spawn(
                     json!([{"kind":"Transform","data":{"translation":[x,y,0],"scale":[size,size,size]}},
                     {"kind":"BevyMesh","data":{"shape":"sphere","color":[t,1.-t,0.74],"roughness":t}}]),

@@ -3,13 +3,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyLab";
-pub const DESCRIBE: &str = r#"BevyLab (one per scene): {"id":"hello_world","caption":"A startup system greets you."}. Use the ID from an installed starter and a caption of 1–256 bytes."#;
+pub const DESCRIBE: &str = r#"BevyLab (one per scene): {"id":"hello_world","caption":"A startup system greets you."}. Use the ID from an installed starter and a caption of 1–256 bytes. For many_lights and many_materials only, grid_size (16–40, default 24) sets the square root of the object count."#;
+
+pub const DEFAULT_GRID_SIZE: u32 = 24;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lab<'a> {
     pub id: &'a str,
     pub caption: &'a str,
+    pub grid_size: Option<u32>,
 }
 
 pub const IDS: &[&str] = &[
@@ -44,6 +47,7 @@ pub const IDS: &[&str] = &[
     "animated_material", "bounding_2d", "render_primitives", "custom_primitives",
     "bevymark", "bevymark_3d", "many_animated_sprites", "many_buttons", "many_gradients",
     "many_cameras_lights", "many_components", "many_cubes", "many_gizmos", "many_morph_targets",
+    "many_lights", "many_materials",
     "many_glyphs", "many_sprites", "many_text2d", "many_text", "transform_hierarchy", "text_pipeline",
     "2d_top_down_camera", "custom_projection", "first_person_view_model", "free_camera_controller",
     "2d_screen_shake", "2d_on_ui", "pan_orbit_camera_minimal", "pan_orbit_camera_cad",
@@ -105,6 +109,12 @@ pub const IDS: &[&str] = &[
 
 pub fn parse(data: &Value) -> Option<Lab<'_>> {
     let lab = Lab::deserialize(data).ok()?;
+    if data.get("grid_size").is_some()
+        && !(matches!(lab.id, "many_lights" | "many_materials")
+            && matches!(lab.grid_size, Some(16..=40)))
+    {
+        return None;
+    }
     (IDS.contains(&lab.id) && !lab.caption.trim().is_empty() && lab.caption.len() <= 256)
         .then_some(lab)
 }
@@ -117,6 +127,23 @@ pub fn valid(data: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scene_stress_budget_is_bounded_and_scoped() {
+        for id in ["many_lights", "many_materials"] {
+            let mut data = json!({"id": id, "caption": "stress"});
+            assert!(valid(&data));
+            for side in [16, DEFAULT_GRID_SIZE, 40] {
+                data["grid_size"] = json!(side);
+                assert_eq!(parse(&data).unwrap().grid_size, Some(side));
+            }
+            for side in [json!(null), json!(15), json!(41), json!(1.5), json!(u64::MAX)] {
+                data["grid_size"] = side;
+                assert!(!valid(&data));
+            }
+        }
+        assert!(!valid(&json!({"id":"hello_world","caption":"test","grid_size":24})));
+    }
 
     #[test]
     fn only_registered_examples_with_bounded_captions_are_accepted() {
