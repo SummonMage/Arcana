@@ -24,6 +24,10 @@ use bevy::{
 use std::{sync::mpsc, time::Duration};
 
 fn headless() -> App {
+    headless_with(|_| {})
+}
+
+fn headless_with(configure: impl FnOnce(&mut App)) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -42,12 +46,54 @@ fn headless() -> App {
             .disable::<bevy::log::LogPlugin>()
             .disable::<PipelinedRenderingPlugin>(),
     );
+    configure(&mut app);
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
     }
     app.finish();
     app.cleanup();
     app
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn lab_update_and_undo() {
+    use arcana_runtime::bevy_lab;
+    use bevy::camera::visibility::RenderLayers;
+
+    let mut app = headless_with(|app| {
+        app.add_plugins((
+            arcana_runtime::bevy_controls::plugin,
+            arcana_runtime::bevy_playback::plugin,
+            bevy_lab::plugin,
+        ));
+    });
+    let target = app.world_mut().resource_mut::<Assets<Image>>().add(
+        Image::new_target_texture(320, 240, TextureFormat::Rgba8UnormSrgb, None),
+    );
+    let camera = app.world_mut().spawn((
+        Camera3d::default(),
+        RenderTarget::Image(target.into()),
+        RenderLayers::layer(0),
+    )).id();
+    app.update();
+    for id in ["hello_world", "grid", "button", "bounding_2d", "text_debug",
+        "color_animation", "custom_projection", "ui_texture_atlas", "simple_picking"] {
+        eprintln!("updating lab {id}");
+        let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[
+            {"id":"lab","components":[{"kind":"BevyLab","data":{"id":id,"caption":"Check"}}]}
+        ]})).unwrap();
+        let root = bevy_lab::spawn(&mut app.world_mut().commands(), camera, &scene).unwrap();
+        app.world_mut().flush();
+        app.update();
+        app.update();
+        app.world_mut().despawn(root);
+        app.update();
+        let world = app.world_mut();
+        assert!(world.get_entity(camera).is_ok(), "{id}");
+        assert_eq!(world.query::<&bevy_lab::LabRoot>().iter(world).count(), 0, "{id}");
+        assert_eq!(world.query::<&Camera>().iter(world).count(), 1, "{id}");
+    }
 }
 
 const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
