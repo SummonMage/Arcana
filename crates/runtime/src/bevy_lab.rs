@@ -165,6 +165,7 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || async_work::spawn(id, root, commands)
         || tasks::spawn(id, root, commands)
         || assets::alter::spawn(id, root, commands)
+        || assets::spawn(id, root, commands)
         || assets::compound::spawn(id, root, commands)
         || assets::geometry::spawn(id, root, commands)
         || assets::loading::spawn(id, root, commands)
@@ -230,6 +231,8 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
     let text = if scene_stress::spawn(&lab, root, commands) || visual(lab.id, root, commands) {
         lab.caption.to_owned()
     } else if let Some(output) = trace(lab.id) {
+        #[cfg(test)]
+        commands.entity(root).insert(TraceOnly);
         info!("Bevy {}: {output}", lab.id);
         format!("{}\n{}\n\n{}", lab.id, lab.caption, output)
     } else {
@@ -257,11 +260,21 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
 }
 
 #[cfg(test)]
+#[derive(Component)]
+struct TraceOnly;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_registered_lab_materializes_and_cleans_up() {
+        let modes: std::collections::HashMap<_, _> = include_str!(
+            "../../../checks/bevy-examples/queue.jsonl"
+        ).lines().map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            (row["id"].as_str().unwrap().to_owned(), row["mode"].as_str().unwrap().to_owned())
+        }).collect();
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::scene::ScenePlugin))
             .init_asset::<Font>()
@@ -289,6 +302,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing runtime lab: {id}"));
             world.flush();
             assert_eq!(world.get::<UiTargetCamera>(root).unwrap().0, camera, "{id}");
+            if modes[id] == "visual" {
+                assert!(world.get::<TraceOnly>(root).is_none(),
+                    "{id} returned a text trace instead of a visual lab");
+            }
             world.despawn(root);
             world.flush();
             assert!(world.get_entity(camera).is_ok());

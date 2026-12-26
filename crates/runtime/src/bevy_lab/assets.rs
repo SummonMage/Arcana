@@ -33,7 +33,6 @@ use std::{
 pub(super) fn run(id: &str) -> Option<String> {
     let result = match id {
         "asset_processing" => return process::run(id),
-        "custom_asset" => custom_asset(r#"(text: "Hello World!")"#),
         "custom_asset_loader" => custom_asset_loader("(value: 42)"),
         _ => return None,
     };
@@ -57,6 +56,7 @@ fn register<A: Asset>(world: &mut World, server: &AssetServer) {
 #[derive(Asset, TypePath, serde::Deserialize)]
 struct Label {
     text: String,
+    color: [u8; 3],
 }
 
 #[derive(Asset, TypePath, serde::Serialize, serde::Deserialize)]
@@ -199,10 +199,35 @@ fn loaded<A: Asset>(world: &mut World, handle: &Handle<A>) -> Result<A> {
     }
 }
 
-fn custom_asset(contents: &str) -> Result<String> {
+fn custom_asset(contents: &str) -> Result<Label> {
     let (_fixture, mut world, name) = fixture("ron", contents)?;
     let label = world.resource::<AssetServer>().load::<Label>(name);
-    Ok(loaded(&mut world, &label)?.text)
+    loaded(&mut world, &label)
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    if id != "custom_asset" {
+        return false;
+    }
+    let label = custom_asset(r#"(text: "Hello World!", color: (50,168,82))"#)
+        .unwrap_or_else(|error| Label { text: error, color: [255, 90, 90] });
+    let [r, g, b] = label.color;
+    commands.spawn((
+        ChildOf(root),
+        Node {
+            position_type: PositionType::Absolute,
+            width: percent(100),
+            top: percent(45),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        children![(
+            Text::new(label.text),
+            TextColor(Color::srgb_u8(r, g, b)),
+            TextFont::from_font_size(36.),
+        )],
+    ));
+    true
 }
 
 fn custom_asset_loader(contents: &str) -> Result<String> {
@@ -225,11 +250,16 @@ mod tests {
     #[test]
     fn ron_label_shows_the_loaded_text() {
         IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
-        assert_eq!(run("custom_asset").as_deref(), Some("Hello World!"));
-        assert_eq!(
-            custom_asset(r#"(text: "Another label")"#).unwrap(),
-            "Another label"
-        );
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        assert!(spawn("custom_asset", root, &mut world.commands()));
+        world.flush();
+        let (text, color) = world.query::<(&Text, &TextColor)>().single(&world).unwrap();
+        assert_eq!(text.0, "Hello World!");
+        assert_eq!(color.0, Color::srgb_u8(50, 168, 82));
+        let label = custom_asset(r#"(text: "Another label", color: (1,2,3))"#).unwrap();
+        assert_eq!(label.text, "Another label");
+        assert_eq!(label.color, [1, 2, 3]);
         assert!(custom_asset("(value: 17)").is_err());
     }
 
