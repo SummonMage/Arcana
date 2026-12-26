@@ -3,14 +3,60 @@ use crate::bevy_hud::HudRoot;
 use arcana_project::{bevy_lab, Scene};
 use bevy::{prelude::*, ui::FocusPolicy};
 
+mod animation;
+mod assets;
+mod cameras;
 mod ecs_a;
 mod ecs_b;
+mod flat_extra;
+mod layout;
 mod lifecycle;
+mod math;
+mod materials;
+mod picking;
+mod postfx;
 mod reflection;
+mod stress;
 mod tasks;
+mod typography;
+mod ui_fx;
+mod widgets;
+mod window;
 
 #[derive(Component)]
 pub struct LabRoot;
+
+pub fn plugin(app: &mut App) {
+    animation::plugin(app);
+    cameras::plugin(app);
+    flat_extra::plugin(app);
+    layout::plugin(app);
+    math::plugin(app);
+    materials::plugin(app);
+    picking::plugin(app);
+    postfx::plugin(app);
+    stress::plugin(app);
+    typography::plugin(app);
+    ui_fx::plugin(app);
+    widgets::plugin(app);
+    window::plugin(app);
+}
+
+fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    layout::spawn(id, root, commands)
+        || animation::spawn(id, root, commands)
+        || cameras::spawn(id, root, commands)
+        || flat_extra::spawn(id, root, commands)
+        || math::spawn(id, root, commands)
+        || materials::spawn(id, root, commands)
+        || picking::spawn(id, root, commands)
+        || postfx::spawn(id, root, commands)
+        || stress::spawn(id, root, commands)
+        || typography::spawn(id, root, commands)
+        || ui_fx::spawn(id, root, commands)
+        || widgets::spawn(id, root, commands)
+        || window::spawn(id, root, commands)
+}
 
 fn trace(id: &str) -> Option<String> {
     lifecycle::run(id)
@@ -18,14 +64,13 @@ fn trace(id: &str) -> Option<String> {
         .or_else(|| ecs_b::run(id))
         .or_else(|| tasks::run(id))
         .or_else(|| reflection::run(id))
+        .or_else(|| assets::run(id))
 }
 
 pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<Entity> {
     let component = scene.entities.iter().flat_map(|e| &e.components)
         .find(|c| c.kind == bevy_lab::KIND)?;
     let lab = bevy_lab::parse(&component.data)?;
-    let output = trace(lab.id)?;
-    info!("Bevy {}: {output}", lab.id);
     let root = commands.spawn((
         HudRoot,
         LabRoot,
@@ -40,18 +85,28 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
         Pickable::IGNORE,
         FocusPolicy::Pass,
     )).id();
+    let text = if visual(lab.id, root, commands) {
+        lab.caption.to_owned()
+    } else if let Some(output) = trace(lab.id) {
+        info!("Bevy {}: {output}", lab.id);
+        format!("{}\n{}\n\n{}", lab.id, lab.caption, output)
+    } else {
+        commands.entity(root).despawn();
+        return None;
+    };
     commands.spawn((
         ChildOf(root),
+        ZIndex(100),
         Node {
             position_type: PositionType::Absolute,
-            top: percent(8),
+            top: percent(2),
             left: percent(6),
             width: percent(88),
-            padding: UiRect::all(px(18)),
+            padding: UiRect::all(px(10)),
             ..default()
         },
         BackgroundColor(Color::srgba(0.025, 0.045, 0.075, 0.94)),
-        Text::new(format!("{}\n{}\n\n{}", lab.id, lab.caption, output)),
+        Text::new(text),
         TextFont::from_font_size(18.),
         Pickable::IGNORE,
         FocusPolicy::Pass,
@@ -66,7 +121,13 @@ mod tests {
     #[test]
     fn every_registered_lab_materializes_and_cleans_up() {
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<Assets<GizmoAsset>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<TextureAtlasLayout>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
         let world = app.world_mut();
         let camera = world.spawn(Camera3d::default()).id();
         let mut ids = std::collections::HashSet::new();

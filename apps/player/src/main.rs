@@ -205,6 +205,7 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
         arcana_runtime::bevy_flat::plugin,
         arcana_runtime::bevy_controls::plugin,
         arcana_runtime::bevy_playback::plugin,
+        arcana_runtime::bevy_lab::plugin,
     ))
     .add_systems(PreStartup, arcana_runtime::bevy_mesh::materialize)
     .add_systems(PreUpdate, arcana_runtime::bevy_mesh::materialize)

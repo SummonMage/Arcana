@@ -4,17 +4,31 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+mod animation;
+mod assets;
+mod cameras;
 mod ecs_a;
 mod ecs_b;
 mod flat;
+mod flat_extra;
 mod inputs;
+mod layout;
 mod lifecycle;
+mod math;
+mod materials;
 mod movement;
+mod picking;
+mod postfx;
 mod reflection;
 mod scenes;
 mod sprites;
+mod stress;
 mod tasks;
 mod text_gizmos;
+mod typography;
+mod ui_fx;
+mod widgets;
+mod window;
 
 fn lab(id: &str, caption: &str) -> Value {
     json!([{"op":"createEntity","id":"example-lab","components":[
@@ -237,6 +251,20 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| ecs_b::starter(id))
                 .or_else(|| tasks::starter(id))
                 .or_else(|| reflection::starter(id))
+                .or_else(|| assets::starter(id))
+                .or_else(|| layout::starter(id))
+                .or_else(|| typography::starter(id))
+                .or_else(|| ui_fx::starter(id))
+                .or_else(|| widgets::starter(id))
+                .or_else(|| animation::starter(id))
+                .or_else(|| cameras::starter(id))
+                .or_else(|| flat_extra::starter(id))
+                .or_else(|| math::starter(id))
+                .or_else(|| materials::starter(id))
+                .or_else(|| picking::starter(id))
+                .or_else(|| postfx::starter(id))
+                .or_else(|| stress::starter(id))
+                .or_else(|| window::starter(id))
                 .or_else(|| movement::starter(id))
                 .or_else(|| sprites::starter(id))
                 .or_else(|| text_gizmos::starter(id))
@@ -256,6 +284,8 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
     let mut app = App::new();
     app.init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<ColorMaterial>>()
+        .init_resource::<bevy::picking::pointer::PointerMap>()
+        .init_resource::<Assets<TextureAtlasLayout>>()
         .add_plugins(arcana_runtime::bevy_flat::plugin)
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<Image>>()

@@ -348,6 +348,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             arcana_runtime::bevy_flat::plugin,
             arcana_runtime::bevy_controls::plugin,
             arcana_runtime::bevy_playback::plugin,
+            arcana_runtime::bevy_lab::plugin,
         ))
         .add_systems(
             Update,
