@@ -9,10 +9,11 @@ license.workspace = true
 sky = ["bevy/bevy_render", "bevy/bevy_core_pipeline", "dep:wgpu"]
 
 [dependencies]
+arcana-bevy-delay = { path = "../bevy-delay" }
 arcana-project = { workspace = true, features = ["bevy"] }
 arcana-terrain = { path = "../terrain" }
 bevy = { workspace = true, features = [
-    "area_light_luts", "bevy_ui_widgets", "bluenoise_texture", "experimental_pbr_pcss",
+    "area_light_luts", "bevy_ui_widgets", "bevy_feathers", "bluenoise_texture", "experimental_pbr_pcss",
     "ghost_nodes", "reflect_functions", "system_font_discovery",
     "pbr_clustered_decals", "pbr_light_textures", "pbr_anisotropy_texture",
 ] }

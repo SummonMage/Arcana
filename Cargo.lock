@@ -457,6 +457,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcana-bevy-delay"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs 0.20.1",
+]
+
+[[package]]
 name = "arcana-checks"
 version = "0.1.0"
 dependencies = [
@@ -702,6 +709,7 @@ dependencies = [
 name = "arcana-runtime"
 version = "0.1.0"
 dependencies = [
+ "arcana-bevy-delay",
  "arcana-project",
  "arcana-terrain",
  "bevy 0.20.1",

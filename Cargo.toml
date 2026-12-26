@@ -5,6 +5,7 @@ members = [
     "apps/studio",
     "examples/driving",
     "crates/arcana",
+    "crates/bevy-delay",
     "crates/runtime",
     "crates/input",
     "crates/project",
