@@ -6,7 +6,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "asset_loading" => "Load the same PNG twice and compare cached handles.",
         "asset_processing" => "Change a local source file and watch Bevy regenerate the processed value.",
         "asset_saving" => "Left/right drag: paint/erase | 1–9: color | F5: save PNG | R: reload.",
-        "asset_saving_with_subassets" => "Save a labeled child in RON and recover its handle on load.",
+        "asset_saving_with_subassets" => "Click to add boxes, drag to move, hold right to recolor. F5 saves a new scene; R reloads it with labeled images.",
         "asset_settings" => "Compare default and nearest sampling on two in-memory PNGs.",
         "custom_asset" => "Deserialize a custom RON asset through Bevy’s asset server.",
         "custom_asset_loader" => "Read one RON file as a typed asset and as raw bytes.",

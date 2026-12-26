@@ -90,6 +90,7 @@ pub fn plugin(app: &mut App) {
     ecs_b::plugin(app);
     tasks::plugin(app);
     assets::alter::plugin(app);
+    assets::compound::plugin(app);
     assets::reload::plugin(app);
     assets::saving::plugin(app);
     remote::button::plugin(app);
@@ -142,6 +143,7 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || ecs_b::spawn(id, root, commands)
         || tasks::spawn(id, root, commands)
         || assets::alter::spawn(id, root, commands)
+        || assets::compound::spawn(id, root, commands)
         || assets::reload::spawn(id, root, commands)
         || assets::saving::spawn(id, root, commands)
         || remote::button::spawn(id, root, commands)

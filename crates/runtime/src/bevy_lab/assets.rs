@@ -1,5 +1,6 @@
 //! Interactive image and local file demos plus isolated scratch sources.
 pub(super) mod alter;
+pub(super) mod compound;
 mod process;
 pub(super) mod reload;
 pub(super) mod saving;
@@ -10,10 +11,10 @@ use bevy::{
             embedded::EmbeddedAssetRegistry,
             memory::{Dir, MemoryAssetReader},
             AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceBuilders, AssetSourceId,
-            PathStream, Reader, VecReader, Writer,
+            PathStream, Reader, VecReader,
         },
-        saver::{AssetSaver, SavedAsset, SavedAssetBuilder},
-        AssetLoader, AssetLoadFailedEvent, AssetMetaCheck, AssetPath, AssetServerMode, AsyncWriteExt, LoadContext,
+        saver::{AssetSaver, SavedAsset},
+        AssetLoader, AssetLoadFailedEvent, AssetMetaCheck, AssetServerMode, LoadContext,
         UnapprovedPathMode, UntypedAssetLoadFailedEvent,
     },
     image::{
@@ -40,7 +41,7 @@ pub(super) fn run(id: &str) -> Option<String> {
         "alter_mesh" => edit_mesh,
         "asset_processing" => return process::run(id),
         "asset_decompression" | "asset_loading"
-        | "asset_saving_with_subassets" | "asset_settings" | "custom_asset"
+        | "asset_settings" | "custom_asset"
         | "custom_asset_loader" | "custom_asset_reader" | "embedded_asset" | "extra_asset_source"
         | "generated_assets" | "multi_asset_sync" | "repeated_texture" => {
             pipeline
@@ -96,9 +97,6 @@ struct Note {
 
 #[derive(Asset, TypePath)]
 struct Bytes(Vec<u8>);
-
-#[derive(Asset, TypePath)]
-struct Book(#[dependency] Handle<Note>);
 
 #[derive(TypePath)]
 struct NoteLoader;
@@ -160,49 +158,6 @@ impl AssetLoader for ByteLoader {
         _: &mut LoadContext<'_>,
     ) -> io::Result<Bytes> {
         Ok(Bytes(read_bytes(reader).await?))
-    }
-}
-
-#[derive(TypePath)]
-struct BookCodec;
-
-impl AssetLoader for BookCodec {
-    type Asset = Book;
-    type Settings = ();
-    type Error = io::Error;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _: &(),
-        context: &mut LoadContext<'_>,
-    ) -> io::Result<Book> {
-        Ok(Book(context.add_labeled_asset("page", read_note(reader).await?)))
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["book"]
-    }
-}
-
-impl AssetSaver for BookCodec {
-    type Asset = Book;
-    type Settings = ();
-    type OutputLoader = BookCodec;
-    type Error = io::Error;
-
-    async fn save(
-        &self,
-        writer: &mut Writer,
-        asset: SavedAsset<'_, '_, Book>,
-        _: &(),
-        _: AssetPath<'_>,
-    ) -> io::Result<()> {
-        let page = asset
-            .get_labeled_by_id::<Note>(&asset.0)
-            .ok_or_else(|| io::Error::other("missing page"))?;
-        let text = ron::to_string(page.get()).map_err(io::Error::other)?;
-        writer.write_all(text.as_bytes()).await
     }
 }
 
@@ -297,10 +252,8 @@ impl Scratch {
         register::<Image>(&mut world, &server);
         register::<Note>(&mut world, &server);
         register::<Bytes>(&mut world, &server);
-        register::<Book>(&mut world, &server);
         server.register_loader(NoteLoader);
         server.register_loader(ByteLoader);
-        server.register_loader(BookCodec);
         server.register_loader(ImageLoader::new(CompressedImageFormats::NONE));
         Ok(Self { server, world, dir, reads })
     }
@@ -336,18 +289,6 @@ impl Scratch {
 fn pipeline(id: &str) -> Result<String> {
     let mut lab = Scratch::new()?;
     let server = lab.server.clone();
-    if id == "asset_saving_with_subassets" {
-        let mut builder = SavedAssetBuilder::new(server.clone(), "a.book".into());
-        let page = Note { value: 71 };
-        let book = Book(builder.add_labeled_asset_with_new_handle("page", SavedAsset::from_asset(&page)));
-        let mut bytes = Vec::new();
-        block_on(BookCodec.save(&mut bytes, builder.build(&book), &(), "a.book".into())).map_err(debug)?;
-        lab.dir.insert_asset(Path::new("a.book"), bytes);
-        let book = server.load::<Book>("a.book");
-        let child = lab.loaded(&book)?.0.clone();
-        let value = lab.loaded(&child)?.value;
-        return Ok(format!("a.book#page · restored value {value}"));
-    }
     if id == "generated_assets" {
         let handle = server.add_async(async { Ok::<_, io::Error>(tile()) });
         let image = lab.loaded(&handle)?;

@@ -192,7 +192,7 @@ fn edit(
     }
 }
 
-fn data_directory() -> Option<PathBuf> {
+pub(super) fn data_directory() -> Option<PathBuf> {
     let absolute = |name: &str| {
         std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute())
     };
