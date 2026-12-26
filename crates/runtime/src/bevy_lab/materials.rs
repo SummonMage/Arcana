@@ -43,8 +43,11 @@ struct Stage(Entity);
 #[derive(Component)]
 struct AtlasCube;
 
+#[derive(Component)]
+struct ParallaxCube;
+
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (animate, flip_atlas));
+    app.add_systems(Update, (animate, atlas_controls, parallax_controls));
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -75,13 +78,22 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         {
             return;
         }
-        let pose = Transform::from_translation(view.translation + view.rotation * Vec3::NEG_Z * 6.)
+        let mut pose = Transform::from_translation(view.translation + view.rotation * Vec3::NEG_Z * 6.)
             .with_rotation(view.rotation);
+        // Frame the cube from the diagonal even when its local rotation is reset.
+        if demo == Demo::Custom {
+            pose.rotation *= Transform::from_translation(Vec3::ONE)
+                .looking_at(Vec3::ZERO, Vec3::Y).rotation.inverse();
+        }
         let stage = world.spawn((Stage(camera), pose, Visibility::default(), ChildOf(root))).id();
         if demo != Demo::Light {
             let light = world.spawn((
                 PointLight { intensity: 110_000., range: 14., ..default() },
-                Transform::from_xyz(-2., 2.5, 3.5),
+                if demo == Demo::Custom {
+                    Transform::from_translation(Vec3::splat(3.5))
+                } else {
+                    Transform::from_xyz(-2., 2.5, 3.5)
+                },
                 ChildOf(stage),
             )).id();
             if demo == Demo::Anisotropy {
@@ -216,14 +228,19 @@ fn cube(world: &mut World, stage: Entity, demo: Demo) {
             }));
             mat.normal_map_texture = Some(normals(world));
             mat.depth_map = Some(paint(world, false, |p| [(255. * depth(p)) as u8; 4]));
-            mat.parallax_depth_scale = 0.05;
-            mat.parallax_mapping_method = ParallaxMappingMethod::DEFAULT_RELIEF_MAPPING;
+            mat.parallax_depth_scale = 0.09;
+            mat.max_parallax_layer_count = 32.;
+            mat.parallax_mapping_method = ParallaxMappingMethod::Relief { max_steps: 4 };
         }
     }
     let id = object(world, stage, mesh, mat, Transform::default());
-    world.entity_mut(id).insert(Motion::Spin);
     if demo == Demo::Custom {
         world.entity_mut(id).insert(AtlasCube);
+    } else {
+        world.entity_mut(id).insert(Motion::Spin);
+        if demo == Demo::Parallax {
+            world.entity_mut(id).insert(ParallaxCube);
+        }
     }
 }
 
@@ -392,22 +409,63 @@ fn animate(
     }
 }
 
-fn flip_atlas(
+fn atlas_controls(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
-    cubes: Query<&Mesh3d, With<AtlasCube>>,
-    meshes: Option<ResMut<Assets<Mesh>>>,
+    time: Option<Res<Time>>,
+    mut cubes: Query<(&Mesh3d, &mut Transform), With<AtlasCube>>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
 ) {
-    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::Space)) {
-        return;
-    }
-    let Some(mut meshes) = meshes else { return };
-    for mesh in &cubes {
+    let Some(keys) = keys else { return };
+    if blocked.is_some_and(|b| b.0) { return }
+    let angle = time.map_or(0., |time| time.delta_secs() / 1.2);
+    for (mesh, mut pose) in &mut cubes {
+        if keys.pressed(KeyCode::KeyX) { pose.rotate_x(angle); }
+        if keys.pressed(KeyCode::KeyY) { pose.rotate_y(angle); }
+        if keys.pressed(KeyCode::KeyZ) { pose.rotate_z(angle); }
+        if keys.pressed(KeyCode::KeyR) { pose.rotation = Quat::IDENTITY; }
+        if !keys.just_pressed(KeyCode::Space) { continue }
+        let Some(meshes) = meshes.as_mut() else { continue };
         let Some(mut mesh) = meshes.get_mut(&mesh.0) else { continue };
         if let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
             for uv in uvs {
                 uv[1] = 1. - uv[1];
             }
+        }
+    }
+}
+
+fn parallax_controls(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    cubes: Query<&MeshMaterial3d<StandardMaterial>, With<ParallaxCube>>,
+    materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    use KeyCode::{Digit1, Digit2, Digit3, Digit4, Space};
+    use ParallaxMappingMethod::{Occlusion, Relief};
+    let (Some(keys), Some(mut materials)) = (keys, materials) else { return };
+    if blocked.is_some_and(|b| b.0) || !keys.any_just_pressed([Digit1, Digit2, Digit3, Digit4, Space]) {
+        return;
+    }
+    for handle in &cubes {
+        let Some(mut mat) = materials.get_mut(&handle.0) else { continue };
+        if keys.just_pressed(Digit1) {
+            mat.parallax_depth_scale = (mat.parallax_depth_scale - 0.03).max(0.);
+        } else if keys.just_pressed(Digit2) {
+            mat.parallax_depth_scale = (mat.parallax_depth_scale + 0.03).min(0.3);
+        }
+        if keys.just_pressed(Digit3) {
+            mat.max_parallax_layer_count = (mat.max_parallax_layer_count * 0.5).max(1.);
+        } else if keys.just_pressed(Digit4) {
+            mat.max_parallax_layer_count = (mat.max_parallax_layer_count * 2.).min(256.);
+        }
+        if keys.just_pressed(Space) {
+            mat.parallax_mapping_method = match mat.parallax_mapping_method {
+                Occlusion => Relief { max_steps: 2 },
+                Relief { max_steps: 2 } => Relief { max_steps: 4 },
+                Relief { max_steps: 4 } => Relief { max_steps: 8 },
+                Relief { .. } => Occlusion,
+            };
         }
     }
 }
@@ -424,6 +482,73 @@ mod tests {
         let camera = world.spawn(Camera3d::default()).id();
         let root = world.spawn((Node::default(), Transform::default(), UiTargetCamera(camera))).id();
         (world, root)
+    }
+
+    #[test]
+    fn live_cube_holds_axes_flips_once_and_resets_only_rotation() {
+        use crate::bevy_controls::ControlsBlocked;
+        let (mut world, root) = scene();
+        assert!(spawn("generate_custom_mesh", root, &mut world.commands()));
+        world.flush();
+        let id = world.query_filtered::<Entity, With<AtlasCube>>().single(&world).unwrap();
+        let mesh = world.get::<Mesh3d>(id).unwrap().0.clone();
+        let uv_y = |world: &World| {
+            let mesh = world.resource::<Assets<Mesh>>().get(&mesh).unwrap();
+            let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+                else { panic!("missing UVs") };
+            uvs[2][1]
+        };
+        let initial = uv_y(&world);
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(120));
+        world.insert_resource(time);
+        let mut keys = ButtonInput::default();
+        for key in [KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ, KeyCode::Space] {
+            keys.press(key);
+        }
+        world.insert_resource(keys);
+        world.insert_resource(ControlsBlocked(true));
+        let mut schedule = Schedule::default();
+        schedule.add_systems((animate, atlas_controls));
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Transform>(id).unwrap().rotation, Quat::IDENTITY);
+        assert_eq!(uv_y(&world), initial);
+
+        world.resource_mut::<ControlsBlocked>().0 = false;
+        let step = Quat::from_rotation_z(0.1) * Quat::from_rotation_y(0.1) * Quat::from_rotation_x(0.1);
+        for expected in [step, step * step] {
+            schedule.run(&mut world);
+            assert!(world.get::<Transform>(id).unwrap().rotation.abs_diff_eq(expected, 1e-6));
+            assert_eq!(uv_y(&world), 1. - initial);
+            world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        }
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyR);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Transform>(id).unwrap().rotation, Quat::IDENTITY);
+        assert_eq!(uv_y(&world), 1. - initial);
+    }
+
+    #[test]
+    fn parallax_keys_change_depth_layers_and_method_unless_blocked() {
+        use crate::bevy_controls::ControlsBlocked;
+        let (mut world, root) = scene();
+        assert!(spawn("parallax_mapping", root, &mut world.commands()));
+        world.flush();
+        let mut keys = ButtonInput::default();
+        for key in [KeyCode::Digit2, KeyCode::Digit3, KeyCode::Space] {
+            keys.press(key);
+        }
+        world.insert_resource(keys);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(parallax_controls);
+        for (blocked, depth, layers, max_steps) in [(true, 0.09, 32., 4), (false, 0.12, 16., 8)] {
+            world.insert_resource(ControlsBlocked(blocked));
+            schedule.run(&mut world);
+            let (_, mat) = world.resource::<Assets<StandardMaterial>>().iter().next().unwrap();
+            assert!((mat.parallax_depth_scale - depth).abs() < 1e-6);
+            assert_eq!(mat.max_parallax_layer_count, layers);
+            assert_eq!(mat.parallax_mapping_method, ParallaxMappingMethod::Relief { max_steps });
+        }
     }
 
     #[test]

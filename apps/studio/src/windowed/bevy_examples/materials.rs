@@ -1,9 +1,9 @@
 pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
-        "generate_custom_mesh" => "Indexed cube · Space swaps the UV atlas",
+        "generate_custom_mesh" => "Space swaps UVs · hold X/Y/Z to rotate · R resets orientation",
         "billboard" => "Orbiting cards face the camera as they pass behind the wall",
         "decal" => "Forward decal · a moving seal wraps over raised panels",
-        "parallax_mapping" => "Relief mapping · depth and normals on a flat surface",
+        "parallax_mapping" => "Parallax · 1/2 depth · 3/4 layers · Space cycles mapping methods",
         "texture" => "One texture · original, red and blue tints",
         "vertex_colors" => "RGB vertex colors interpolate across the cube",
         "visibility_range" => "Distance fades · gold sphere to blue low-detail cube",
