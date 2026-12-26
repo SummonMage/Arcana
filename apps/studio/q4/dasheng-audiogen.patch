@@ -1,0 +1,128 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! Native single-prompt inference for mispeech/Dasheng-AudioGen.
+
++mod arcana_q4;
+ mod codec;
+ mod flow;
+ #[cfg(test)]
+diff --git a/src/flow.rs b/src/flow.rs
+--- a/src/flow.rs
++++ b/src/flow.rs
+@@ -4,3 +4,3 @@
+ use candle_nn::{
+-    Conv1dConfig, Linear, Module, VarBuilder, conv1d, layer_norm, linear, linear_no_bias,
++    Conv1dConfig, Linear, Module, VarBuilder, conv1d, layer_norm, linear,
+     ops::softmax_last_dim, rotary_emb::rope,
+@@ -8,2 +8,16 @@
+
++// A sampler visits the same checkpoint paths at every Euler step.
++#[derive(Default)]
++struct Layers(std::collections::HashMap<String, crate::arcana_q4::Linear>);
++
++impl Layers {
++    fn get(&mut self, i: usize, o: usize, vb: VarBuilder, bias: bool) -> candle_core::Result<&crate::arcana_q4::Linear> {
++        use std::collections::hash_map::Entry;
++        Ok(match self.0.entry(vb.prefix()) {
++            Entry::Occupied(e) => e.into_mut(),
++            Entry::Vacant(e) => e.insert(crate::arcana_q4::from_vb(i, o, vb, bias)?),
++        })
++    }
++}
++
+ pub(crate) struct Flow {
+@@ -37,6 +51,6 @@
+
+-fn attention(x: &Tensor, context: Option<&Tensor>, count: usize, vb: VarBuilder) -> Result<Tensor> {
++fn attention(x: &Tensor, context: Option<&Tensor>, count: usize, vb: VarBuilder, layers: &mut Layers) -> Result<Tensor> {
+     let (_, n, d) = x.dims3()?;
+-    let project = |input: &Tensor, name: &str| {
+-        heads(&linear_no_bias(d, d, vb.pp(name))?.forward(input)?, count)
++    let mut project = |input: &Tensor, name: &str| {
++        heads(&layers.get(d, d, vb.pp(name), false)?.forward(input)?, count)
+     };
+@@ -54,6 +68,6 @@
+     let out = attend(q, k, project(kv, "to_v")?)?;
+-    Ok(linear(d, d, vb.pp("proj"))?.forward(&out)?)
++    Ok(layers.get(d, d, vb.pp("proj"), true)?.forward(&out)?)
+ }
+
+-fn timestep(sigma: f32, vb: VarBuilder, d: usize) -> Result<Tensor> {
++fn timestep(sigma: f32, vb: VarBuilder, d: usize, layers: &mut Layers) -> Result<Tensor> {
+     // The reference converts scheduler timesteps to torch.long before embedding.
+@@ -63,4 +77,4 @@
+     let features = Tensor::cat(&[phase.cos()?, phase.sin()?], 1)?;
+-    let h = linear(256, d, vb.pp("0"))?.forward(&features)?.silu()?;
+-    Ok(linear(d, d, vb.pp("2"))?.forward(&h)?.silu()?)
++    let h = layers.get(256, d, vb.pp("0"), true)?.forward(&features)?.silu()?;
++    Ok(layers.get(d, d, vb.pp("2"), true)?.forward(&h)?.silu()?)
+ }
+@@ -113,3 +127,3 @@
+
+-    fn block(&self, mut x: Tensor, cond: &Condition, time: &Tensor, skip: Option<Tensor>, vb: VarBuilder) -> Result<Tensor> {
++    fn block(&self, mut x: Tensor, cond: &Condition, time: &Tensor, skip: Option<Tensor>, vb: VarBuilder, layers: &mut Layers) -> Result<Tensor> {
+         let d = self.dim;
+@@ -117,10 +131,10 @@
+             let both = norm(&Tensor::cat(&[x, skip], 2)?, vb.pp("skip_norm"))?;
+-            x = linear(d * 2, d, vb.pp("skip_linear"))?.forward(&both)?;
++            x = layers.get(d * 2, d, vb.pp("skip_linear"), true)?.forward(&both)?;
+         }
+-        let ada = linear(d, 6 * d, vb.pp("adaln.time_ada"))?.forward(time)?.reshape((1, 6, d))?.chunk(6, 1)?;
++        let ada = layers.get(d, 6 * d, vb.pp("adaln.time_ada"), true)?.forward(time)?.reshape((1, 6, d))?.chunk(6, 1)?;
+         let h = modulate(&norm(&x, vb.pp("norm1"))?, &ada[0], &ada[1])?;
+-        let h = attention(&h, None, self.heads, vb.pp("attn"))?;
++        let h = attention(&h, None, self.heads, vb.pp("attn"), layers)?;
+         x = (&x + h.broadcast_mul(&(1. - &ada[2])?.tanh()?)?)?;
+         let aligned = norm(&cond.aligned, vb.pp("ta_context_norm"))?;
+-        let aligned = linear_no_bias(self.context, d, vb.pp("ta_context_projection"))?.forward(&aligned)?;
++        let aligned = layers.get(self.context, d, vb.pp("ta_context_projection"), false)?.forward(&aligned)?;
+         x = x.broadcast_add(&aligned)?;
+@@ -128,7 +142,7 @@
+         let context = norm(&cond.context, vb.pp("norm_context"))?;
+-        x = (&x + attention(&h, Some(&context), self.heads, vb.pp("cross_attn"))?)?;
++        x = (&x + attention(&h, Some(&context), self.heads, vb.pp("cross_attn"), layers)?)?;
+         let h = modulate(&norm(&x, vb.pp("norm3"))?, &ada[3], &ada[4])?;
+-        let split = linear(d, 8 * d, vb.pp("mlp.net.0.proj"))?.forward(&h)?.chunk(2, 2)?;
++        let split = layers.get(d, 8 * d, vb.pp("mlp.net.0.proj"), true)?.forward(&h)?.chunk(2, 2)?;
+         let geglu = (&split[0] * split[1].gelu_erf()?)?;
+-        let h = linear(4 * d, d, vb.pp("mlp.net.2"))?.forward(&geglu)?;
++        let h = layers.get(4 * d, d, vb.pp("mlp.net.2"), true)?.forward(&geglu)?;
+         Ok((x + h.broadcast_mul(&(1. - &ada[5])?)?)?)
+@@ -136,5 +150,5 @@
+
+-    fn velocity(&self, latent: &Tensor, cond: &Condition, sigma: f32, vb: VarBuilder) -> Result<Tensor> {
++    fn velocity(&self, latent: &Tensor, cond: &Condition, sigma: f32, vb: VarBuilder, layers: &mut Layers) -> Result<Tensor> {
+         let d = self.dim;
+-        let time = timestep(sigma, vb.pp("time_embed.mlp"), d)?;
++        let time = timestep(sigma, vb.pp("time_embed.mlp"), d, layers)?;
+         let patch = conv1d(self.latent, d, 1, Default::default(), vb.pp("patch_embed.proj"))?;
+@@ -144,13 +158,13 @@
+         for i in 0..self.pairs {
+-            x = self.block(x, cond, &time, None, vb.pp("in_blocks").pp(i))?;
++            x = self.block(x, cond, &time, None, vb.pp("in_blocks").pp(i), layers)?;
+             skips.push(x.clone());
+         }
+-        x = self.block(x, cond, &time, None, vb.pp("mid_block"))?;
++        x = self.block(x, cond, &time, None, vb.pp("mid_block"), layers)?;
+         for (i, skip) in skips.into_iter().rev().enumerate() {
+-            x = self.block(x, cond, &time, Some(skip), vb.pp("out_blocks").pp(i))?;
++            x = self.block(x, cond, &time, Some(skip), vb.pp("out_blocks").pp(i), layers)?;
+         }
+-        let ada = linear(d, 2 * d, vb.pp("time_ada_final"))?.forward(&time)?.reshape((1, 2, d))?.chunk(2, 1)?;
++        let ada = layers.get(d, 2 * d, vb.pp("time_ada_final"), true)?.forward(&time)?.reshape((1, 2, d))?.chunk(2, 1)?;
+         let out = vb.pp("final_block");
+         let h = modulate(&norm(&x, out.pp("norm"))?, &ada[0], &ada[1])?;
+-        let h = linear(d, self.latent, out.pp("linear"))?.forward(&h)?;
++        let h = layers.get(d, self.latent, out.pp("linear"), true)?.forward(&h)?;
+         let conv = conv1d(self.latent, self.latent, 3, Conv1dConfig { padding: 1, ..Default::default() }, out.pp("final_layer"))?;
+@@ -168,2 +182,3 @@
+         let mut sigma = 1f32;
++        let mut layers = Layers::default();
+         for i in 1..=steps {
+@@ -172,3 +187,3 @@
+             };
+-            let velocity = self.velocity(&x, &cond, sigma, vb.pp("backbone"))?;
++            let velocity = self.velocity(&x, &cond, sigma, vb.pp("backbone"), &mut layers)?;
+             x = (x + (velocity * (next - sigma) as f64)?)?;

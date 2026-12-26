@@ -1,0 +1,76 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -9,6 +9,7 @@ use std::io::Write;
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Stdio};
+
++mod arcana_q4;
+ mod dit;
+ mod text;
+ mod vae;
+@@ -85,12 +86,13 @@
+
+ // The components use 2D token matrices; promote one projection at a time.
+-fn linear(x: &Tensor, vb: VarBuilder) -> Result<Tensor> {
+-    let y = x.matmul(&vb.get_unchecked("weight")?.t()?)?;
+-    if vb.contains_tensor("bias") {
+-        Ok(y.broadcast_add(&vb.get_unchecked("bias")?)?)
+-    } else {
+-        Ok(y)
+-    }
++fn linear(component: &str, x: &Tensor, vb: VarBuilder) -> Result<Tensor> {
++    let key = format!("{component}/{}.weight", vb.prefix());
++    let weight = vb.get_unchecked("weight")?;
++    let bias = vb
++        .contains_tensor("bias")
++        .then(|| vb.get_unchecked("bias"))
++        .transpose()?;
++    Ok(crate::arcana_q4::linear(&key, x, &weight, bias.as_ref())?)
+ }
+
+ fn sigma(i: usize, steps: usize, shift: f64) -> f64 {
+diff --git a/src/dit.rs b/src/dit.rs
+--- a/src/dit.rs
++++ b/src/dit.rs
+@@ -20,6 +20,7 @@
+ pub struct Model {
+     cfg: Config,
+     vb: VarBuilder<'static>,
++    component: String,
+ }
+
+ fn angles(position: f64, pairs: usize) -> impl Iterator<Item = f64> {
+@@ -112,6 +113,8 @@
+         Ok(Self {
+             cfg,
+             vb: weights(dir)?,
++            // The two experts have identical tensor names but different weights.
++            component: dir.display().to_string(),
+         })
+     }
+
+@@ -122,6 +125,7 @@
+         vb: VarBuilder,
+         rope: Option<&Rope>,
+     ) -> Result<Tensor> {
++        let linear = |x: &Tensor, vb| super::linear(&self.component, x, vb);
+         let h = self.cfg.num_attention_heads;
+         let dim = self.cfg.attention_head_dim;
+         let project = |z: &Tensor, name: &str| -> Result<Tensor> {
+@@ -147,4 +151,5 @@
+     pub fn predict(&self, x: &Tensor, t: f64, text: &Tensor) -> Result<Tensor> {
++        let linear = |x: &Tensor, vb| super::linear(&self.component, x, vb);
+         let (frames, c, height, width) = x.dims4()?;
+         let (h, w) = (height / 2, width / 2);
+         let cfg = &self.cfg;
+diff --git a/src/text.rs b/src/text.rs
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -57,5 +57,6 @@
+ impl Config {
+     fn forward(&self, mut x: Tensor, vb: &VarBuilder) -> Result<Tensor> {
++        let linear = |x: &Tensor, vb| super::linear("text_encoder", x, vb);
+         let (n, dim) = x.dims2()?;
+         let h = self.num_heads;
+         let index: Vec<_> = (0..n * n)

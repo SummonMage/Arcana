@@ -1,0 +1,28 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,6 +3,7 @@ use candle_core::{DType, Device, Tensor, safetensors::Load};
+ use safetensors::SafeTensors;
+ use std::path::Path;
+
++mod arcana_q4;
+ pub mod gemma;
+ pub mod vae;
+ pub mod video;
+@@ -43,11 +44,9 @@
+     pub fn linear(&self, x: &Tensor, prefix: &str) -> Result<Tensor> {
+-        let weight = self.get(&format!("{prefix}.weight"))?;
+-        let y = x.contiguous()?.matmul(&weight.t()?).with_context(|| format!("projecting {prefix}"))?;
++        let key = format!("{prefix}.weight");
++        let weight = self.get(&key)?;
+         let bias = format!("{prefix}.bias");
+-        if self.has(&bias) {
+-            Ok(y.broadcast_add(&self.get(&bias)?)?)
+-        } else {
+-            Ok(y)
+-        }
++        let b = self.has(&bias).then(|| self.get(&bias)).transpose()?;
++        crate::arcana_q4::linear(&key, &x.contiguous()?, &weight, b.as_ref())
++            .with_context(|| format!("projecting {prefix}"))
+     }
+ }

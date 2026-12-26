@@ -1,0 +1,210 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,6 @@
++mod arcana_q4;
++#[cfg(feature = "arcana-vulkan")]
++mod arcana_device;
+ mod decoder;
+ mod dino;
+ mod dit;
+--- a/src/weights.rs
++++ b/src/weights.rs
+@@ -6,2 +6,3 @@
+ pub struct Weights {
++    packed: std::sync::Mutex<std::collections::HashMap<String, crate::arcana_q4::Linear>>,
+     pub window: usize,
+@@ -25,2 +26,3 @@
+         Ok(Self {
++            packed: Default::default(),
+             window: resolution / 16,
+@@ -69,2 +71,10 @@
+     pub fn project(&self, name: &str, x: &Tensor) -> Result<Tensor> {
++        use candle_core::Module;
++        let q4 = std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref());
++        if q4 {
++            let layer = self.packed.lock().unwrap().get(name).cloned();
++            if let Some(layer) = layer {
++                return Ok(layer.forward(x)?);
++            }
++        }
+         let qname = format!("{name}.q8");
+@@ -100,4 +110,11 @@
+         let w = Tensor::from_vec(values, (out, width), &Device::Cpu)?;
++        if q4 {
++            let layer = crate::arcana_q4::Linear::new(&w, None)?;
++            if layer.is_packed() {
++                self.packed.lock().unwrap().insert(name.to_owned(), layer.clone());
++            }
++            return Ok(layer.forward(x)?);
++        }
+         Ok(x.contiguous()?.matmul(&w.t()?)?.reshape((rows, out))?)
+     }
+ }
+--- a/src/ops.rs
++++ b/src/ops.rs
+@@ -29,3 +29,11 @@
+ ) -> Result<Tensor> {
++    // Large cross-attention uses
++    // 96-wide heads, unlike Direct3D-S2's 64-wide heads.
++    #[cfg(feature = "arcana-vulkan")]
++    if q.dim(0)? >= 256 && q.dim(1)? == heads * 96 {
++        if let Some(y) = crate::arcana_device::attention(q, k, v, heads)? {
++            return Ok(y);
++        }
++    }
+     #[cfg(feature = "vulkan")]
+     if let Some(gpu) = &_w.gpu {
+@@ -159,3 +167,25 @@
+         let mut inverse = vec![0u32; rows];
++        #[cfg(feature = "arcana-vulkan")]
++        if rows >= 256 && width == 1536 && std::env::var_os("ARCANA_Q4_VULKAN").as_deref() == Some("1".as_ref())
++            && std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref()) {
++            let sizes: Vec<_> = groups.values().map(Vec::len).collect();
++            let ids: Vec<_> = groups.values().flatten().copied().collect();
++            ensure!(ids.len() == rows, "sparse coordinate count mismatch");
++            for (sorted, &source) in ids.iter().enumerate() {
++                inverse[source as usize] = sorted as u32;
++            }
++            let ids = Tensor::from_vec(ids, rows, &Device::Cpu)?;
++            let select = |a: &Tensor| {
++                a.narrow(1, half * width / 2, width / 2)?.contiguous()?.index_select(&ids, 0)
++            };
++            if let Some(result) = crate::arcana_device::window_attention(
++                &select(&q)?, &select(&k)?, &select(&v)?, 8, &sizes,
++            )? {
++                static REPORT: std::sync::Once = std::sync::Once::new();
++                REPORT.call_once(|| eprintln!("V3 Vulkan sparse attention: {rows} rows in {} windows", sizes.len()));
++                halves.push(result.index_select(&Tensor::from_vec(inverse, rows, &Device::Cpu)?, 0)?);
++                continue;
++            }
++        }
+         let mut next = 0;
+         let mut pieces = vec![];
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -317,4 +317,5 @@
+  "mage-inference",
+  "pollster",
++ "rayon",
+  "safetensors",
+  "serde_json",
+--- a/src/dit.rs
++++ b/src/dit.rs
+@@ -103,3 +103,3 @@
+         let h = modulate(&h, &ada[3], &ada[4])?;
+-        let h = linear(w, &format!("{p}.mlp.fc1"), &h)?.gelu_erf()?;
++        let h = crate::arcana_q4::gelu::<true>(linear(w, &format!("{p}.mlp.fc1"), &h)?)?;
+         let h = linear(w, &format!("{p}.mlp.fc2"), &h)?;
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -81,3 +81,3 @@
+             let y = modulate(w, &format!("{prefix}.norm2"), &residual, &m, 3)?;
+-            let hidden = linear("mlp.fc1", &y)?.gelu_erf()?;
++            let hidden = crate::arcana_q4::gelu::<true>(linear("mlp.fc1", &y)?)?;
+             *pixels = residual.add(&field(&m, 5)?.mul(&linear("mlp.fc2", &hidden)?)?)?;
+--- a/src/texture/mod.rs
++++ b/src/texture/mod.rs
+@@ -16,3 +16,15 @@
+ const VOXELS: usize = 512;
+-const STEPS: usize = 12;
++const STEPS: usize = 15;
++
++// Direct3D-V3 1.1 albedo x0 sampling: apply CFG to the raw prediction,
++// before the surface gather clamps RGB and mixes in the next noise draw.
++fn guide(time: f32, image: Tensor, null: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
++    if time > 0.1 && time < 0.9 {
++        let negative = null()?;
++        let delta = image.sub(&negative)?;
++        Ok(image.add(&delta)?)
++    } else {
++        Ok(image)
++    }
++}
+ 
+@@ -113,3 +125,7 @@
+     let cond = dino::encode_texture(&encoder, image)?;
++    // All K/V rows from an all-zero condition are identical. A single
++    // token yields the same weighted value without allocating 4101 rows.
++    let null = Tensor::zeros((1, cond.dim(1)?), cond.dtype(), cond.device())?;
++
+     let mut step = 0;
+     let colors = sample(&layout, seed, |colors, time| {
+@@ -123,3 +139,4 @@
+         };
+-        dit::predict_patches(&w, &layout.patches, &x, &pixels, &cond, time)
++        let predict = |context| dit::predict_patches(&w, &layout.patches, &x, &pixels, context, time);
++        guide(time, predict(&cond)?, || predict(&null))
+     })?;
+@@ -155,6 +172,23 @@
+         })?;
+-        assert_eq!(calls, 12);
++        assert_eq!(calls, 15);
+         assert_eq!(colors, [[1., 0., 0.5], [0.5, 1., 0.]]);
+         Ok(())
+     }
++
++    #[test]
++    fn albedo_cfg_uses_shifted_open_interval_and_raw_x0() -> Result<()> {
++        let image = || Tensor::new(&[0.8f32, -0.4], &Device::Cpu);
++        let mut calls = Vec::new();
++        for i in 0..STEPS {
++            let result = guide(timestep(i), image()?, || {
++                calls.push(i);
++                Ok(Tensor::new(&[0.1f32, 0.2], &Device::Cpu)?)
++            })?.to_vec1::<f32>()?;
++            let expected = if i >= 3 { [1.5, -1.] } else { [0.8, -0.4] };
++            assert!(result.iter().zip(expected).all(|(a,b)| (a-b).abs() < 1e-6));
++        }
++        assert_eq!(calls, (3..15).collect::<Vec<_>>());
++        for t in [0.1, 0.9] { guide(t, image()?, || panic!("strict interval"))?; }
++        Ok(())
++    }
+ }
+--- a/src/dino.rs
++++ b/src/dino.rs
+@@ -60,6 +60,10 @@
+ fn texture_image(image: &RgbaImage, side: u32) -> Result<image::Rgb32FImage> {
+-    // Albedo uses RGB, an alpha crop and 90% coverage on a black background.
++    // Match the 1.1 albedo crop, including its low-opacity fallback.
++    let high = image.pixels().map(|p| p[3]).max().unwrap_or(0);
++    ensure!(high != 0, "fully transparent texture reference");
++    let solid = image.pixels().all(|p| p[3] == high);
++    let threshold = if high < 128 { 1 } else { 128 };
+     let (mut left, mut top, mut right, mut bottom) = (image.width(), image.height(), 0, 0);
+     for (x, y, pixel) in image.enumerate_pixels() {
+-        if pixel[3] > 127 {
++        if pixel[3] >= threshold {
+             left = left.min(x);
+@@ -72,5 +76,6 @@
+     let (w, h) = (right - left, bottom - top);
+-    let scale = 0.9 * side as f32 / w.max(h) as f32;
+-    let width = (w as f32 * scale).round().max(1.) as u32;
+-    let height = (h as f32 * scale).round().max(1.) as u32;
++    let margin = if solid { 1.0 } else { 1.06 };
++    let scale = f64::from(side) / (margin * f64::from(w.max(h)));
++    let width = (f64::from(w) * scale).round_ties_even().max(1.) as u32;
++    let height = (f64::from(h) * scale).round_ties_even().max(1.) as u32;
+     let crop = imageops::crop_imm(image, left, top, w, h).to_image();
+@@ -85,3 +90,22 @@
+ }
+ 
++#[test]
++fn albedo_reference_centers_the_alpha_bounds_and_keeps_faint_inputs() -> Result<()> {
++    let mut source = RgbaImage::new(6, 4);
++    ensure!(texture_image(&source, 106).is_err(), "transparent reference");
++    for y in 1..3 {
++        for x in 2..6 {
++            source.put_pixel(x, y, image::Rgba([255, 0, 0, 64]));
++        }
++    }
++    let image = texture_image(&source, 106)?;
++    let painted = image.pixels().filter(|p| p[0] > 0.).count();
++    assert_eq!(painted, 100 * 50);
++    assert_eq!(image.get_pixel(2, 28)[0], 0.);
++    assert!((image.get_pixel(3, 28)[0] - 64./255.).abs() < 1e-6);
++    let opaque = RgbaImage::from_pixel(3, 3, image::Rgba([255; 4]));
++    assert_eq!(texture_image(&opaque, 106)?.get_pixel(0, 0)[0], 1.);
++    Ok(())
++}
++
+ fn patches(mut rgb: image::Rgb32FImage, size: usize) -> Result<Tensor> {

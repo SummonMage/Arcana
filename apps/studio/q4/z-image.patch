@@ -1,0 +1,21 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,2 +3,5 @@
++mod arcana_q4;
++mod transformer;
++use transformer::ZImageTransformer2DModel;
+ mod checkpoint;
+ #[cfg(test)]
+@@ -12,3 +15,3 @@
+ use candle_transformers::models::z_image::{
+-    AutoEncoderKL, ZImageTextEncoder, ZImageTransformer2DModel, get_schedule, postprocess_image,
++    AutoEncoderKL, ZImageTextEncoder, get_schedule, postprocess_image,
+ };
+--- a/src/checkpoint.rs
++++ b/src/checkpoint.rs
+@@ -10,3 +10,4 @@
+ use candle_nn::VarBuilder;
+-use candle_transformers::models::z_image::{Config, TextEncoderConfig, VaeConfig};
++use crate::transformer::Config;
++use candle_transformers::models::z_image::{TextEncoderConfig, VaeConfig};
+ use serde::{Deserialize, de::DeserializeOwned};

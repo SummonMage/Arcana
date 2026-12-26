@@ -1,0 +1,140 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -840,4 +840,5 @@
+  "hound",
+  "mage-inference",
++ "rayon",
+  "serde",
+  "serde_json",
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,5 +9,8 @@
+ use mage_inference::noise::Noise;
+ use tokenizers::Tokenizer;
+
++mod arcana_q4;
++#[cfg(feature = "arcana-vulkan")]
++mod arcana_device;
+ mod dac;
+ mod dit;
+@@ -52,13 +55,16 @@
+     // The default negative prompt is empty: all 512 hidden states are
+     // masked to zero *before* applying the text MLP (which has biases).
+     let negative = if guidance == 1. { None } else { Some(model.context(&text.zeros_like()?)?) };
+-    for pair in sigmas.windows(2) {
++    let started = std::time::Instant::now();
++    for (step, pair) in sigmas.windows(2).enumerate() {
++        let tick = std::time::Instant::now();
+         let mut v = model.velocity(&z, pair[0], &positive)?;
+         if let Some(ctx) = &negative {
+             let uncond = model.velocity(&z, pair[0], ctx)?;
+             v = (&uncond + ((v - &uncond)? * guidance)?)?;
+         }
+         z = (z + (v * (pair[1] - pair[0]))?)?;
++        eprintln!("MOSS step {}/{}: {:.3}s ({:.3}s elapsed)", step + 1, sigmas.len() - 1, tick.elapsed().as_secs_f64(), started.elapsed().as_secs_f64());
+     }
+     Ok(z)
+ }
+
+diff --git a/src/dit.rs b/src/dit.rs
+--- a/src/dit.rs
++++ b/src/dit.rs
+@@ -1,7 +1,12 @@
+ //! WanAudioDiT using the released diffusers safetensors names.
++use crate::arcana_q4::{Linear, from_vb};
+ use candle_core::{D, Device, Result, Tensor};
+-use candle_nn::{LayerNorm, Linear, RmsNorm, VarBuilder, layer_norm, linear, ops, rms_norm, rotary_emb};
++use candle_nn::{LayerNorm, RmsNorm, VarBuilder, layer_norm, ops, rms_norm, rotary_emb};
+ use serde::Deserialize;
+
++fn linear(input: usize, output: usize, vb: VarBuilder) -> Result<Linear> {
++    from_vb(input, output, vb, true)
++}
++
+ #[derive(Deserialize)]
+ pub struct Config {
+@@ -56,8 +61,16 @@
+-    fn forward(&self, x: &Tensor, ctx: &Tensor, rope: Option<&(Tensor, Tensor)>) -> Result<Tensor> {
++    fn kv(&self, ctx: &Tensor) -> Result<(Tensor, Tensor)> {
++        let (b, _, d) = ctx.dims3()?;
++        let split = |t: Tensor| t.reshape((b, (), self.heads, d / self.heads))?.transpose(1, 2)?.contiguous();
++        Ok((split(ctx.apply(&self.k)?.apply(&self.norm_k)?)?, split(ctx.apply(&self.v)?)?))
++    }
++
++    fn forward(&self, x: &Tensor, ctx: Option<&(Tensor, Tensor)>, rope: Option<&(Tensor, Tensor)>) -> Result<Tensor> {
+         let (b, n, d) = x.dims3()?;
+         let width = d / self.heads;
+         let split = |t: Tensor| t.reshape((b, (), self.heads, width))?.transpose(1, 2)?.contiguous();
+         let mut q = split(x.apply(&self.q)?.apply(&self.norm_q)?)?;
+-        let mut k = split(ctx.apply(&self.k)?.apply(&self.norm_k)?)?;
+-        let v = split(ctx.apply(&self.v)?)?;
++        let (mut k, v) = match ctx {
++            Some(kv) => kv.clone(),
++            None => self.kv(x)?,
++        };
+         if let Some((cos, sin)) = rope {
+@@ -66,3 +79,14 @@
+         }
++        #[cfg(feature = "arcana-vulkan")]
++        if matches!(width, 64 | 96 | 128) && std::env::var_os("ARCANA_Q4_VULKAN").as_deref() == Some("1".as_ref()) {
++            // Flatten batch and head together, preserving conditional and
++            // unconditional guidance as independent attention groups.
++            let flat = |x: &Tensor| x.permute((2, 0, 1, 3))?.contiguous()?.flatten(1, 3);
++            if let Some(out) = crate::arcana_device::attention(&flat(&q)?, &flat(&k)?, &flat(&v)?, b * self.heads)
++                .map_err(|e| candle_core::Error::Msg(e.to_string()))?
++            {
++                return out.reshape((n, b, d))?.transpose(0, 1)?.contiguous()?.apply(&self.out);
++            }
++        }
+         let scores = (q.matmul(&k.t()?)? / (width as f64).sqrt())?;
+         ops::softmax_last_dim(&scores)?.matmul(&v)?.transpose(1, 2)?
+@@ -99,8 +123,8 @@
+-    fn forward(&self, x: &Tensor, ctx: &Tensor, time: &Tensor, norm: &LayerNorm, rope: &(Tensor, Tensor)) -> Result<Tensor> {
++    fn forward(&self, x: &Tensor, ctx: &(Tensor, Tensor), time: &Tensor, norm: &LayerNorm, rope: &(Tensor, Tensor)) -> Result<Tensor> {
+         let p = (&self.table + time)?.chunk(6, 1)?;
+         let u = modulate(&x.apply(norm)?, &p[0], &p[1])?;
+-        let x = (x + self.self_attn.forward(&u, &u, Some(rope))?.broadcast_mul(&p[2])?)?;
+-        let x = (&x + self.cross_attn.forward(&x.apply(&self.cross_norm)?, ctx, None)?)?;
++        let x = (x + self.self_attn.forward(&u, None, Some(rope))?.broadcast_mul(&p[2])?)?;
++        let x = (&x + self.cross_attn.forward(&x.apply(&self.cross_norm)?, Some(ctx), None)?)?;
+         let u = modulate(&x.apply(norm)?, &p[3], &p[4])?;
+-        let u = u.apply(&self.ff_in)?.gelu()?.apply(&self.ff_out)?;
++        let u = crate::arcana_q4::gelu::<false>(u.apply(&self.ff_in)?)?.apply(&self.ff_out)?;
+         x + u.broadcast_mul(&p[5])?
+@@ -108,7 +132,7 @@
+ }
+
+ pub struct Dit {
+-    patch: Linear,
++    patch: candle_nn::Linear,
+     text: [Linear; 2],
+     time: [Linear; 2],
+     time_proj: Linear,
+@@ -132,7 +156,7 @@
+             Ok([linear(input, d, v.pp("linear_1"))?, linear(d, d, v.pp("linear_2"))?])
+         };
+         Ok(Self {
+-            patch: Linear::new(w, Some(b)),
++            patch: candle_nn::Linear::new(w, Some(b)),
+             text: embed("text_embedder", cfg.text_dim)?,
+             time: embed("time_embedder", cfg.freq_dim)?,
+             time_proj: linear(d, d * 6, c.pp("time_proj"))?,
+@@ -148,6 +172,8 @@
+-    pub fn context(&self, hidden: &Tensor) -> Result<Tensor> {
+-        hidden.apply(&self.text[0])?.gelu()?.apply(&self.text[1])
++    // Both positive and negative prompts are invariant across denoising steps.
++    pub fn context(&self, hidden: &Tensor) -> Result<Vec<(Tensor, Tensor)>> {
++        let text = hidden.apply(&self.text[0])?.gelu()?.apply(&self.text[1])?;
++        self.blocks.iter().map(|block| block.cross_attn.kv(&text)).collect()
+     }
+ 
+-    pub fn velocity(&self, z: &Tensor, sigma: f64, context: &Tensor) -> Result<Tensor> {
++    pub fn velocity(&self, z: &Tensor, sigma: f64, context: &[(Tensor, Tensor)]) -> Result<Tensor> {
+         let (cos, sin) = frequencies(self.freq_dim, std::iter::once(sigma * 1000.))?;
+@@ -157,3 +183,3 @@
+-        for block in &self.blocks {
+-            x = block.forward(&x, context, &time, &self.norm, &self.rope)?;
++        for (i, block) in self.blocks.iter().enumerate() {
++            x = block.forward(&x, &context[i], &time, &self.norm, &self.rope)?;
+         }

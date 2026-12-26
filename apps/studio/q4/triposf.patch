@@ -1,0 +1,209 @@
+diff --git a/src/network.rs b/src/network.rs
+--- a/src/network.rs
++++ b/src/network.rs
+@@ -12,5 +12,8 @@ const BLOCKS: usize = 12;
+ const TILE: usize = 1024;
+
+-pub struct Weights(pub HashMap<String, Vec<f32>>);
++mod q4;
++
++#[derive(Default)]
++pub struct Weights(pub HashMap<String, Vec<f32>>, HashMap<String, q4::Matrix>);
+
+ fn schema() -> BTreeMap<String, Vec<usize>> {
+@@ -61,5 +64,6 @@ impl Weights {
+         let data = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+         let tensors = SafeTensors::deserialize(&data)?;
+-        let mut weights = HashMap::new();
++        let mut weights = Self::default();
++        let pack = std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref());
+         for (name,shape) in schema() {
+             let view = tensors.tensor(&name)?;
+@@ -67,14 +71,29 @@ impl Weights {
+             let values: Vec<f32> = bytemuck::pod_collect_to_vec(view.data());
+             ensure!(values.iter().all(|v| v.is_finite()),"non-finite weights in {name}");
+-            weights.insert(name, values);
++            weights.insert(name, &shape, values, pack);
++        }
++        Ok(weights)
++    }
++
++    fn insert(&mut self, name: String, shape: &[usize], values: Vec<f32>, pack: bool) {
++        // The sparse decoder also calls linear for its 1x1x1 skip projections.
++        if pack && let [n,k] | [n,1,1,1,k] = *shape {
++            self.1.insert(name, q4::Matrix::pack(&values, n, k));
++        } else {
++            self.0.insert(name, values);
+         }
+-        Ok(Self(weights))
+     }
+
+     pub fn linear(&self, name: &str, x: &[f32], c: usize) -> Vec<f32> {
+-        let w = &self.0[&format!("{name}.weight")];
+-        let d = w.len()/c;
+-        let mut y = vec![0.; x.len()/c*d];
+-        matmul(x, w, &mut y, c, d, true);
++        let key = format!("{name}.weight");
++        let (mut y,d) = if let Some(w) = self.1.get(&key) {
++            (w.project(x,c,name), w.rows)
++        } else {
++            let w = &self.0[&key];
++            let d = w.len()/c;
++            let mut y = vec![0.; x.len()/c*d];
++            matmul(x, w, &mut y, c, d, true);
++            (y,d)
++        };
+         if let Some(b) = self.0.get(&format!("{name}.bias")) {
+             for row in y.chunks_exact_mut(d) { add(row,b); }
+@@ -245,14 +264,21 @@ fn normalize(x:&mut [f32],c:usize,eps:f32) {
+
+ pub fn matmul(a:&[f32],b:&[f32],dst:&mut [f32],k:usize,n:usize,transpose:bool){
++    assert_eq!(a.len()/k*n,dst.len());
++    matmul_panel(a,b,dst,k,n,transpose,0);
++}
++
++fn matmul_panel(a:&[f32],b:&[f32],dst:&mut [f32],k:usize,n:usize,transpose:bool,col:usize){
+     let m=a.len()/k;
+     assert_eq!(m*k,a.len());
+     assert_eq!(k*n,b.len());
+-    assert_eq!(m*n,dst.len());
++    if m==0 { return; }
++    let stride=dst.len()/m;
++    assert!(col<=stride && n<=stride-col);
+     let (cs,rs)=if transpose {(k,1)}else{(1,n)};
+     let par=if m*k*n>4_000_000 { gemm::Parallelism::Rayon(0) } else { gemm::Parallelism::None };
+-    // SAFETY: contiguous matrix sizes checked above; only B's strides can
+-    // change, and the mutable destination cannot alias either input slice.
++    // SAFETY: A and B sizes checked above; columns col..col+n fit every
++    // destination row, and the output cannot alias either input slice.
+     unsafe {
+-        gemm::gemm(m,n,k,dst.as_mut_ptr(),1,n as isize,false,
++        gemm::gemm(m,n,k,dst[col..].as_mut_ptr(),1,stride as isize,false,
+             a.as_ptr(),1,k as isize,b.as_ptr(),cs as isize,rs as isize,
+             0.,1.,false,false,false,par);
+diff --git a/src/network/q4.rs b/src/network/q4.rs
+new file mode 100644
+--- /dev/null
++++ b/src/network/q4.rs
+@@ -0,0 +1,121 @@
++//! Weight-only CPU projections. Decode only a bounded panel at a time into
++//! the existing SIMD GEMM; activations, accumulators and biases stay F32.
++const GROUP: usize = 32;
++const PANEL: usize = 128;
++
++struct Block {
++    scale: f32,
++    pairs: [u8; GROUP / 2],
++}
++
++impl Block {
++    fn pack(values: &[f32]) -> Self {
++        let peak = values.iter().fold(0f32, |a, v| a.max(v.abs()));
++        let scale = peak / 7.;
++        let mut pairs = [0; GROUP / 2];
++        if scale != 0. {
++            let code = |v: f32| ((v / scale).round().clamp(-7., 7.) + 8.) as u8;
++            for (pair, v) in pairs.iter_mut().zip(values.chunks(2)) {
++                *pair = code(v[0]) | (code(v.get(1).copied().unwrap_or(0.)) << 4);
++            }
++        }
++        Self { scale, pairs }
++    }
++
++    fn decode(&self, dst: &mut [f32]) {
++        for (&pair, v) in self.pairs.iter().zip(dst.chunks_mut(2)) {
++            v[0] = ((pair & 15) as f32 - 8.) * self.scale;
++            if v.len() == 2 {
++                v[1] = ((pair >> 4) as f32 - 8.) * self.scale;
++            }
++        }
++    }
++}
++
++pub(super) struct Matrix {
++    pub(super) rows: usize,
++    cols: usize,
++    blocks: Vec<Block>,
++}
++
++impl Matrix {
++    pub(super) fn pack(values: &[f32], rows: usize, cols: usize) -> Self {
++        assert_eq!(values.len(), rows * cols);
++        let mut blocks = Vec::with_capacity(rows * cols.div_ceil(GROUP));
++        for row in values.chunks_exact(cols) {
++            blocks.extend(row.chunks(GROUP).map(Block::pack));
++        }
++        Self { rows, cols, blocks }
++    }
++
++    pub(super) fn project(&self, x: &[f32], k: usize, name: &str) -> Vec<f32> {
++        assert_eq!(k, self.cols);
++        assert_eq!(x.len() % k, 0);
++        if x.is_empty() {
++            return Vec::new();
++        }
++        let mut out = vec![0.; x.len() / k * self.rows];
++        let panel = PANEL.min(self.rows.div_ceil(2));
++        let mut scratch = vec![0.; panel * k];
++        let stride = k.div_ceil(GROUP);
++        for (i, part) in self.blocks.chunks(panel * stride).enumerate() {
++            let n = part.len() / stride;
++            for (row, dst) in part.chunks_exact(stride).zip(scratch.chunks_exact_mut(k)) {
++                for (block, values) in row.iter().zip(dst.chunks_mut(GROUP)) {
++                    block.decode(values);
++                }
++            }
++            super::matmul_panel(x, &scratch[..n * k], &mut out, k, n, true, i * panel);
++        }
++        static REPORT: std::sync::Once = std::sync::Once::new();
++        REPORT.call_once(|| {
++            eprintln!(
++                "Arcana packed Q4 CPU projection executed: {name} [{}, {k}], {} packed bytes",
++                self.rows,
++                std::mem::size_of_val(self.blocks.as_slice())
++            )
++        });
++        out
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::network::Weights;
++    use rand::{Rng, SeedableRng, rngs::StdRng};
++
++    #[test]
++    fn packed_projections_track_dense_with_bias_and_tail_panels() {
++        assert_eq!(std::mem::size_of::<Block>(), 20);
++        for dims in [&[512, 6][..], &[267, 65], &[128, 1, 1, 1, 256]] {
++            let (n, k) = (dims[0], *dims.last().unwrap());
++            let mut rng = StdRng::seed_from_u64(42);
++            let x: Vec<f32> = (0..7 * k).map(|_| rng.random_range(-1.0..1.0)).collect();
++            let mut values: Vec<f32> = (0..n * k).map(|_| rng.random_range(-1.0..1.0)).collect();
++            values[..k].fill(0.);
++            let layer = |pack| {
++                let mut w = Weights::default();
++                w.insert("p.weight".into(), dims, values.clone(), pack);
++                w.0.insert("p.bias".into(), vec![0.25; n]);
++                assert_eq!(w.0.contains_key("p.weight"), !pack);
++                assert_eq!(w.1.contains_key("p.weight"), pack);
++                w.linear("p", &x, k)
++            };
++            let (actual, reference) = (layer(true), layer(false));
++            assert_eq!(actual.len(), 7 * n);
++            assert!(actual.iter().step_by(n).all(|&v| v == 0.25));
++            let error: f32 = actual
++                .iter()
++                .zip(&reference)
++                .map(|(a, b)| (a - b).powi(2))
++                .sum();
++            let signal: f32 = reference.iter().map(|v| v * v).sum();
++            assert!(
++                error / signal < 0.01,
++                "{dims:?}: relative squared error {}",
++                error / signal
++            );
++        }
++    }
++}

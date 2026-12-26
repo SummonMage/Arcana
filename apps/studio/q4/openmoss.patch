@@ -1,0 +1,25 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,5 @@
+ //! Single-image MOSS-Image-SFT inference. All weights are read from the local snapshot.
++mod arcana_q4;
+ mod dit;
+ mod ops;
+ mod qwen;
+diff --git a/src/ops.rs b/src/ops.rs
+--- a/src/ops.rs
++++ b/src/ops.rs
+@@ -47,7 +47,8 @@
+     pub fn linear(&self, name: &str, x: &Tensor) -> Result<Tensor> {
+-        let w = self.get(&format!("{name}.weight"))?;
+-        let y = x.contiguous()?.matmul(&w.t()?).with_context(|| format!("projecting {name}"))?;
++        let key = format!("{name}.weight");
++        let w = self.get(&key)?;
+         let bias = format!("{name}.bias");
+-        if self.has(&bias) { return Ok(y.broadcast_add(&self.get(&bias)?)?); }
+-        Ok(y)
++        let b = self.has(&bias).then(|| self.get(&bias)).transpose()?;
++        crate::arcana_q4::linear(&key, &x.contiguous()?, &w, b.as_ref())
++            .with_context(|| format!("projecting {name}"))
+     }

@@ -93,24 +93,48 @@ impl Port {
         )
     }
 
+    fn accelerator(self, rocm: bool, vulkan: bool) -> Option<&'static str> {
+        let both = matches!(self, Self::PartCrafter | Self::MossSound | Self::DirectTexture | Self::DirectS2);
+        match (rocm && (both || self == Self::Dasheng), vulkan && both) {
+            (true, true) => Some("mixed-q4-rocm-vulkan-v1"),
+            (true, false) => Some("mixed-q4-rocm-v1"),
+            (false, true) => Some("mixed-q4-vulkan-v1"),
+            (false, false) => None,
+        }
+    }
+
     fn command(self) -> Result<Command, String> {
         let name = self.binary();
+        let enabled = |key: &str| std::env::var_os(key).as_deref() == Some("1".as_ref());
+        let accelerator = self.accelerator(enabled("ARCANA_Q4_ROCM"), enabled("ARCANA_Q4_VULKAN"));
         let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         let installed = || {
             let root = std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|p| p.join(".cargo")))?;
-            Some(
-                root.join("arcana")
-                    .join(revision(name)?)
-                    .join("bin")
-                    .join(&bin),
-            )
+            let root = root.join("arcana").join(revision(name)?);
+            if let Some(profile) = accelerator {
+                return Some(root.join(profile).join("bin").join(&bin));
+            }
+            let packed = root.join("mixed-q4-v1/bin").join(&bin);
+            if packed.is_file() {
+                Some(packed)
+            } else {
+                Some(root.join("bin").join(&bin))
+            }
         };
         let exe = std::env::var_os("ARCANA_GENERATORS")
             .map(|dir| PathBuf::from(dir).join(&bin))
             .or_else(|| installed().filter(|p| p.is_file()))
-            .or_else(|| std::env::current_exe().ok().map(|p| p.with_file_name(&bin)).filter(|p| p.is_file()))
+            .or_else(|| {
+                if accelerator.is_some() {
+                    return None;
+                }
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.with_file_name(&bin))
+                    .filter(|p| p.is_file())
+            })
             .ok_or_else(|| format!("Install {} with apps/studio/install-generators.sh {name} or set ARCANA_GENERATORS.", self.name()))?;
         let key = format!(
             "ARCANA_{}_MODELS",
@@ -141,6 +165,15 @@ impl Port {
             ));
         }
         let mut cmd = Command::new(exe);
+        if !accelerator.is_some_and(|profile| profile.starts_with("mixed-q4-rocm-")) {
+            cmd.env_remove("ARCANA_Q4_ROCM");
+        }
+        if !accelerator.is_some_and(|profile| profile.ends_with("-vulkan-v1")) {
+            cmd.env_remove("ARCANA_Q4_VULKAN");
+        }
+        if std::env::var_os("ARCANA_GENERATOR_Q4").is_none() {
+            cmd.env("ARCANA_GENERATOR_Q4", "1");
+        }
         cmd.arg("--weights").arg(weights);
         Ok(cmd)
     }
@@ -383,6 +416,21 @@ mod tests {
         assert_eq!(review.reason, format!("{report}. Reference matches."));
         let error = review_checked(ready(), |_| Err("No worker".into())).unwrap_err();
         assert_eq!(error, format!("{report}. No worker"));
+    }
+
+    #[test]
+    fn accelerator_profiles_match_installer_capabilities() {
+        for worker in [Port::PartCrafter, Port::MossSound, Port::DirectTexture, Port::DirectS2] {
+            assert_eq!(worker.accelerator(false, false), None);
+            assert_eq!(worker.accelerator(false, true), Some("mixed-q4-vulkan-v1"));
+            assert_eq!(worker.accelerator(true, false), Some("mixed-q4-rocm-v1"));
+            assert_eq!(worker.accelerator(true, true), Some("mixed-q4-rocm-vulkan-v1"));
+        }
+        assert_eq!(Port::Dasheng.accelerator(false, true), None);
+        assert_eq!(Port::Dasheng.accelerator(true, true), Some("mixed-q4-rocm-v1"));
+        for worker in [Port::Wan, Port::Ltx, Port::TripoSf, Port::OpenMoss, Port::Ideogram, Port::ZImage] {
+            assert_eq!(worker.accelerator(true, true), None);
+        }
     }
 
     #[test]

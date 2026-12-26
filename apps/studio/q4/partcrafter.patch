@@ -1,0 +1,305 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -6,3 +6,6 @@
++mod arcana_q4;
++#[cfg(feature = "arcana-vulkan")]
++mod arcana_device;
+ mod mesh;
+ mod model;
+ mod vision;
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -26,6 +26,23 @@
+ pub(super) fn linear(w: VarBuilder, x: &Tensor) -> Result<Tensor> {
+     let (batch, n, d) = x.dims3()?;
++    if std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref()) {
++        use candle_core::Module;
++        let name = w.prefix();
++        let cached = LAYERS.with(|layers| layers.borrow().get(&name).cloned());
++        let layer = if let Some(layer) = cached {
++            layer
++        } else {
++            let weight = w.get_unchecked("weight")?;
++            let bias = w.contains_tensor("bias").then(|| w.get_unchecked("bias")).transpose()?;
++            let layer = crate::arcana_q4::Linear::new(&weight, bias)?;
++            if layer.is_packed() {
++                LAYERS.with(|layers| layers.borrow_mut().insert(name, layer.clone()));
++            }
++            layer
++        };
++        return Ok(layer.forward(x)?);
++    }
+     let weight = w.get_unchecked("weight")?;
+     let out = x.reshape((batch * n, d))?.matmul(&weight.t()?)?;
+     let out = if w.contains_tensor("bias") {
+         out.broadcast_add(&w.get(out.dim(1)?, "bias")?)?
+@@ -64,3 +81,13 @@
+ pub(super) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, batch: usize) -> Result<Tensor> {
+     let (bh, n, d) = q.dims3()?;
++    // Treat the batch as additional independent heads, not additional
++    // keys: local layers must never attend to a different part.
++    #[cfg(feature = "arcana-vulkan")]
++    if matches!(d, 64 | 128) && std::env::var_os("ARCANA_Q4_VULKAN").as_deref() == Some("1".as_ref()) {
++        let flatten = |t: &Tensor| t.transpose(0, 1)?.contiguous()?.flatten(1, 2);
++        if let Some(y) = crate::arcana_device::attention(&flatten(q)?, &flatten(k)?, &flatten(v)?, bh)? {
++            return Ok(y.reshape((n, batch, ()))?.transpose(0, 1)?.contiguous()?);
++        }
++    }
++
+     let tile = (8_388_608 / (bh * k.dim(1)?)).max(1);
+@@ -141,3 +168,3 @@
+ fn feed_forward(w: VarBuilder, x: &Tensor, norm: &str) -> Result<Tensor> {
+-    let hidden = linear(w.pp("ff.net.0.proj"), &ln(w.pp(norm), x)?)?.gelu_erf()?;
++    let hidden = crate::arcana_q4::gelu::<true>(linear(w.pp("ff.net.0.proj"), &ln(w.pp(norm), x)?)?)?;
+     Ok((x + linear(w.pp("ff.net.2"), &hidden)?)?)
+@@ -160,2 +187,31 @@
+-fn flow(w: &VarBuilder, z: &Tensor, t: f32, image: &Tensor) -> Result<Tensor> {
++// wgsxm/PartCrafter@69a0ffc1dad5e48e7e5ed91c0609f2b1276eb31f
++// transformer/config.json: global_attn_block_ids. Never merge CFG branches.
++fn attention_input(layer: usize, input: Tensor) -> Result<Tensor> {
++    if layer % 2 == 0 {
++        let (parts, tokens, width) = input.dims3()?;
++        Ok(input.reshape((1, parts * tokens, width))?)
++    } else {
++        Ok(input)
++    }
++}
++
++#[test]
++fn released_attention_layout_preserves_token_order() -> Result<()> {
++    let input = Tensor::arange(0u32, 30, CPU)?.reshape((2, 5, 3))?;
++    let global = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20];
++    for layer in 0..21 {
++        let grouped = attention_input(layer, input.clone())?;
++        let expected = if global.contains(&layer) { (1, 10, 3) } else { (2, 5, 3) };
++        assert_eq!(grouped.dims3()?, expected);
++        assert_eq!(grouped.flatten_all()?.to_vec1::<u32>()?, (0..30).collect::<Vec<_>>());
++    }
++    Ok(())
++}
++
++// Project the immutable image context once for each layer and CFG branch.
++fn conditioning(w: &VarBuilder, image: &Tensor) -> Result<Vec<Kv>> {
++    (0..21).map(|i| Kv::cross(w.pp(format!("blocks.{i}.attn2")), image)).collect()
++}
++
++fn flow(w: &VarBuilder, z: &Tensor, t: f32, context: &[Kv], second_batch: bool) -> Result<Tensor> {
+     let (parts, tokens, _) = z.dims3()?;
+@@ -164,3 +220,3 @@
+     let time = timestep(w.clone(), t, width)?.repeat((parts, 1, 1))?;
+-    let ids = w.get((32, width), "part_embedding.weight")?.narrow(0, 0, parts)?;
++    let ids = part_ids(&w.get((32, width), "part_embedding.weight")?, parts, second_batch)?;
+     let mut x = Tensor::cat(&[time, projected], 1)?.broadcast_add(&ids.unsqueeze(1)?)?;
+@@ -174,12 +230,4 @@
+         }
+-        // In the released config, blocks 0,1,19,20 are part-local. Global
+-        // blocks see all part tokens, never the other CFG branch.
+-        let global = (2..=18).contains(&i);
+-        let input = ln(b.pp("norm1"), &x)?;
+-        let input = if global {
+-            input.reshape((1, parts * (tokens + 1), width))?
+-        } else {
+-            input
+-        };
++        let input = attention_input(i, ln(b.pp("norm1"), &x)?)?;
+         let attn = attention(b.pp("attn1"), &input, None)?.reshape(x.shape())?;
+         x = (x + attn)?;
+@@ -188,4 +236,3 @@
+-        let kv = Kv::cross(b.pp("attn2"), image)?;
+         let input = ln(b.pp("norm2"), &x)?.reshape((1, (), width))?;
+-        let cross = attention(b.pp("attn2"), &input, Some(&kv))?.reshape(x.shape())?;
++        let cross = attention(b.pp("attn2"), &input, Some(&context[i]))?.reshape(x.shape())?;
+         x = feed_forward(b, &(x + cross)?, "norm3")?;
+@@ -203,15 +250,54 @@
+-    let null = image.zeros_like()?;
++    let positive = conditioning(&w, image)?;
++    let negative = if opts.guidance > 1. { Some(conditioning(&w, &image.zeros_like()?)?) } else { None };
+     for step in 0..opts.steps {
+         eprintln!("Rectified flow {}/{}", step + 1, opts.steps);
+-        let t = 1000. * (opts.steps - step) as f32 / opts.steps as f32;
++        let (t, delta) = rectified_step(step, opts.steps);
+-        let mut velocity = flow(&w, &z, t, image)?;
+-        if opts.guidance > 1. {
+-            let u = flow(&w, &z, t, &null)?;
++        let mut velocity = flow(&w, &z, t, &positive, negative.is_some())?;
++        if let Some(null) = &negative {
++            let u = flow(&w, &z, t, null, false)?;
+             velocity = (&u + (velocity - &u)?.affine(opts.guidance, 0.)?)?;
+         }
+-        z = (z + velocity.affine(-1. / opts.steps as f64, 0.)?)?;
++        z = (z + velocity.affine(delta.into(), 0.)?)?;
+     }
+     Ok(z)
+ }
++
++// Upstream's integer num_parts path takes arange(batch) before grouping
++// attention. Separate CFG passes must preserve the [null, image] row IDs.
++fn part_ids(table: &Tensor, parts: usize, second_batch: bool) -> Result<Tensor> {
++    Ok(table.narrow(0, if second_batch { parts } else { 0 }, parts)?)
++}
++
++#[test]
++fn cfg_rows_match_the_batched_part_embeddings() -> Result<()> {
++    let table = Tensor::arange(0u32, 32, CPU)?.reshape((32, 1))?;
++    for n in [1, 2, 16] {
++        let null = part_ids(&table, n, false)?;
++        let image = part_ids(&table, n, true)?;
++        assert_eq!(Tensor::cat(&[null, image], 0)?.flatten_all()?.to_vec1::<u32>()?, (0..2*n as u32).collect::<Vec<_>>());
++    }
++    Ok(())
++}
++
++// PartCrafter's RectifiedFlowScheduler (shift=1) predicts motion toward
++// the sample. Unlike FlowMatchEuler, it uses sigma - sigma_next.
++fn rectified_step(step: usize, steps: usize) -> (f32, f32) {
++    let sigma = |i: usize| (1.0 - i as f64 / steps as f64) as f32;
++    let current = sigma(step);
++    (current * 1000., current - sigma(step + 1))
++}
++
++#[test]
++fn flow_integrates_toward_the_sample() {
++    let mut z = -3.0;
++    for i in 0..50 {
++        let (t, delta) = rectified_step(i, 50);
++        assert!((t - (1000 - i * 20) as f32).abs() < 0.0001);
++        assert!((delta - 0.02).abs() < 1e-7);
++        z += 5.0 * delta;
++    }
++    assert!((z - 2.0).abs() < 1e-5);
++    assert_eq!(rectified_step(0, 1), (1000., 1.));
++}
+ 
+ fn decoder_context(w: &VarBuilder, z: &Tensor) -> Result<Kv> {
+@@ -244,6 +313,13 @@
+     Ok(linear(w.pp("decoder.proj_out"), &x)?.neg()?.flatten_all()?.to_vec1()?)
+ }
++
++// Each checkpoint has its own namespace. Do not cache the f32 safetensor
++// views: each get_unchecked creates a fresh allocation and tensor ID.
++thread_local! {
++    static LAYERS: std::cell::RefCell<std::collections::HashMap<String, crate::arcana_q4::Linear>>
++        = Default::default();
++}
+ 
+ pub(super) fn generate(opts: &Options) -> Result<Vec<mesh::Part>> {
+     for name in [VISION, DIT, VAE] {
+         let path = opts.weights.join(name);
+@@ -256,8 +332,11 @@
+     eprintln!("Encoding image with DINOv2");
+     let pixels = vision::prepare(&opts.image)?;
++    LAYERS.with(|layers| layers.borrow_mut().clear());
+     let image = vision::encode(open(&opts.weights.join(VISION))?, &pixels)?;
++    LAYERS.with(|layers| layers.borrow_mut().clear());
+     let z = sample(open(&opts.weights.join(DIT))?, &image, opts)?;
++    LAYERS.with(|layers| layers.borrow_mut().clear());
+     let vae = open(&opts.weights.join(VAE))?;
+     let mut meshes = Vec::with_capacity(opts.parts);
+     for part in 0..opts.parts {
+         eprintln!("Decoding part {}/{}", part + 1, opts.parts);
+--- a/src/vision.rs
++++ b/src/vision.rs
+@@ -11,5 +11,20 @@
+ const GRID: usize = SIDE / PATCH;
+ 
+-/// Center the masked object at 90% of a white square. Opaque inputs must
++// Upstream pads both ends independently, rounding down on each axis.
++fn padding(w: u32, h: u32) -> (u32, u32) {
++    let long = w.max(h);
++    let margin = long / 10;
++    (margin + (long - w) / 2, margin + (long - h) / 2)
++}
++
++#[test]
++fn framing_preserves_the_subject_through_center_crop() {
++    assert_eq!(padding(455, 1013), (380, 101));
++    assert_eq!(padding(1013, 455), (101, 380));
++    assert_eq!(padding(224, 224), (22, 22));
++    assert_eq!(padding(99, 200), (70, 20));
++}
++
++/// Center the masked object with white margins. Opaque inputs must
+ /// already have a clean background; no external segmentation service is used.
+ pub(super) fn prepare(path: &Path) -> Result<Tensor> {
+@@ -21,3 +36,3 @@
+     for (x, y, pixel) in rgba.enumerate_pixels() {
+-        if pixel[3] != 0 {
++        if pixel[3] > 1 {
+             left = left.min(x);
+@@ -29,6 +44,7 @@
+     ensure!(right > left && bottom > top, "image is fully transparent");
+     let (w, h) = (right - left, bottom - top);
+-    let side = (w.max(h) as f64 / 0.9).round() as u32;
+-    ensure!(side <= 16384, "image too large to pad");
+-    let mut rgb = RgbImage::from_pixel(side, side, Rgb([255; 3]));
++    ensure!(w.max(h) <= 16384, "image too large to pad");
++    let (dx, dy) = padding(w, h);
++    ensure!(w + 2 * dx <= 16384 && h + 2 * dy <= 16384, "image too large to pad");
++    let mut rgb = RgbImage::from_pixel(w + 2 * dx, h + 2 * dy, Rgb([255; 3]));
+     for y in 0..h {
+@@ -40,3 +56,3 @@
+             });
+-            rgb.put_pixel(x + (side - w) / 2, y + (side - h) / 2, Rgb(color));
++            rgb.put_pixel(x + dx, y + dy, Rgb(color));
+         }
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -688,4 +688,5 @@
+  "mage-inference",
+  "mcubes",
++ "rayon",
+  "serde_json",
+ ]
+--- a/src/mesh.rs
++++ b/src/mesh.rs
+@@ -34,4 +34,15 @@
+         ensure!(values.iter().all(|v| v.is_finite()), "non-finite decoder logit");
+         field.extend(values);
+     }
++    if std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref()) {
++        let (min, max) = field.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &x| {
++            (lo.min(x), hi.max(x))
++        });
++        let inside = field.iter().filter(|&&x| x < 0.).count();
++        eprintln!("Part decoder: logits [{min}, {max}], negative {inside}/{count}");
++        if inside > 0 && inside < count {
++            ensure!(has_connected_samples(&field, n, inside <= count / 2),
++                "unresolved part: only isolated decoder samples at resolution {cells}");
++        }
++    }
+     // Ask mcubes for topology only. Unit signs preserve its < 0 test, and a
+@@ -195,6 +206,34 @@
++// A single negative sample (or isolated positives in an inverted field)
++// produces an octahedron even when there is no resolved part. Check the
++// minority sign for a shared grid edge, without bridging row/plane seams.
++fn has_connected_samples(field: &[f32], n: usize, negative: bool) -> bool {
++    let matches = |i: usize| (field[i] < 0.) == negative;
++    (0..field.len()).any(|i| {
++        matches(i) && (
++            (i % n != 0 && matches(i - 1))
++            || (i / n % n != 0 && matches(i - n))
++            || (i >= n * n && matches(i - n * n))
++        )
++    })
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn isolated_samples_do_not_count_as_a_resolved_part() {
++        for sign in [-1., 1.] {
++            let mut field = vec![sign; 27];
++            for i in [2, 3, 8, 9] { field[i] = -sign; }
++            assert!(!has_connected_samples(&field, 3, sign > 0.));
++            for i in [1, 5, 11] {
++                field[i] = -sign;
++                assert!(has_connected_samples(&field, 3, sign > 0.));
++                field[i] = sign;
++            }
++        }
++    }
+ 
+     #[test]
+     fn plane_in_world_space_with_outward_winding() -> Result<()> {

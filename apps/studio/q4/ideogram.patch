@@ -1,0 +1,32 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@
+ //! Local, text-only Ideogram 4.6 inference on CPU.
++mod arcana_q4;
+ mod dit;
+ mod layers;
+ mod text;
+diff --git a/src/layers.rs b/src/layers.rs
+--- a/src/layers.rs
++++ b/src/layers.rs
+@@ -1,7 +1,7 @@
+ //! Common single-sequence primitives. Attention is tiled on the query axis.
+ use anyhow::{Context, Result, ensure};
+-use candle_core::{D, DType, Device, Module, Tensor};
+-use candle_nn::{Linear, VarBuilder, ops};
++use candle_core::{D, DType, Device, Tensor};
++use candle_nn::{VarBuilder, ops};
+ use serde::de::DeserializeOwned;
+ use std::{fs, path::Path};
+
+@@ -31,7 +31,8 @@ pub fn linear(vb: VarBuilder, x: &Tensor, bias: bool) -> Result<Tensor> {
+     } else {
+         None
+     };
+-    Ok(Linear::new(w, b).forward(x)?)
++    let key = format!("{}.weight", vb.prefix());
++    Ok(crate::arcana_q4::linear(&key, x, &w, b.as_ref())?)
+ }
+
+ pub fn rms(vb: VarBuilder, x: &Tensor, eps: f32) -> Result<Tensor> {
