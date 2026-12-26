@@ -1,6 +1,6 @@
 pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
-        "drag_and_drop" => "Read sample file hover, cancel and drop messages in a separate Bevy app.",
+        "drag_and_drop" => "Drag a file over this window, cancel or drop it to inspect the real window messages.",
         "empty_defaults" => "Inspect DefaultPlugins and tick its window and frame counter without a desktop backend.",
         "logs" => "Capture Bevy log levels in a local tracing subscriber.",
         "log_layers" => "Compare all events with a second layer filtered to warnings and errors.",

@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::mpsc;
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, edit_settings);
+    app.add_message::<FileDragAndDrop>()
+        .add_systems(Update, (edit_settings, drag_and_drop));
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     let output = match id {
-        "drag_and_drop" => drag_and_drop(),
+        "drag_and_drop" => "Waiting for a file…".into(),
         "empty_defaults" => empty_defaults(),
         "logs" | "log_layers" | "log_layers_ecs" => logs(id),
         "return_after_run" => return_after_run(),
@@ -44,6 +45,9 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         Text::new(output),
         TextFont::from_font_size(20.),
     ));
+    if id == "drag_and_drop" {
+        panel.insert(DropPanel);
+    }
     if matches!(id, "settings" | "persisting_window_settings") {
         let mut world = World::new();
         if id == "settings" {
@@ -77,17 +81,39 @@ fn window_app() -> (App, Entity) {
     (app, window)
 }
 
-fn drag_and_drop() -> String {
+#[derive(Component)]
+struct DropPanel;
+
+fn drag_and_drop(
+    mut events: MessageReader<FileDragAndDrop>,
+    mut panels: Query<&mut Text, With<DropPanel>>,
+    primary: Query<(), With<bevy::window::PrimaryWindow>>,
+) {
+    use FileDragAndDrop::*;
+    for event in events.read() {
+        let window = match event {
+            HoveredFile { window, .. } | DroppedFile { window, .. } | HoveredFileCanceled { window } => *window,
+        };
+        if !primary.contains(window) {
+            continue;
+        }
+        for mut panel in &mut panels {
+            if panel.0.lines().count() >= 8 {
+                if let Some(first) = panel.0.find('\n') {
+                    panel.0.drain(..=first);
+                }
+            }
+            panel.0.push_str(&format!("\n{event:?}"));
+        }
+    }
+}
+
+#[test]
+fn real_drop_messages_reach_the_active_panel_only() {
     use FileDragAndDrop::*;
     let (mut app, window) = window_app();
-    app.init_resource::<Lines>().add_systems(
-        Update,
-        |mut events: MessageReader<FileDragAndDrop>, mut lines: ResMut<Lines>| {
-            for event in events.read() {
-                lines.0.push(format!("{event:?}"));
-            }
-        },
-    );
+    plugin(&mut app);
+    let panel = app.world_mut().spawn((DropPanel, Text::default())).id();
     app.world_mut().write_message_batch([
         HoveredFile {
             window,
@@ -102,9 +128,15 @@ fn drag_and_drop() -> String {
             window,
             path_buf: "second.png".into(),
         },
+        DroppedFile {
+            window: Entity::PLACEHOLDER,
+            path_buf: "unrelated.png".into(),
+        },
     ]);
     app.update();
-    app.world().resource::<Lines>().0.join("\n")
+    let output = &app.world().get::<Text>(panel).unwrap().0;
+    assert!(output.contains("HoveredFileCanceled") && output.contains("DroppedFile"));
+    assert!(output.contains("second.png") && !output.contains("unrelated.png"));
 }
 
 fn empty_defaults() -> String {
