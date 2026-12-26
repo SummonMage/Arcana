@@ -1,4 +1,5 @@
 use super::{
+    generation_ports::{self as ports, Port},
     modeling_gpu,
     reference_images::ReferenceImage,
     trellis_background,
@@ -25,16 +26,26 @@ pub(super) enum Backend {
     Trellis,
     TripoSg,
     Direct3d,
+    Worker(Port),
 }
 
 impl Backend {
-    pub(super) const ALL: [Self; 3] = [Self::Trellis, Self::TripoSg, Self::Direct3d];
+    pub(super) const ALL: [Self; 7] = [
+        Self::Trellis, Self::TripoSg, Self::Direct3d,
+        Self::Worker(Port::TripoSr), Self::Worker(Port::TripoSf),
+        Self::Worker(Port::PartCrafter), Self::Worker(Port::DirectS2),
+    ];
+
+    pub(super) fn accepts_mesh(self) -> bool {
+        self == Self::Direct3d || matches!(self, Self::Worker(port) if port.accepts_mesh())
+    }
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Trellis => "TRELLIS.2",
             Self::TripoSg => "TripoSG",
             Self::Direct3d => "Direct3D-V3 · Refine",
+            Self::Worker(port) => port.name(),
         }
     }
 }
@@ -144,6 +155,7 @@ pub(super) struct Generated {
     pub(super) path: PathBuf,
     pub(super) resolution: u32,
     pub(super) topology: String,
+    pub(super) reference_note: String,
 }
 
 pub(super) struct Job {
@@ -215,14 +227,24 @@ pub(super) fn start(
     backend: Backend,
     budget: Budget,
     resolution: Resolution,
+    visual_check: bool,
 ) -> Result<Job, String> {
-    if backend == Backend::Direct3d {
-        if coarse.is_none() {
-            return Err("Load or generate a mesh before refining it.".into());
+    if backend.accepts_mesh() && coarse.is_none() {
+        return Err("Load or generate a mesh before refining it.".into());
+    }
+    if let Backend::Worker(port) = backend {
+        if !Backend::ALL.contains(&backend) && !port.texture() {
+            return Err("Not a mesh generator.".into());
         }
-        if references.len() != 1 {
-            return Err("Direct3D-V3 needs one reference aligned with the mesh.".into());
+        if (port != Port::TripoSf || visual_check) && references.len() != 1 {
+            return Err(format!("{} needs one reference image.", port.name()));
         }
+    }
+    if backend == Backend::Direct3d && references.len() != 1 {
+        return Err("Direct3D-V3 needs one reference aligned with the mesh.".into());
+    }
+    if visual_check && references.is_empty() {
+        return Err("Visual checks need a reference image.".into());
     }
     let paths = Paths::current();
     let output = root.join("generated");
@@ -243,7 +265,28 @@ pub(super) fn start(
                 let progress = |event| {
                     let _ = send.send(event);
                 };
+                let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
+                let images = references
+                    .iter()
+                    .enumerate()
+                    .map(|(index, reference)| reference.write_to(temp.path(), index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let texture = matches!(backend, Backend::Worker(port) if port.texture());
+                let generate_one = |retry: bool| -> Result<Generated, String> {
+                check_cancel(&worker_cancel).map_err(|e| e.to_string())?;
+                let seed = rand::random::<u32>();
                 let model = match backend {
+                    Backend::Worker(port) => {
+                        progress(Event::Status(format!("{} · Generating", port.name())));
+                        let path = ports::mesh(port, images.first().map(PathBuf::as_path),
+                            coarse.as_deref(), &output, seed, retry, &worker_cancel)?;
+                        return Ok(Generated {
+                            path,
+                            resolution: 0,
+                            topology: port.name().into(),
+                            reference_note: String::new(),
+                        });
+                    }
                     Backend::Trellis => Model::Trellis {
                         high: resolution.cascade(),
                     },
@@ -264,14 +307,8 @@ pub(super) fn start(
                         "TRELLIS.2 · Checking model files · 100%".into(),
                     ));
                 }
-                let temp = tempfile::tempdir().map_err(|err| err.to_string())?;
-                let images = references
-                    .iter()
-                    .enumerate()
-                    .map(|(index, reference)| reference.write_to(temp.path(), index))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let seed = rand::random();
                 match backend {
+                    Backend::Worker(_) => unreachable!(),
                     Backend::Direct3d => refine_direct3d(
                         &paths,
                         &models,
@@ -294,6 +331,16 @@ pub(super) fn start(
                     ),
                 }
                 .map_err(|err| err.to_string())
+                };
+                let first = generate_one(false)?;
+                if !visual_check {
+                    return Ok(first);
+                }
+                rank_candidates(first, || generate_one(true), |candidate| {
+                    check_cancel(&worker_cancel).map_err(|e| e.to_string())?;
+                    progress(Event::Status("Qwen3-VL · Reviewing rendered views".into()));
+                    ports::review(&images[0], &candidate.path, texture, &worker_cancel)
+                }, &worker_cancel)
             };
             let _ = send.send(Event::Done(run()));
         })
@@ -317,6 +364,33 @@ pub(super) fn start(
             )
         },
     })
+}
+
+// Both candidates stay on disk. Never replace the first result with an
+// unreviewed retry, and never present a failed check as an acceptance.
+fn rank_candidates(
+    mut best: Generated,
+    retry: impl FnOnce() -> Result<Generated, String>,
+    review: impl Fn(&Generated) -> Result<ports::Review, String>,
+    cancel: &AtomicBool,
+) -> Result<Generated, String> {
+    let evaluate = || -> Result<String, String> {
+        let mut verdict = review(&best)?;
+        if !verdict.accepted {
+            let second = retry()?;
+            let next = review(&second)?;
+            if next.accepted || next.score > verdict.score {
+                best = second;
+                verdict = next;
+            }
+        }
+        let status = if verdict.accepted { "accepted" } else { "needs review" };
+        Ok(format!("Qwen3-VL {status} ({}/100): {}", verdict.score, verdict.reason))
+    };
+    let note = evaluate().unwrap_or_else(|err| format!("Visual refinement incomplete: {err}"));
+    check_cancel(cancel).map_err(|e| e.to_string())?;
+    best.reference_note = format!("{} {note}", best.reference_note).trim().into();
+    Ok(best)
 }
 
 impl Job {
@@ -706,6 +780,7 @@ fn generate(
     Ok(Generated {
         path,
         resolution: generated.resolution,
+        reference_note: String::new(),
         topology,
     })
 }
@@ -854,6 +929,7 @@ fn generate_triposg(
     Ok(Generated {
         path,
         resolution: side as u32,
+        reference_note: String::new(),
         topology,
     })
 }
@@ -921,6 +997,7 @@ fn refine_direct3d(
         path,
         resolution: options.resolution as u32,
         topology: format!("Direct3D-V3 preview · {} triangles", refined.faces.len()),
+        reference_note: String::new(),
     })
 }
 
@@ -929,6 +1006,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn candidate(name: &str) -> Generated {
+        Generated {
+            path: name.into(),
+            topology: String::new(),
+            reference_note: String::new(),
+            resolution: 0,
+        }
+    }
+
+    #[test]
+    fn visual_check_retries_at_most_once_and_keeps_the_best_reviewed_mesh() {
+        let cancel = AtomicBool::new(false);
+        for (accepted, score, chosen) in [(true, 90, "a"), (false, 75, "b"), (false, 35, "a")] {
+            let count = std::cell::Cell::new(0);
+            let chosen_mesh = rank_candidates(candidate("a"), || Ok(candidate("b")), |result| {
+                count.set(count.get() + 1);
+                Ok(ports::Review {
+                    accepted,
+                    score: if result.path == Path::new("a") { 60 } else { score },
+                    reason: "checked silhouette".into(),
+                })
+            }, &cancel).unwrap();
+            assert_eq!(chosen_mesh.path, Path::new(chosen));
+            assert_eq!(count.get(), if accepted { 1 } else { 2 });
+            assert!(chosen_mesh.reference_note.contains("checked silhouette"));
+        }
+    }
+
+    #[test]
+    fn critic_failure_is_visible_and_preserves_the_original() {
+        let cancel = AtomicBool::new(false);
+        let result = rank_candidates(candidate("original"), || panic!("unexpected retry"),
+            |_| Err("unavailable".into()), &cancel).unwrap();
+        assert_eq!(result.path, Path::new("original"));
+        assert!(result.reference_note.contains("incomplete: unavailable"));
+    }
+
     fn refinement_validates_inputs_before_requesting_weights() {
         let root = tempfile::tempdir().unwrap();
         let start_refinement = |mesh| {
@@ -940,6 +1054,7 @@ mod tests {
                 Budget::gib(0),
                 Resolution::R512,
             )
+                false,
             .err()
             .expect("missing input should not start a worker")
         };

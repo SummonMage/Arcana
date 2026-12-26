@@ -11,6 +11,7 @@ mod material_tools;
 mod model_preview;
 mod model_refine;
 mod model_review;
+mod generation_ports;
 mod modeling;
 mod modeling_examples;
 mod modeling_gpu;
@@ -350,7 +351,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .add_systems(Startup, branding::set_app_icon)
         .add_systems(
             Update,
-            (modeling::sync, modeling::scroll, model_preview::update),
+            (modeling::sync, modeling::sync_sections, modeling::scroll, model_preview::update),
         )
         .add_systems(
             PreUpdate,
@@ -976,8 +977,13 @@ fn keyboard(
                 scrollback.jump(&mut position, event.key_code == KeyCode::End);
             }
             None
-        } else if editor.chat().chat_focus {
-            let command = &mut editor.chat_mut().command;
+        } else if editor.chat().chat_focus || editor.modeling.prompt().is_some() {
+            let media = !editor.chat().chat_focus;
+            let command = if media {
+                editor.modeling.prompt().unwrap()
+            } else {
+                &mut editor.chat_mut().command
+            };
             match event.key_code {
                 KeyCode::KeyA if control => command.select_all(),
                 KeyCode::KeyC | KeyCode::KeyX if control && !event.repeat => {
@@ -1011,9 +1017,10 @@ fn keyboard(
                             None
                         }
                         Key::Enter if !control && !super_key && !event.repeat => {
-                            Some(Action::Author)
+                            Some(if media { Action::Model(modeling::Command::RunMedia) } else { Action::Author })
                         }
                         Key::Escape => {
+                            editor.modeling.blur_prompt();
                             chat::dismiss(&mut editor);
                             None
                         }

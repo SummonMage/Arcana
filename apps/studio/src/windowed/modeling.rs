@@ -2,6 +2,7 @@
 #![allow(deprecated)] // Match the scene editor's Interaction-based controls.
 
 use super::{
+    generation_ports::{self, Port},
     chat, composer, model_preview, model_refine, modeling_gpu, reference_images, trellis_generate,
 };
 use super::{Action, Editor, StudioSession};
@@ -22,6 +23,12 @@ const MAX_ARCHIVE: u64 = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Component)]
 pub(super) enum Command {
     Open(bool),
+    Page(Page),
+    SelectPort(Port),
+    ToggleCheck,
+    Prompt,
+    RunMedia,
+    OpenResult,
     New,
     Select(usize),
     Close(usize),
@@ -167,12 +174,127 @@ pub(super) struct Workspace {
     budget_preference: u32,
     budget_limit: modeling_gpu::BudgetLimit,
     backend: trellis_generate::Backend,
+    page: Page,
+    texture: Port,
+    check: bool,
+    media: [Media; 3],
+    media_job: Option<MediaJob>,
+    prompt_focus: bool,
     resolution: Resolution,
     dropdown: bool,
     model_choices: bool,
     focus: bool,
     generation: Option<Generation>,
     picker: Option<(usize, Mutex<mpsc::Receiver<PickResult>>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Page {
+    Model,
+    Texture,
+    Image,
+    Video,
+    Audio,
+}
+
+impl Page {
+    fn media(self) -> Option<usize> {
+        match self {
+            Self::Image => Some(0),
+            Self::Video => Some(1),
+            Self::Audio => Some(2),
+            _ => None,
+        }
+    }
+
+    fn ports(self) -> &'static [Port] {
+        match self {
+            Self::Texture => &[Port::TrellisTexture, Port::DirectTexture, Port::TripoBake],
+            Self::Image => &[Port::Ideogram, Port::OpenMoss, Port::ZImage],
+            Self::Video => &[Port::Wan, Port::Ltx],
+            Self::Audio => &[Port::MossSound, Port::Dasheng],
+            Self::Model => &[],
+        }
+    }
+}
+
+struct Media {
+    port: Port,
+    prompt: super::composer::Composer,
+    status: String,
+    result: Option<PathBuf>,
+}
+
+impl Media {
+    fn new(port: Port) -> Self {
+        Self { port, prompt: default(), status: String::new(), result: None }
+    }
+
+    fn open(&self) -> Result<(), String> {
+        let path = self.result.as_ref().filter(|p| p.is_file()).ok_or("No generated file available.")?;
+        #[cfg(target_os = "windows")]
+        let opener = "explorer";
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let opener = "xdg-open";
+        let mut child = std::process::Command::new(opener).arg(path).spawn().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || { let _ = child.wait(); });
+        Ok(())
+    }
+}
+
+struct MediaJob {
+    index: usize,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
+}
+
+impl Drop for MediaJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Workspace {
+    fn run_media(&mut self, index: usize) -> Result<(), String> {
+        if self.generation.is_some() || self.media_job.is_some() {
+            return Err("A generation is already running.".into());
+        }
+        let media = &mut self.media[index];
+        let prompt = media.prompt.text().trim().to_owned();
+        if prompt.is_empty() {
+            return Err("Enter a prompt first.".into());
+        }
+        let dir = self.root.as_ref().ok_or("Open a project first.")?
+            .join("generated").join(["images", "video", "audio"][index]);
+        let port = media.port;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = cancel.clone();
+        let result = std::thread::Builder::new().name(port.name().into())
+            .spawn(move || generation_ports::media(port, &prompt, &dir, &token))
+            .map_err(|err| err.to_string())?;
+        self.media_job = Some(MediaJob { index, cancel, result: Some(result) });
+        media.status = format!("{} · Generating…", port.name());
+        Ok(())
+    }
+
+    fn poll_media(&mut self) {
+        if !self.media_job.as_ref().and_then(|job| job.result.as_ref()).is_some_and(|result| result.is_finished()) {
+            return;
+        }
+        let mut job = self.media_job.take().unwrap();
+        let media = &mut self.media[job.index];
+        media.status = match job.result.take().unwrap().join() {
+            Ok(Ok(path)) => {
+                let note = format!("Saved {}", path.display());
+                media.result = Some(path);
+                note
+            }
+            Ok(Err(error)) => error,
+            Err(_) => "Generation worker stopped unexpectedly.".into(),
+        };
+    }
 }
 
 impl Default for Workspace {
@@ -192,6 +314,12 @@ impl Default for Workspace {
             budget_preference: 1,
             budget_limit: modeling_gpu::BudgetLimit::default(),
             backend: trellis_generate::Backend::default(),
+            page: Page::Model,
+            texture: Port::TrellisTexture,
+            check: false,
+            media: [Media::new(Port::ZImage), Media::new(Port::Wan), Media::new(Port::MossSound)],
+            media_job: None,
+            prompt_focus: false,
             resolution: Resolution::default(),
             dropdown: false,
             model_choices: false,
@@ -392,7 +520,9 @@ impl Workspace {
                             .max(saved.next_number);
                         next.active = saved.active.min(next.tabs.len() - 1);
                         next.budget_preference = saved.budget;
-                        next.backend = saved.backend;
+                if trellis_generate::Backend::ALL.contains(&saved.backend) {
+                    next.backend = saved.backend;
+                }
                         next.resolution = saved.resolution;
                     }
                     _ => next.active_mut().status = "Could not load saved model tabs.".into(),
@@ -469,11 +599,35 @@ impl Workspace {
         Ok(())
     }
 
+    fn selected_backend(&self) -> trellis_generate::Backend {
+        if self.page == Page::Texture {
+            trellis_generate::Backend::Worker(self.texture)
+        } else {
+            self.backend
+        }
+    }
+
+    pub(super) fn prompt(&mut self) -> Option<&mut super::composer::Composer> {
+        if !self.open || !self.prompt_focus {
+            return None;
+        }
+        self.page.media().map(|i| &mut self.media[i].prompt)
+    }
+
+    pub(super) fn mesh_open(&self) -> bool {
+        self.open && self.page.media().is_none()
+    }
+
+    pub(super) fn blur_prompt(&mut self) {
+        self.prompt_focus = false;
+    }
+
     fn generate(&mut self) -> Result<(), String> {
-        if self.generation.is_some() || self.busy(self.active) {
+        if self.generation.is_some() || self.media_job.is_some() || self.busy(self.active) {
             return Err("Wait for the current model operation.".into());
         }
-        if self.active().model.is_some() {
+        let backend = self.selected_backend();
+        if self.active().model.is_some() && !backend.accepts_mesh() {
             return Err("Use + New to generate a separate model.".into());
         }
         let root = self
@@ -481,16 +635,17 @@ impl Workspace {
             .as_ref()
             .ok_or("Save the project before generating a model.")?;
         let references = &self.active().references;
-        if references.is_empty() {
+        if references.is_empty() && (self.check || backend != trellis_generate::Backend::Worker(Port::TripoSf)) {
             return Err("Attach a reference image first.".into());
         }
         let job = trellis_generate::start(
             root,
             self.active().model.clone(),
             references.iter().map(|r| r.image.clone()).collect(),
-            self.backend,
+            backend,
             trellis_generate::Budget::gib(self.budget()),
             self.resolution,
+            self.check,
         )?;
         self.generation = Some(Generation {
             tab: self.active,
@@ -628,9 +783,11 @@ fn add_to_scene(
 
 pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut StudioSession) {
     let workspace = &mut editor.modeling;
+    workspace.prompt_focus = false;
     workspace.check_project(session);
     if let Command::Open(open) = command {
         workspace.open = open;
+        workspace.page = Page::Model;
         if open {
             workspace.budget_limit = modeling_gpu::detected_limit();
         }
@@ -640,6 +797,10 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         editor.scene_chat.chat_focus = false;
         editor.model_chat.chat_focus = false;
         return;
+    }
+    if matches!(command, Command::Page(_)) {
+        workspace.open = true;
+        editor.scene_chat.chat_focus = false;
     }
     if !workspace.open {
         return;
@@ -651,6 +812,44 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
     }
     let result = match command {
         Command::Open(_) => unreachable!(),
+        Command::Page(page) => {
+            workspace.page = page;
+            workspace.dropdown = false;
+            workspace.model_choices = false;
+            workspace.focus = false;
+            editor.model_chat.chat_focus = false;
+            Ok(())
+        }
+        Command::SelectPort(port) => {
+            if port.texture() {
+                workspace.texture = port;
+            } else if let Some(i) = workspace.page.media() {
+                workspace.media[i].port = port;
+            }
+            Ok(())
+        }
+        Command::ToggleCheck => {
+            workspace.check = !workspace.check;
+            Ok(())
+        }
+        Command::Prompt => {
+            workspace.prompt_focus = true;
+            editor.model_chat.chat_focus = false;
+            Ok(())
+        }
+        Command::RunMedia | Command::OpenResult => {
+            if let Some(index) = workspace.page.media() {
+                let result = if matches!(command, Command::RunMedia) {
+                    workspace.run_media(index)
+                } else {
+                    workspace.media[index].open()
+                };
+                if let Err(error) = result {
+                    workspace.media[index].status = error;
+                }
+            }
+            Ok(())
+        }
         Command::New if workspace.tabs.len() < MAX_TABS => {
             workspace.active = workspace.tabs.len();
             let tab = workspace.new_tab();
@@ -730,6 +929,10 @@ pub(super) fn execute(command: Command, editor: &mut Editor, session: &mut Studi
         }
         Command::Generate => workspace.generate(),
         Command::Cancel => {
+            if let Some(job) = &workspace.media_job {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             let index = workspace.active;
             if let Some(job) = workspace.generation.as_mut().filter(|job| job.tab == index) {
                 job.job.cancel();
@@ -838,6 +1041,7 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
     let mut completed = Vec::new();
     let state = &mut editor.modeling;
     state.check_project(&session);
+    state.poll_media();
     let mut dirty = false;
     if let Some(generation) = &mut state.generation {
         if let Some(result) = generation.job.poll() {
@@ -845,10 +1049,12 @@ pub(super) fn poll(mut editor: ResMut<Editor>, session: Res<StudioSession>) {
             match result {
                 Ok(result) => {
                     tab.model = Some(result.path);
-                    tab.status = format!(
-                        "Model generated at {}. {}",
-                        result.resolution, result.topology
-                    );
+                    let summary = if result.resolution == 0 {
+                        format!("{} complete.", result.topology)
+                    } else {
+                        format!("Model generated at {}. {}", result.resolution, result.topology)
+                    };
+                    tab.status = format!("{summary} {}", result.reference_note).trim().into();
                     dirty = true;
                 }
                 Err(err) => tab.status = err,
@@ -948,9 +1154,24 @@ pub(super) struct DownloadChoices;
 #[derive(Component)]
 pub(super) struct ScrollTools;
 #[derive(Component)]
-pub(super) struct Rail(bool);
+pub(super) struct Rail(Option<Page>);
+#[derive(Component)]
+pub(super) enum Section {
+    Model,
+    Builtin,
+    Texture,
+    Media,
+    Port(Port),
+    Result,
+}
 #[derive(Component)]
 pub(super) enum Label {
+    Visual,
+    Prompt,
+    MediaTitle,
+    MediaStatus,
+    MediaPort,
+    Texture,
     Budget,
     BudgetNote,
     Backend,
@@ -962,6 +1183,10 @@ pub(super) enum Label {
 pub(super) struct Icons {
     scene: Handle<Image>,
     model: Handle<Image>,
+    texture: Handle<Image>,
+    image: Handle<Image>,
+    video: Handle<Image>,
+    audio: Handle<Image>,
     memory: Handle<Image>,
     chevron: Handle<Image>,
 }
@@ -970,6 +1195,24 @@ impl Icons {
     pub(super) fn new(images: &mut Assets<Image>) -> Self {
         let mut draw = |lines| images.add(icon_image(lines));
         Self {
+            texture: draw(&[
+                &[(3., 5.), (17., 5.), (17., 11.), (3., 11.), (3., 5.)],
+                &[(17., 8.), (21., 8.), (21., 14.), (10., 14.), (10., 21.)],
+            ]),
+            image: draw(&[
+                &[(3., 3.), (21., 3.), (21., 21.), (3., 21.), (3., 3.)],
+                &[(3., 18.), (10., 11.), (14., 15.), (17., 12.), (21., 16.)],
+                &[(15., 7.), (16., 7.)],
+            ]),
+            video: draw(&[
+                &[(2., 6.), (15., 6.), (15., 18.), (2., 18.), (2., 6.)],
+                &[(15., 10.), (22., 6.), (22., 18.), (15., 14.)],
+            ]),
+            audio: draw(&[
+                &[(3., 10.), (3., 14.)], &[(7., 6.), (7., 18.)],
+                &[(11., 3.), (11., 21.)], &[(15., 9.), (15., 15.)],
+                &[(19., 6.), (19., 18.)], &[(23., 11.), (23., 13.)],
+            ]),
             scene: draw(&[
                 &[(2., 3.), (22., 3.), (22., 21.), (2., 21.), (2., 3.)],
                 &[(2., 16.), (8., 10.), (13., 15.), (16., 12.), (22., 18.)],
@@ -1080,15 +1323,19 @@ pub(super) fn rail(parent: &mut ChildSpawnerCommands, style: &chat::Style, icons
             BorderColor::all(chat::color(style.palette.border)),
         ))
         .with_children(|rail| {
-            for (model, glyph, label) in [
-                (false, &icons.scene, "Scene"),
-                (true, &icons.model, "Model"),
+            for (page, glyph, label) in [
+                (None, &icons.scene, "Scene"),
+                (Some(Page::Model), &icons.model, "Model"),
+                (Some(Page::Texture), &icons.texture, "Texturing"),
+                (Some(Page::Image), &icons.image, "Image"),
+                (Some(Page::Video), &icons.video, "Video"),
+                (Some(Page::Audio), &icons.audio, "Audio"),
             ] {
                 rail.spawn((
-                    Rail(model),
+                    Rail(page),
                     Interaction::None,
                     bevy::ui::FocusPolicy::Block,
-                    Action::Model(Command::Open(model)),
+                    Action::Model(page.map(Command::Page).unwrap_or(Command::Open(false))),
                     BackgroundColor(style.canvas()),
                     Node {
                         width: Val::Px(51.0),
@@ -1125,6 +1372,7 @@ pub(super) fn build(
     limit: modeling_gpu::BudgetLimit,
 ) {
     use chat::ButtonStyle::{Accent, Secondary};
+    media_page(parent, style);
     parent
         .spawn((
             ModelWorkspace,
@@ -1195,8 +1443,20 @@ pub(super) fn build(
                 fill,
             ))
             .with_children(|tools| {
+                tools.spawn((Section::Texture, Node {
+                    flex_direction: FlexDirection::Column, row_gap: px(6), ..default()
+                })).with_children(|pane| {
+                    pane.spawn(style.heading("Texturing", 17.0));
+                    pane.spawn((Label::Texture, style.quiet("", 12.0)));
+                    for &port in Page::Texture.ports() {
+                        button(pane, style, port.name(), Command::SelectPort(port), Secondary);
+                    }
+                });
+                tools.spawn((Section::Model, Node {
+                    flex_direction: FlexDirection::Column, row_gap: px(6), ..default()
+                })).with_children(|tools| {
                 tools.spawn(style.heading("Modeling", 17.0));
-                tools.spawn(style.quiet("Image to model", 12.0));
+                tools.spawn(style.quiet("Geometry", 12.0));
                 tools
                     .spawn((
                         Interaction::None,
@@ -1246,6 +1506,17 @@ pub(super) fn build(
                 tools.spawn(super::row()).with_children(|row| {
                     button(row, style, "Generate GLB", Command::Generate, Accent);
                 });
+                });
+                tools.spawn((Section::Texture, super::row())).with_children(|row| {
+                    button(row, style, "Texture GLB", Command::Generate, Accent);
+                });
+                tools.spawn((
+                    Interaction::None, FocusPolicy::Block, Action::Model(Command::ToggleCheck),
+                    Secondary, BackgroundColor(style.button_color(Secondary, Interaction::None)),
+                    Node { padding: UiRect::all(px(7)), border_radius: BorderRadius::all(px(6)), ..default() },
+                )).with_children(|toggle| {
+                    toggle.spawn((Label::Visual, style.body("", 12.0)));
+                });
                 tools.spawn((Label::Status, style.body("", 13.0)));
                 tools
                     .spawn((
@@ -1271,6 +1542,9 @@ pub(super) fn build(
                             Secondary,
                         );
                     });
+                tools.spawn((Section::Builtin, Node {
+                    flex_direction: FlexDirection::Column, row_gap: px(6), ..default()
+                })).with_children(|tools| {
                 tools.spawn((Label::Resolution, style.quiet("Resolution · 512", 12.0)));
                 tools.spawn(super::row()).with_children(|row| {
                     for resolution in Resolution::ALL {
@@ -1284,6 +1558,7 @@ pub(super) fn build(
                     }
                 });
                 budget_control(tools, style, icons, limit);
+                });
                 tools.spawn(style.quiet("Model actions", 12.0));
                 tools.spawn(super::row()).with_children(|row| {
                     button(row, style, "Open GLB", Command::Import, Secondary);
@@ -1297,6 +1572,70 @@ pub(super) fn build(
                 tools.spawn((Label::Reference, style.quiet("", 11.0)));
             });
         });
+}
+
+fn media_page(parent: &mut ChildSpawnerCommands, style: &chat::Style) {
+    use chat::ButtonStyle::{Accent, Secondary};
+    parent.spawn((
+        Section::Media,
+        Node {
+            flex_grow: 1.0, flex_basis: Val::ZERO, min_width: Val::ZERO,
+            flex_direction: FlexDirection::Column, padding: UiRect::all(px(22)),
+            row_gap: px(12), overflow: Overflow::scroll_y(), display: Display::None,
+            ..default()
+        },
+        BackgroundColor(style.surface()),
+        ScrollPosition::default(),
+        bevy::ui::RelativeCursorPosition::default(),
+    )).with_children(|page| {
+        page.spawn((Label::MediaTitle, style.heading("", 17.0)));
+        page.spawn((Label::MediaPort, style.quiet("", 13.0)));
+        page.spawn(super::row()).with_children(|row| {
+            for tab in [Page::Image, Page::Video, Page::Audio] {
+                for &port in tab.ports() {
+                    row.spawn((Section::Port(port), super::row())).with_children(|entry| {
+                        button(entry, style, port.name(), Command::SelectPort(port), Secondary);
+                    });
+                }
+            }
+        });
+        page.spawn(style.quiet("Prompt", 12.0));
+        page.spawn((
+            Interaction::None, FocusPolicy::Block, Action::Model(Command::Prompt),
+            Secondary, BackgroundColor(style.button_color(Secondary, Interaction::None)),
+            Node {
+                padding: UiRect::all(px(12)), min_height: px(116),
+                border_radius: BorderRadius::all(px(6)), ..default()
+            },
+        )).with_children(|field| {
+            field.spawn((Label::Prompt, style.body("", 14.0)));
+        });
+        page.spawn(super::row()).with_children(|buttons| {
+            button(buttons, style, "Generate", Command::RunMedia, Accent);
+            button(buttons, style, "Cancel job", Command::Cancel, Secondary);
+            buttons.spawn((Section::Result, super::row())).with_children(|entry| {
+                button(entry, style, "Open result", Command::OpenResult, Secondary);
+            });
+        });
+        page.spawn((Label::MediaStatus, style.body("", 13.0)));
+    });
+}
+
+pub(super) fn sync_sections(editor: Res<Editor>, mut sections: Query<(&Section, &mut Node)>) {
+    let state = &editor.modeling;
+    for (section, mut node) in &mut sections {
+        let visible = match section {
+            Section::Model => state.page == Page::Model,
+            Section::Builtin => state.page == Page::Model
+                && !matches!(state.backend, trellis_generate::Backend::Worker(_)),
+            Section::Texture => state.page == Page::Texture,
+            Section::Media => state.open && state.page.media().is_some(),
+            Section::Port(port) => state.page.ports().contains(port),
+            Section::Result => state.page.media().is_some_and(|i| state.media[i].result.is_some()),
+        };
+        let display = if visible { Display::Flex } else { Display::None };
+        if node.display != display { node.display = display; }
+    }
 }
 
 fn budget_control(
@@ -1424,7 +1763,7 @@ pub(super) fn sync(
         .is_some_and(|job| job.tab == state.active && job.job.awaiting_download());
     for (node, visible) in [
         (&mut **scene, !state.open),
-        (&mut **model, state.open),
+        (&mut **model, state.mesh_open()),
         (&mut **choices, state.dropdown),
         (&mut **model_choices, state.model_choices),
         (&mut **download, download_pending),
@@ -1439,7 +1778,7 @@ pub(super) fn sync(
         }
     }
     for (rail, interaction, mut color) in &mut rail {
-        let kind = if rail.0 == state.open {
+        let kind = if rail.0 == state.open.then_some(state.page) {
             ActiveTab
         } else {
             Secondary
@@ -1568,7 +1907,23 @@ pub(super) fn sync(
         rendered.closing = closing;
     }
     for (label, mut text) in &mut labels {
+        let media = state.page.media().map(|i| &state.media[i]);
         let value = match label {
+            Label::MediaTitle => match state.page {
+                Page::Image => "Image",
+                Page::Video => "Video",
+                Page::Audio => "Audio",
+                _ => "",
+            }.into(),
+            Label::MediaPort => media.map(|m| format!("Model · {}", m.port.name())).unwrap_or_default(),
+            Label::MediaStatus => media.map(|m| m.status.clone()).unwrap_or_default(),
+            Label::Prompt => match media {
+                Some(m) if state.prompt_focus => format!("{}|", m.prompt.text()),
+                Some(m) if !m.prompt.text().is_empty() => m.prompt.text().to_owned(),
+                _ => "Describe what to generate…".into(),
+            },
+            Label::Texture => format!("Pipeline · {}", state.texture.name()),
+            Label::Visual => format!("[{}] Automatic Visual Check & Refinement", if state.check {"x"} else {"  "}),
             Label::Budget if state.backend == trellis_generate::Backend::Direct3d
                 && state.budget() != 0 =>
             {
@@ -1589,7 +1944,10 @@ pub(super) fn sync(
                 "Fixed 512 · Preview · 1,024 tokens".into()
             }
             Label::Resolution => format!("Resolution · {}", state.resolution.label()),
-            Label::Reference if state.backend == trellis_generate::Backend::Direct3d => {
+            Label::Reference if state.selected_backend() == trellis_generate::Backend::Worker(Port::TripoSf) => {
+                "Reconstruct the open mesh. Attach a reference for visual checks.".into()
+            }
+            Label::Reference if state.selected_backend().accepts_mesh() => {
                 match tab.references.as_slice() {
                     [reference] => format!("Refine with {}", reference.image.name),
                     _ => "Attach exactly one image aligned with the active mesh.".into(),
@@ -1660,6 +2018,23 @@ pub(super) fn scroll(
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn only_refinement_accepts_an_existing_mesh() {
+        let mut state = Workspace::default();
+        state.check = true;
+        state.root = Some("project".into());
+        state.active_mut().model = Some("coarse.glb".into());
+        for backend in trellis_generate::Backend::ALL {
+            state.backend = backend;
+            let error = state.generate().unwrap_err();
+            if backend.accepts_mesh() {
+                assert_eq!(error, "Attach a reference image first.");
+            } else {
+                assert_eq!(error, "Use + New to generate a separate model.");
+            }
+        }
+    }
 
     #[test]
     fn first_save_keeps_the_untitled_model_workspace() {
@@ -1943,6 +2318,13 @@ mod tests {
                  style: Res<chat::Style>,
                  mut images: ResMut<Assets<Image>>| {
                     let icons = Icons::new(&mut images);
+                    let mut glyphs = std::collections::HashSet::new();
+                    for handle in [&icons.scene, &icons.model, &icons.texture, &icons.image,
+                        &icons.video, &icons.audio, &icons.chevron, &icons.memory] {
+                        let pixels = images.get(handle).unwrap().data.as_ref().unwrap();
+                        assert!(pixels.chunks_exact(4).any(|rgba| rgba[3] != 0));
+                        assert!(glyphs.insert(pixels), "duplicated glyph");
+                    }
                     commands.spawn(Node::default()).with_children(|root| {
                         rail(root, &style, &icons);
                         root.spawn((SceneWorkspace, Node::default()));
@@ -2010,6 +2392,25 @@ mod tests {
             .single(&world)
             .unwrap();
         assert_eq!(dropdown.display, Display::Flex);
+        assert_eq!(world.query::<&Rail>().iter(&world).count(), 6);
+        assert!(!world.resource::<Editor>().modeling.check);
+        for page in [Page::Texture, Page::Image, Page::Video, Page::Audio, Page::Model] {
+            world.resource_mut::<Editor>().modeling.page = page;
+            world.run_system_once(sync_sections).unwrap();
+            world.run_system_once(sync).unwrap();
+            let visible = world.query::<(&Section, &Node)>().iter(&world)
+                .filter(|(_, node)| node.display == Display::Flex)
+                .filter_map(|(section, _)| match section {
+                    Section::Port(port) => Some(*port),
+                    _ => None,
+                }).collect::<Vec<_>>();
+            if page.media().is_some() {
+                assert_eq!(visible.len(), page.ports().len());
+                assert!(page.ports().iter().all(|port| visible.contains(port)));
+            }
+            let model = world.query_filtered::<&Node, With<ModelWorkspace>>().single(&world).unwrap();
+            assert_eq!(model.display == Display::Flex, page.media().is_none());
+        }
         assert!(world
             .query::<&Text>()
             .iter(&world)

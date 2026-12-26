@@ -501,7 +501,7 @@ fn isolate(
 pub(super) fn update(mut preview: PreviewUpdate, editor: Res<Editor>) {
     let target = editor
         .modeling
-        .open
+        .mesh_open()
         .then(|| editor.modeling.active().model.as_deref())
         .flatten();
     let work = &mut *preview.work;
