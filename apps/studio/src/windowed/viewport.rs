@@ -120,7 +120,7 @@ fn scene_bounds(session: &StudioSession) -> Option<(Vec3, Vec3)> {
         .scene()
         .into_iter()
         .flat_map(|scene| &scene.entities)
-        .filter(|entity| !sky_only(entity))
+        .filter(|entity| has_viewport_geometry(entity))
     {
         let pose = marker_pose(entity);
         let half = marker_half_extents(&pose);
@@ -327,6 +327,7 @@ pub(super) fn pick(
     windows: Query<&Window, With<PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
     cameras: Query<(&Camera, &GlobalTransform), With<SceneCameraEntity>>,
+    native: Query<(&super::LiveSubject, &Transform), With<super::bevy_mesh::AuthoredMesh>>,
     mut editor: ResMut<Editor>,
     session: Res<StudioSession>,
     settings: Res<super::settings::SettingsView>,
@@ -363,11 +364,15 @@ pub(super) fn pick(
         .scene()
         .into_iter()
         .flat_map(|scene| &scene.entities)
-        .filter(|entity| !sky_only(entity))
+        .filter(|entity| needs_marker(entity))
         .filter_map(|entity| {
             let distance = marker_hit(ray, &marker_pose(entity))?;
             Some((distance, entity.id.clone()))
         })
+        .chain(native.iter().filter_map(|(subject, pose)| {
+            // Pick the displayed pose, not the origin of an orbiting mesh.
+            Some((marker_hit(ray, pose)?, subject.0.clone()))
+        }))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, id)| id);
 }
@@ -390,33 +395,46 @@ fn marker_pose(entity: &SceneEntity) -> Transform {
         .filter(|component| component.kind == "Transform")
         .find_map(|component| parse_transform(&component.data))
         .unwrap_or_default();
-    if BoxMesh::from_entity(entity).is_none() {
+    if !native_mesh(entity) && BoxMesh::from_entity(entity).is_none() {
         pose.scale *= MARKER_SIZE;
     }
     pose
 }
 
-fn sky_only(entity: &SceneEntity) -> bool {
-    use arcana_project::{bevy_camera, bevy_hud, bevy_light, bevy_mesh, bevy_motion};
-
-    // Native meshes provide their own geometry. A light or a scene-wide
-    // effect should not create a placeholder cube just to carry a transform.
-    let effect = |kind: &str| matches!(kind, bevy_light::KIND | bevy_camera::KIND | bevy_hud::KIND);
-    if entity.components.iter().any(|c| c.kind == bevy_mesh::KIND)
-        || (entity.components.iter().any(|c| effect(&c.kind))
-            && entity.components.iter().all(|c| {
-                effect(&c.kind) || matches!(c.kind.as_str(), "Transform" | bevy_motion::KIND)
-            }))
-    {
-        return true;
-    }
+fn native_mesh(entity: &SceneEntity) -> bool {
     entity
         .components
         .iter()
+        .any(|c| c.kind == arcana_project::bevy_mesh::KIND)
+}
+
+fn needs_marker(entity: &SceneEntity) -> bool {
+    !native_mesh(entity) && has_viewport_geometry(entity)
+}
+
+fn has_viewport_geometry(entity: &SceneEntity) -> bool {
+    use arcana_project::{bevy_camera, bevy_hud, bevy_light, bevy_motion};
+
+    if native_mesh(entity) {
+        return true;
+    }
+    // A scene-wide effect should not create a cube or affect camera bounds.
+    let effect = |kind: &str| matches!(kind, bevy_light::KIND | bevy_camera::KIND | bevy_hud::KIND);
+    if entity.components.iter().any(|c| effect(&c.kind))
+        && entity
+            .components
+            .iter()
+            .all(|c| effect(&c.kind) || matches!(c.kind.as_str(), "Transform" | bevy_motion::KIND))
+    {
+        return false;
+    }
+    !entity
+        .components
+        .iter()
         .any(|component| component.kind == SkyEnvironment::KIND)
-        && WalkablePlatform::from_entity(entity).is_none()
-        && PlayerController::from_entity(entity).is_none()
-        && BoxMesh::from_entity(entity).is_none()
+        || WalkablePlatform::from_entity(entity).is_some()
+        || PlayerController::from_entity(entity).is_some()
+        || BoxMesh::from_entity(entity).is_some()
 }
 
 fn marker_half_extents(pose: &Transform) -> Vec3 {
@@ -474,7 +492,7 @@ pub(super) fn sync_scene(
     markers.entities.retain(|id, bevy_id| {
         if entities
             .iter()
-            .any(|entity| entity.id == *id && !sky_only(entity))
+            .any(|entity| entity.id == *id && needs_marker(entity))
         {
             true
         } else {
@@ -487,7 +505,7 @@ pub(super) fn sync_scene(
         .iter()
         .find(|entity| PlayerController::from_entity(entity).is_some())
         .map(|entity| &entity.id);
-    for entity in entities.iter().filter(|entity| !sky_only(entity)) {
+    for entity in entities.iter().filter(|entity| needs_marker(entity)) {
         let platform = WalkablePlatform::from_entity(entity).is_some();
         let controller = PlayerController::from_entity(entity).filter(|_| !platform);
         let player = controller.is_some();
@@ -754,12 +772,12 @@ pub(super) fn preview_edits(mut gizmos: Gizmos, session: Res<StudioSession>, edi
         return;
     }
     for entity in &pending.candidate.entities {
-        if !sky_only(entity) && !scene.entities.iter().any(|old| old == entity) {
+        if has_viewport_geometry(entity) && !scene.entities.iter().any(|old| old == entity) {
             gizmos.cube(marker_pose(entity), Color::srgb(0.25, 1.0, 0.65));
         }
     }
     for entity in &scene.entities {
-        if !sky_only(entity)
+        if has_viewport_geometry(entity)
             && !pending
                 .candidate
                 .entities
@@ -954,6 +972,36 @@ mod tests {
         let miss = Ray3d::new(Vec3::new(3.5, 0.0, 4.0), Dir3::NEG_Z);
         assert_eq!(marker_hit(hit, &pose), Some(3.5));
         assert_eq!(marker_hit(miss, &pose), None);
+    }
+
+    #[test]
+    fn native_mesh_contributes_full_bounds_but_never_gets_a_duplicate_marker() {
+        let mut entity = SceneEntity {
+            id: EntityId("subject".to_owned()),
+            prefab: None,
+            components: vec![
+                SceneComponent {
+                    kind: "Transform".into(),
+                    data: json!({"translation":[2,0,0],"scale":[4,2,2]}),
+                },
+                SceneComponent {
+                    kind: "BevyLight".into(),
+                    data: json!({"kind":"point"}),
+                },
+            ],
+        };
+        assert!(!needs_marker(&entity));
+        assert!(!has_viewport_geometry(&entity));
+        entity.components.push(SceneComponent {
+            kind: "BevyMesh".into(),
+            data: json!({"shape":"cuboid"}),
+        });
+        assert!(has_viewport_geometry(&entity));
+        assert!(!needs_marker(&entity));
+        assert_eq!(
+            marker_half_extents(&marker_pose(&entity)),
+            Vec3::new(2., 1., 1.)
+        );
     }
 
     #[test]
