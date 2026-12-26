@@ -179,6 +179,9 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
             }
         }
         crate::bevy_mesh::attach(&mut entity, entity_def);
+        if entity.contains::<ControlledCube>() || entity.contains::<PlatformCollider>() {
+            entity.remove::<crate::bevy_controls::BevyControls>();
+        }
         crate::bevy_light::attach(&mut entity, entity_def);
         crate::bevy_motion::attach(&mut entity, entity_def);
     }

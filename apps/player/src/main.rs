@@ -31,7 +31,7 @@ use arcana_runtime::sky::{self, ActiveSky};
 use arcana_runtime::terrain::TerrainGround;
 use bevy::prelude::{
     App, Camera3d, Commands, DefaultPlugins, Entity, IntoScheduleConfigs, PostStartup, PostUpdate,
-    PreStartup, Query, Res, Update, With,
+    PreStartup, PreUpdate, Query, Res, Update, With,
 };
 
 /// Default number of fixed simulation steps for a headless run.
@@ -173,6 +173,7 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
     ))
     .init_resource::<arcana_runtime::bevy_controls::ControlsBlocked>()
     .add_systems(PreStartup, arcana_runtime::bevy_mesh::materialize)
+    .add_systems(PreUpdate, arcana_runtime::bevy_mesh::materialize)
     .add_systems(
         Update,
         (
