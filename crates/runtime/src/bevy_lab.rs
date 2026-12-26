@@ -86,6 +86,9 @@ pub fn plugin(app: &mut App) {
     postfx::plugin(app);
     raytrace::plugin(app);
     recovery::plugin(app);
+    assets::alter::plugin(app);
+    assets::reload::plugin(app);
+    assets::saving::plugin(app);
     remote::button::plugin(app);
     remote::live::plugin(app);
     scene_stress::plugin(app);
@@ -132,6 +135,9 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || postfx::spawn(id, root, commands)
         || raytrace::spawn(id, root, commands)
         || recovery::spawn(id, root, commands)
+        || assets::alter::spawn(id, root, commands)
+        || assets::reload::spawn(id, root, commands)
+        || assets::saving::spawn(id, root, commands)
         || remote::button::spawn(id, root, commands)
         || remote::live::spawn(id, root, commands)
         || shaders::spawn(id, root, commands)

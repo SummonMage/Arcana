@@ -1,4 +1,7 @@
-//! Scratch sources only: no AssetPlugin, filesystem reader, watcher or host asset handles.
+//! Interactive image and local file demos plus isolated scratch sources.
+pub(super) mod alter;
+pub(super) mod reload;
+pub(super) mod saving;
 use bevy::{
     asset::{
         handle_internal_asset_events,
@@ -35,11 +38,10 @@ use std::{
 pub(super) fn run(id: &str) -> Option<String> {
     let demo = match id {
         "alter_mesh" => edit_mesh,
-        "alter_sprite" => edit_sprite,
-        "asset_decompression" | "asset_loading" | "asset_processing" | "asset_saving"
+        "asset_decompression" | "asset_loading" | "asset_processing"
         | "asset_saving_with_subassets" | "asset_settings" | "custom_asset"
         | "custom_asset_loader" | "custom_asset_reader" | "embedded_asset" | "extra_asset_source"
-        | "generated_assets" | "hot_asset_reloading" | "multi_asset_sync" | "repeated_texture" => {
+        | "generated_assets" | "multi_asset_sync" | "repeated_texture" => {
             pipeline
         }
         _ => return None,
@@ -80,16 +82,6 @@ fn tile() -> Image {
     });
     image.data = Some([20, 60, 180, 255, 255, 180, 35, 255].repeat(2));
     image
-}
-
-fn edit_sprite(_: &str) -> Result<String> {
-    let mut images = Assets::default();
-    let sprite = Sprite::from_image(images.add(tile()));
-    let mut image = images.get_mut(&sprite.image).ok_or("missing sprite image")?;
-    let pixel = image.pixel_bytes_mut(UVec3::ZERO).map_err(debug)?;
-    let before = pixel.to_vec();
-    pixel.copy_from_slice(&[225, 55, 80, 255]);
-    Ok(format!("Pixel (0,0) · RGBA {before:?} → {pixel:?}"))
 }
 
 fn debug(error: impl std::fmt::Debug) -> String {
@@ -369,7 +361,7 @@ fn pipeline(id: &str) -> Result<String> {
             "a.rle"
         }
         "custom_asset" | "custom_asset_loader" | "custom_asset_reader" | "extra_asset_source"
-        | "hot_asset_reloading" => "a.note",
+        => "a.note",
         _ => return png_demo(id, lab),
     };
     let handle = server.load::<Note>(path);
@@ -383,12 +375,6 @@ fn pipeline(id: &str) -> Result<String> {
         "extra_asset_source" => {
             let other = server.load::<Note>("bonus://a.note");
             format!("Default {value} · bonus {}", lab.loaded(&other)?.value)
-        }
-        "hot_asset_reloading" => {
-            lab.dir.insert_asset(Path::new(path), b"(value:89)");
-            server.reload(path);
-            lab.wait(|s| s.get(&handle).is_some_and(|note| note.value != value))?;
-            format!("Same handle · {value} → {}", lab.loaded(&handle)?.value)
         }
         _ => format!("{path} · Note {value}"),
     })

@@ -259,7 +259,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
 
 // Do not let an environment value select another asset source, an absolute
 // path, a parent directory, an encoded path or an arbitrary subasset.
-fn local_scene(path: &str) -> bool {
+pub(super) fn local_scene(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
         && path.split('/').all(|part| {
