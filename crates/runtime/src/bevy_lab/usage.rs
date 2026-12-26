@@ -152,14 +152,36 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     true
 }
 
-// Character offsets, not byte offsets. This buffer belongs to the panel;
-// neither the operating system nor another scene can receive its contents.
+// Open only on a clipboard gesture. X11 needs the owner to stay alive after set_text.
+enum Clipboard {
+    Unopened,
+    Platform(arboard::Clipboard),
+    Local,
+}
+
+impl Clipboard {
+    fn platform(&mut self) -> Option<&mut arboard::Clipboard> {
+        if matches!(self, Self::Unopened) {
+            *self = arboard::Clipboard::new()
+                .map(Self::Platform)
+                .unwrap_or(Self::Local);
+        }
+        match self {
+            Self::Platform(clipboard) => Some(clipboard),
+            _ => None,
+        }
+    }
+}
+
+// Selection and caret positions are character offsets, not byte offsets.
 struct Editor {
     fields: [Vec<char>; 2],
     active: usize,
     anchor: usize,
     caret: usize,
-    buffer: Vec<char>,
+    clipboard: Clipboard,
+    fallback: String,
+    status: &'static str,
 }
 
 impl Editor {
@@ -170,7 +192,9 @@ impl Editor {
             fields: [source, vec![]],
             active: 0,
             anchor: 0,
-            buffer: vec![],
+            clipboard: Clipboard::Unopened,
+            fallback: String::new(),
+            status: "Paste reads the system clipboard.",
         }
     }
 
@@ -193,14 +217,44 @@ impl Editor {
                 self.caret = self.fields[i].len();
             }
             Action::Copy | Action::Cut if self.anchor != self.caret => {
-                self.buffer = self.fields[self.active][self.selection()].to_vec();
+                self.fallback = self.fields[self.active][self.selection()].iter().collect();
+                self.status = if self
+                    .clipboard
+                    .platform()
+                    .is_some_and(|clipboard| clipboard.set_text(self.fallback.as_str()).is_ok())
+                {
+                    "Copied to system clipboard"
+                } else {
+                    // A failed write must not make the next paste insert stale system text.
+                    self.clipboard = Clipboard::Local;
+                    "System clipboard unavailable. Copied locally."
+                };
                 if action == Action::Cut {
                     self.replace(&[]);
                 }
             }
-            Action::Paste if !self.buffer.is_empty() => self.replace(&self.buffer.clone()),
+            Action::Copy | Action::Cut => self.status = "Select text first",
+            Action::Paste => self.paste(),
             _ => {}
         }
+    }
+
+    fn paste(&mut self) {
+        let (text, status) = match self.clipboard.platform().map(arboard::Clipboard::get_text) {
+            Some(Ok(text)) => (text, "Pasted from system clipboard"),
+            Some(Err(arboard::Error::ContentNotAvailable)) => {
+                self.status = "No text on system clipboard";
+                return;
+            }
+            _ => (self.fallback.clone(), "Pasted from local clipboard"),
+        };
+        let chars: Vec<_> = text.chars().filter(|c| !c.is_control()).collect();
+        if chars.is_empty() {
+            self.status = "No text to paste";
+            return;
+        }
+        self.replace(&chars);
+        self.status = status;
     }
 
     fn key(&mut self, key: KeyCode, text: &str, ctrl: bool, shift: bool) {
@@ -311,6 +365,7 @@ fn interact(
     let right = pressed(MouseButton::Right);
     let held = |pair: [KeyCode; 2]| keys.as_ref().is_some_and(|k| k.any_pressed(pair));
     let ctrl = held([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shortcut = ctrl || held([KeyCode::SuperLeft, KeyCode::SuperRight]);
     let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     for (panel, cursor, mut form) in &mut forms {
         if !left && !right && !matches!(&*form, Form::Pulse { .. }) {
@@ -367,7 +422,9 @@ fn interact(
                     KeyCode::Backspace => { query.pop(); }
                     _ => query.push_str(&text),
                 },
-                Form::Clipboard(edit) => edit.key(event.key_code, &text, ctrl, shift),
+                Form::Clipboard(edit) if !(shortcut && event.repeat) => {
+                    edit.key(event.key_code, &text, shortcut, shift);
+                }
                 _ => {}
             }
         }
@@ -454,7 +511,7 @@ fn refresh(
                 (Form::Clipboard(_), Action::Paste) => "Paste  Ctrl+V".to_owned(),
                 (Form::Clipboard(edit), Action::Summary) => {
                     tint = INK;
-                    format!("Local buffer:  {}", edit.buffer.iter().collect::<String>())
+                    edit.status.to_owned()
                 }
                 _ => continue,
             };
@@ -604,16 +661,109 @@ mod tests {
     }
 
     #[test]
-    fn cut_and_paste_use_only_this_editors_selection() {
+    fn selection_and_empty_copy_or_cut_do_not_open_the_clipboard() {
         let mut editor = Editor::new();
+        editor.key(KeyCode::KeyA, "", true, false);
+        assert_eq!(editor.display(0), "[Moonlit garden]");
         editor.key(KeyCode::KeyA, "åbc", false, false);
+        editor.apply(Action::Copy);
+        editor.apply(Action::Cut);
+        assert!(matches!(editor.clipboard, Clipboard::Unopened));
+        assert!(editor.fallback.is_empty());
+        assert_eq!(editor.fields[0], ['å', 'b', 'c']);
+    }
+
+    #[test]
+    fn local_fallback_round_trips_a_reversed_unicode_selection() {
+        let mut editor = Editor::new();
+        editor.clipboard = Clipboard::Local;
+        editor.apply(Action::Paste);
+        assert_eq!(editor.display(0), "[Moonlit garden]");
+        editor.key(KeyCode::KeyA, "aβ🌙", false, false);
+        editor.key(KeyCode::ArrowLeft, "", false, true);
+        editor.key(KeyCode::KeyC, "", true, false);
+        assert_eq!(editor.fallback, "🌙");
+        assert_eq!(editor.display(0), "aβ[🌙]");
         editor.key(KeyCode::ArrowLeft, "", false, true);
         editor.apply(Action::Cut);
-        assert_eq!(editor.fields[0], ['å', 'b']);
+        assert_eq!(editor.fields[0], ['a']);
         editor.apply(Action::Field(1));
-        editor.apply(Action::Paste);
-        assert_eq!(editor.fields[1], ['c']);
-        assert!(Editor::new().buffer.is_empty());
+        editor.key(KeyCode::KeyV, "", true, false);
+        assert_eq!(editor.fields[1], ['β', '🌙']);
+        assert!(Editor::new().fallback.is_empty());
+    }
+
+    #[test]
+    fn clipboard_panel_never_previews_text_or_pastes_a_blocked_click() {
+        let mut app = App::new();
+        plugin(&mut app);
+        app.insert_resource(ControlsBlocked(true));
+        let mut mouse = ButtonInput::default();
+        mouse.press(MouseButton::Left);
+        app.insert_resource(mouse);
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        assert!(spawn("clipboard", root, &mut world.commands()));
+        world.flush();
+        for mut form in world.query::<&mut Form>().iter_mut(world) {
+            if let Form::Clipboard(editor) = &mut *form {
+                editor.clipboard = Clipboard::Local;
+                editor.fallback = "private text".into();
+            }
+        }
+        for (row, mut pos) in world.query::<(&Row, &mut RelativeCursorPosition)>().iter_mut(world) {
+            pos.cursor_over = row.action == Action::Paste;
+        }
+        for expected in [0, 1] {
+            app.update();
+            let world = app.world_mut();
+            // After the explicit paste only the destination field may show the text.
+            let visible = world.query::<&Text>().iter(world)
+                .filter(|label| label.0.contains("private text"))
+                .count();
+            assert_eq!(visible, expected);
+            world.resource_mut::<ControlsBlocked>().0 = false;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "writes the system clipboard; use env -u WAYLAND_DISPLAY xvfb-run -a"]
+    fn clipboard_x11_round_trip() {
+        use std::{env, process::Command};
+
+        assert!(env::var_os("DISPLAY").is_some());
+        assert!(env::var_os("WAYLAND_DISPLAY").is_none());
+        let mut editor = Editor::new();
+        // arboard shares one X11 owner within a process. A separate process must
+        // be able to request the selection after the initiating gesture returns.
+        const PEER: &str = "ARCANA_TEST_X11_EXPECTED";
+        if let Ok(expected) = env::var(PEER) {
+            editor.apply(Action::Field(1));
+            editor.apply(Action::Paste);
+            assert_eq!(editor.fields[1].iter().collect::<String>(), expected);
+            return;
+        }
+        let check_peer = |expected: &str| {
+            let result = Command::new(env::current_exe().unwrap())
+                .args(["--ignored", "clipboard_x11_round_trip"])
+                .env(PEER, expected)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+
+        editor.key(KeyCode::KeyA, "aβ🌙", false, false);
+        editor.key(KeyCode::ArrowLeft, "", false, true);
+        editor.apply(Action::Copy);
+        check_peer("🌙");
+        editor.key(KeyCode::ArrowLeft, "", false, true);
+        editor.key(KeyCode::KeyX, "", true, false);
+        check_peer("β🌙");
+        assert_eq!(editor.fields[0], ['a']);
+        editor.apply(Action::Field(1));
+        editor.key(KeyCode::KeyV, "", true, false);
+        assert_eq!(editor.fields[1], ['β', '🌙']);
     }
 
     #[test]

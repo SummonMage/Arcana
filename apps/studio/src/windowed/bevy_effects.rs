@@ -27,14 +27,22 @@ pub(super) fn sync(
     subjects: Query<(Entity, &LiveSubject), With<super::bevy_mesh::AuthoredMesh>>,
     mut shown: Local<Option<(Entity, u64)>>,
 ) {
+    let clipboard_shortcut = keys.any_just_pressed([
+        KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyV, KeyCode::KeyX,
+    ]) && session.scene().is_some_and(|scene| {
+        scene.entities.iter().flat_map(|e| &e.components).any(|component| {
+            component.kind == arcana_project::bevy_lab::KIND && component.data["id"] == "clipboard"
+        })
+    });
     blocked.0 = editor.modeling.open
         || editor.chat().chat_focus
         || chat::history_open(&editor)
         || settings.is_open()
         || menu.active()
         || editor.pending.is_some()
-        || keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
+        || (!clipboard_shortcut && keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]))
         || (keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+            && !clipboard_shortcut
             && !(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
                 && keys.just_pressed(KeyCode::KeyA)
                 && session.scene().is_some_and(|scene| {
