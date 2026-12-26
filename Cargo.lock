@@ -713,9 +713,11 @@ dependencies = [
  "arcana-project",
  "arcana-terrain",
  "bevy 0.20.1",
+ "image",
  "ron",
  "serde",
  "serde_json",
+ "ureq 3.6.0",
  "wgpu",
  "winit",
 ]

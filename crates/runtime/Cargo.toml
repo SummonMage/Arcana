@@ -18,6 +18,8 @@ bevy = { workspace = true, features = [
     "pbr_clustered_decals", "pbr_light_textures", "pbr_anisotropy_texture",
 ] }
 ron = "0.12"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+ureq.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # With `std`, error scopes are thread-local, so shader validation can run
