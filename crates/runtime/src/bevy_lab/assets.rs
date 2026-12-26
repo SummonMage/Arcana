@@ -1,209 +1,49 @@
-//! Interactive image and local file demos plus isolated scratch sources.
+//! Interactive asset demos and isolated, file-backed custom loaders.
 pub(super) mod alter;
 pub(super) mod compound;
 pub(super) mod geometry;
+pub(super) mod loading;
 mod process;
 pub(super) mod reload;
-pub(super) mod saving;
 pub(super) mod sampling;
+pub(super) mod saving;
+pub(super) mod sources;
+
 use bevy::{
     asset::{
         handle_internal_asset_events,
         io::{
-            embedded::EmbeddedAssetRegistry,
-            memory::{Dir, MemoryAssetReader},
-            AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceBuilders, AssetSourceId,
-            PathStream, Reader, VecReader,
+            file::FileAssetReader, AssetSourceBuilder, AssetSourceBuilders, AssetSourceId, Reader,
         },
-        saver::{AssetSaver, SavedAsset},
-        AssetLoader, AssetLoadFailedEvent, AssetMetaCheck, AssetServerMode, LoadContext,
+        uuid::Uuid,
+        AssetLoadFailedEvent, AssetLoader, AssetMetaCheck, AssetServerMode, LoadContext,
         UnapprovedPathMode, UntypedAssetLoadFailedEvent,
     },
-    image::{
-        CompressedImageFormats, ImageAddressMode, ImageLoader, ImageLoaderSettings, ImageSampler,
-        ImageSaver,
-    },
-    math::Affine2,
-    mesh::VertexAttributeValues,
     prelude::*,
-    tasks::{block_on, IoTaskPool},
+    tasks::IoTaskPool,
 };
 use std::{
-    io,
-    path::Path,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 pub(super) fn run(id: &str) -> Option<String> {
-    let demo = match id {
-        "alter_mesh" => edit_mesh,
+    let result = match id {
         "asset_processing" => return process::run(id),
-        "asset_decompression" | "asset_loading"
-        | "asset_settings" | "custom_asset"
-        | "custom_asset_loader" | "custom_asset_reader" | "embedded_asset" | "extra_asset_source"
-        | "generated_assets" | "multi_asset_sync" | "repeated_texture" => {
-            pipeline
-        }
+        "custom_asset" => custom_asset(r#"(text: "Hello World!")"#),
+        "custom_asset_loader" => custom_asset_loader("(value: 42)"),
         _ => return None,
     };
-    Some(demo(id).unwrap_or_else(|error| format!("Asset lab: {error}")))
+    Some(result.unwrap_or_else(|error| format!("Asset lab: {error}")))
 }
 
 type Result<T> = std::result::Result<T, String>;
 
-fn edit_mesh(_: &str) -> Result<String> {
-    let mut meshes = Assets::<Mesh>::default();
-    let handle = meshes.add(Cuboid::default());
-    let instance = Mesh3d(handle.clone());
-    let mut mesh = meshes.get_mut(&handle).ok_or("missing mesh")?;
-    let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return Err("missing positions".into());
-    };
-    let before = points[0][1];
-    for point in points {
-        point[1] *= 2.0;
-    }
-    drop(mesh);
-    let points = meshes
-        .get(&instance.0)
-        .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
-        .and_then(VertexAttributeValues::as_float3)
-        .ok_or("missing shared positions")?;
-    Ok(format!("{} vertices · first Y {before} → {}", points.len(), points[0][1]))
-}
-
-fn tile() -> Image {
-    let mut image = Image::default();
-    image.resize(bevy::render::render_resource::Extent3d {
-        width: 2,
-        height: 2,
-        depth_or_array_layers: 1,
-    });
-    image.data = Some([20, 60, 180, 255, 255, 180, 35, 255].repeat(2));
-    image
-}
-
 fn debug(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
-}
-
-#[derive(Asset, TypePath, serde::Serialize, serde::Deserialize)]
-struct Note {
-    value: u32,
-}
-
-#[derive(Asset, TypePath)]
-struct Bytes(Vec<u8>);
-
-#[derive(TypePath)]
-struct NoteLoader;
-
-async fn read_bytes(reader: &mut dyn Reader) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).await?;
-    Ok(bytes)
-}
-
-async fn read_note(reader: &mut dyn Reader) -> io::Result<Note> {
-    ron::de::from_bytes(&read_bytes(reader).await?).map_err(io::Error::other)
-}
-
-impl AssetLoader for NoteLoader {
-    type Asset = Note;
-    type Settings = ();
-    type Error = io::Error;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _: &(),
-        context: &mut LoadContext<'_>,
-    ) -> io::Result<Note> {
-        if context.path().get_extension() != Some("rle") {
-            return read_note(reader).await;
-        }
-        let encoded = read_bytes(reader).await?;
-        let mut decoded = Vec::new();
-        for pair in encoded.chunks_exact(2) {
-            decoded.extend(std::iter::repeat_n(pair[1], pair[0] as usize));
-        }
-        let loaded = context
-            .load_builder()
-            .load_value_from_reader::<Note>("expanded.note", &mut VecReader::new(decoded))
-            .await
-            .map_err(io::Error::other)?;
-        Ok(loaded.take())
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["note", "rle"]
-    }
-}
-
-#[derive(TypePath)]
-struct ByteLoader;
-
-impl AssetLoader for ByteLoader {
-    type Asset = Bytes;
-    type Settings = ();
-    type Error = io::Error;
-
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _: &(),
-        _: &mut LoadContext<'_>,
-    ) -> io::Result<Bytes> {
-        Ok(Bytes(read_bytes(reader).await?))
-    }
-}
-
-struct CountReads {
-    memory: MemoryAssetReader,
-    count: Arc<AtomicUsize>,
-}
-
-impl AssetReader for CountReads {
-    async fn read<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> std::result::Result<impl Reader + 'a, AssetReaderError> {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.memory.read(path).await
-    }
-
-    async fn read_meta<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> std::result::Result<impl Reader + 'a, AssetReaderError> {
-        self.memory.read_meta(path).await
-    }
-
-    async fn read_directory<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> std::result::Result<Box<PathStream>, AssetReaderError> {
-        self.memory.read_directory(path).await
-    }
-
-    async fn is_directory<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> std::result::Result<bool, AssetReaderError> {
-        self.memory.is_directory(path).await
-    }
-}
-
-struct Scratch {
-    server: AssetServer,
-    world: World,
-    dir: Dir,
-    reads: Arc<AtomicUsize>,
 }
 
 fn register<A: Asset>(world: &mut World, server: &AssetServer) {
@@ -214,176 +54,196 @@ fn register<A: Asset>(world: &mut World, server: &AssetServer) {
     world.init_resource::<Messages<AssetLoadFailedEvent<A>>>();
 }
 
-impl Scratch {
-    fn new() -> Result<Self> {
-        IoTaskPool::try_get().ok_or("Bevy IO pool not initialized")?;
-        let mut sources = AssetSourceBuilders::default();
-        let dir = Dir::default();
-        dir.insert_asset(Path::new("a.note"), b"(value:17)");
-        let memory = dir.clone();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let count = reads.clone();
-        sources.insert(
-            AssetSourceId::Default,
-            AssetSourceBuilder::new(move || {
-                Box::new(CountReads {
-                    memory: MemoryAssetReader { root: memory.clone() },
-                    count: count.clone(),
-                })
-            }),
-        );
-        let bonus = Dir::default();
-        bonus.insert_asset(Path::new("a.note"), b"(value:29)");
-        sources.insert(
-            "bonus",
-            AssetSourceBuilder::new(move || Box::new(MemoryAssetReader { root: bonus.clone() })),
-        );
-        let embedded = EmbeddedAssetRegistry::default();
-        embedded.insert_asset("a.note".into(), Path::new("a.note"), b"(value:43)");
-        embedded.register_source(&mut sources);
-        let server = AssetServer::new_with_meta_check(
-            Arc::new(sources.build_sources(false, false)),
-            AssetServerMode::Unprocessed,
-            AssetMetaCheck::Never,
-            false,
-            UnapprovedPathMode::Forbid,
-        );
-        let mut world = World::new();
-        world.insert_resource(server.clone());
-        world.init_resource::<Messages<UntypedAssetLoadFailedEvent>>();
-        register::<Image>(&mut world, &server);
-        register::<Note>(&mut world, &server);
-        register::<Bytes>(&mut world, &server);
-        server.register_loader(NoteLoader);
-        server.register_loader(ByteLoader);
-        server.register_loader(ImageLoader::new(CompressedImageFormats::NONE));
-        Ok(Self { server, world, dir, reads })
+#[derive(Asset, TypePath, serde::Deserialize)]
+struct Label {
+    text: String,
+}
+
+#[derive(Asset, TypePath, serde::Serialize, serde::Deserialize)]
+struct Note {
+    value: u32,
+}
+
+#[derive(Asset, TypePath)]
+struct Blob(Vec<u8>);
+
+async fn read_bytes(reader: &mut dyn Reader) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+#[derive(TypePath)]
+struct LabelLoader;
+
+impl AssetLoader for LabelLoader {
+    type Asset = Label;
+    type Settings = ();
+    type Error = io::Error;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _: &(),
+        _: &mut LoadContext<'_>,
+    ) -> io::Result<Label> {
+        ron::de::from_bytes(&read_bytes(reader).await?).map_err(io::Error::other)
     }
 
-    // Only drain this server's events, never tick the host schedules or wait indefinitely.
-    fn wait(&mut self, ready: impl Fn(&Self) -> bool) -> Result<()> {
-        let start = Instant::now();
-        loop {
-            handle_internal_asset_events(&mut self.world);
-            if ready(self) {
-                return Ok(());
-            }
-            if let Some(failed) = self.world.resource_mut::<Messages<UntypedAssetLoadFailedEvent>>().drain().next() {
-                return Err(debug(failed.error));
-            }
-            if start.elapsed() > Duration::from_millis(20) {
-                return Err("load still pending at time limit".into());
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    fn get<A: Asset>(&self, handle: &Handle<A>) -> Option<&A> {
-        self.world.resource::<Assets<A>>().get(handle)
-    }
-
-    fn loaded<A: Asset>(&mut self, handle: &Handle<A>) -> Result<&A> {
-        self.wait(|s| s.get(handle).is_some())?;
-        self.get(handle).ok_or_else(|| "asset missing".into())
+    fn extensions(&self) -> &[&str] {
+        &["ron"]
     }
 }
 
-fn pipeline(id: &str) -> Result<String> {
-    let mut lab = Scratch::new()?;
-    let server = lab.server.clone();
-    if id == "generated_assets" {
-        let handle = server.add_async(async { Ok::<_, io::Error>(tile()) });
-        let image = lab.loaded(&handle)?;
-        return Ok(format!("Generated {}×{} · {} texels", image.width(), image.height(), image.width() * image.height()));
+#[derive(TypePath)]
+struct NoteLoader;
+
+impl AssetLoader for NoteLoader {
+    type Asset = Note;
+    type Settings = ();
+    type Error = io::Error;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _: &(),
+        _: &mut LoadContext<'_>,
+    ) -> io::Result<Note> {
+        ron::de::from_bytes(&read_bytes(reader).await?).map_err(io::Error::other)
     }
-    let path = match id {
-        "embedded_asset" => "embedded://a.note",
-        "asset_decompression" => {
-            let mut bytes: Vec<_> = b"(value:".iter().flat_map(|&b| [1, b]).collect();
-            bytes.extend([9, b'7', 1, b')']);
-            lab.dir.insert_asset(Path::new("a.rle"), bytes);
-            "a.rle"
-        }
-        "custom_asset" | "custom_asset_loader" | "custom_asset_reader" | "extra_asset_source"
-        => "a.note",
-        _ => return png_demo(id, lab),
-    };
-    let handle = server.load::<Note>(path);
-    let value = lab.loaded(&handle)?.value;
-    Ok(match id {
-        "custom_asset_loader" => {
-            let raw = server.load::<Bytes>(path);
-            format!("Note {value} · raw {} bytes", lab.loaded(&raw)?.0.len())
-        }
-        "custom_asset_reader" => format!("{} read(s) · Note {value}", lab.reads.load(Ordering::Relaxed)),
-        "extra_asset_source" => {
-            let other = server.load::<Note>("bonus://a.note");
-            format!("Default {value} · bonus {}", lab.loaded(&other)?.value)
-        }
-        _ => format!("{path} · Note {value}"),
-    })
+
+    fn extensions(&self) -> &[&str] {
+        &["note", "custom"]
+    }
 }
 
-fn png_demo(id: &str, mut lab: Scratch) -> Result<String> {
-    let server = lab.server.clone();
-    let image = tile();
-    let mut png = Vec::new();
-    block_on(ImageSaver.save(
-        &mut png,
-        SavedAsset::from_asset(&image),
-        &default(),
-        "a.png".into(),
-    )).map_err(debug)?;
-    let size = png.len();
-    lab.dir.insert_asset(Path::new("a.png"), png.clone());
-    lab.dir.insert_asset(Path::new("b.png"), png);
-    if id == "multi_asset_sync" {
-        let guard = Arc::new(());
-        let pending = Arc::downgrade(&guard);
-        let a = server.load_builder().with_guard(guard.clone()).load::<Image>("a.png");
-        let b = server.load_builder().with_guard(guard).load::<Image>("b.png");
-        lab.wait(|s| pending.upgrade().is_none() && s.get(&a).is_some() && s.get(&b).is_some())?;
-        return Ok(format!("{} images · {} guards left", lab.world.resource::<Assets<Image>>().len(), pending.strong_count()));
+#[derive(TypePath)]
+struct BlobLoader;
+
+impl AssetLoader for BlobLoader {
+    type Asset = Blob;
+    type Settings = ();
+    type Error = io::Error;
+
+    async fn load(
+        &self,
+        reader: &mut dyn Reader,
+        _: &(),
+        _: &mut LoadContext<'_>,
+    ) -> io::Result<Blob> {
+        Ok(Blob(read_bytes(reader).await?))
     }
-    let first = server.load::<Image>("a.png");
-    let loaded = lab.loaded(&first)?;
-    match id {
-        "asset_loading" => {
-            let again = server.load::<Image>("a.png");
-            Ok(format!("Shared ID: {} · {} source read(s)", first == again, lab.reads.load(Ordering::Relaxed)))
+}
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+// Keep files and loader registrations independent of the host game's asset root.
+fn fixture(extension: &str, contents: &str) -> Result<(Fixture, World, String)> {
+    IoTaskPool::try_get().ok_or("Bevy IO pool not initialized")?;
+    let root = std::path::absolute(std::env::temp_dir()).map_err(debug)?;
+    let name = format!("arcana-{}.{extension}", Uuid::new_v4());
+    let path = root.join(&name);
+    let mut file = fs::File::create_new(&path).map_err(debug)?;
+    let fixture = Fixture(path);
+    file.write_all(contents.as_bytes()).map_err(debug)?;
+    drop(file);
+
+    let mut sources = AssetSourceBuilders::default();
+    sources.insert(
+        AssetSourceId::Default,
+        AssetSourceBuilder::new(move || Box::new(FileAssetReader::new(&root))),
+    );
+    let server = AssetServer::new_with_meta_check(
+        Arc::new(sources.build_sources(false, false)),
+        AssetServerMode::Unprocessed,
+        AssetMetaCheck::Never,
+        false,
+        UnapprovedPathMode::Forbid,
+    );
+    let mut world = World::new();
+    world.init_resource::<Messages<UntypedAssetLoadFailedEvent>>();
+    register::<Label>(&mut world, &server);
+    register::<Note>(&mut world, &server);
+    register::<Blob>(&mut world, &server);
+    server.register_loader(LabelLoader);
+    server.register_loader(NoteLoader);
+    server.register_loader(BlobLoader);
+    world.insert_resource(server);
+    Ok((fixture, world, name))
+}
+
+fn loaded<A: Asset>(world: &mut World, handle: &Handle<A>) -> Result<A> {
+    let start = Instant::now();
+    loop {
+        handle_internal_asset_events(world);
+        if let Some(asset) = world.resource_mut::<Assets<A>>().remove(handle) {
+            return Ok(asset);
         }
-        "asset_settings" | "repeated_texture" => {
-            let before = debug(&loaded.sampler);
-            let repeat = id == "repeated_texture";
-            let second = server.load_builder().with_settings(move |settings: &mut ImageLoaderSettings| {
-                settings.sampler = ImageSampler::nearest();
-                if repeat {
-                    let sampler = settings.sampler.get_or_init_descriptor();
-                    sampler.address_mode_u = ImageAddressMode::Repeat;
-                    sampler.address_mode_v = ImageAddressMode::Repeat;
-                }
-            }).load::<Image>("b.png");
-            let ImageSampler::Descriptor(sampler) = &lab.loaded(&second)?.sampler else {
-                return Err("sampler settings missing".into());
-            };
-            if repeat {
-                let material = StandardMaterial {
-                    base_color_texture: Some(second),
-                    uv_transform: Affine2::from_scale(Vec2::new(4.0, 3.0)),
-                    ..default()
-                };
-                let uv = material.uv_transform.transform_point2(Vec2::ONE);
-                Ok(format!("U {:?} · V {:?} · UV corner ({}, {})", sampler.address_mode_u, sampler.address_mode_v, uv.x, uv.y))
-            } else {
-                Ok(format!("{before} → magnification {:?}", sampler.mag_filter))
-            }
+        if let Some(failed) = world
+            .resource_mut::<Messages<UntypedAssetLoadFailedEvent>>()
+            .drain()
+            .next()
+        {
+            return Err(debug(failed.error));
         }
-        _ => {
-            if loaded.data != image.data {
-                return Err("pixel mismatch after PNG round trip".into());
-            }
-            let pixel = loaded.pixel_bytes(UVec3::ZERO).map_err(debug)?;
-            Ok(format!("{size} PNG bytes · restored RGBA {pixel:?}"))
+        if start.elapsed() > Duration::from_millis(100) {
+            return Err("custom asset loading timed out".into());
         }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn custom_asset(contents: &str) -> Result<String> {
+    let (_fixture, mut world, name) = fixture("ron", contents)?;
+    let label = world.resource::<AssetServer>().load::<Label>(name);
+    Ok(loaded(&mut world, &label)?.text)
+}
+
+fn custom_asset_loader(contents: &str) -> Result<String> {
+    let (_fixture, mut world, name) = fixture("custom", contents)?;
+    let server = world.resource::<AssetServer>();
+    let note = server.load::<Note>(name.clone());
+    let blob = server.load::<Blob>(name);
+    let value = loaded(&mut world, &note)?.value;
+    let bytes = loaded(&mut world, &blob)?.0;
+    Ok(format!(
+        "Note.value = {value} · Blob ({} bytes): {bytes:?}",
+        bytes.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ron_label_shows_the_loaded_text() {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        assert_eq!(run("custom_asset").as_deref(), Some("Hello World!"));
+        assert_eq!(
+            custom_asset(r#"(text: "Another label")"#).unwrap(),
+            "Another label"
+        );
+        assert!(custom_asset("(value: 17)").is_err());
+    }
+
+    #[test]
+    fn custom_file_loads_as_both_note_and_blob() {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let output = run("custom_asset_loader").unwrap();
+        assert!(output.contains("Note.value = 42"), "{output}");
+        assert!(
+            output.contains(&format!("{:?}", b"(value: 42)")),
+            "{output}"
+        );
+        let other = custom_asset_loader("(value:7)").unwrap();
+        assert!(other.contains("Note.value = 7"), "{other}");
+        assert!(other.contains(&format!("{:?}", b"(value:7)")), "{other}");
     }
 }

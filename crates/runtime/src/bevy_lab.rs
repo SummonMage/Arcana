@@ -92,6 +92,8 @@ pub fn plugin(app: &mut App) {
     assets::alter::plugin(app);
     assets::compound::plugin(app);
     assets::geometry::plugin(app);
+    assets::loading::plugin(app);
+    assets::sources::plugin(app);
     assets::sampling::plugin(app);
     assets::reload::plugin(app);
     assets::saving::plugin(app);
@@ -147,6 +149,8 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || assets::alter::spawn(id, root, commands)
         || assets::compound::spawn(id, root, commands)
         || assets::geometry::spawn(id, root, commands)
+        || assets::loading::spawn(id, root, commands)
+        || assets::sources::spawn(id, root, commands)
         || assets::sampling::spawn(id, root, commands)
         || assets::reload::spawn(id, root, commands)
         || assets::saving::spawn(id, root, commands)
@@ -251,6 +255,7 @@ mod tests {
             .init_resource::<bevy::input_focus::InputFocus>()
             .init_resource::<Assets<TextureAtlasLayout>>()
             .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
             .init_resource::<Assets<StandardMaterial>>();
         let world = app.world_mut();
         let camera = world.spawn(Camera3d::default()).id();
