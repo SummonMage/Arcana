@@ -11,7 +11,10 @@ sky = ["bevy/bevy_render", "bevy/bevy_core_pipeline", "dep:wgpu"]
 [dependencies]
 arcana-project = { workspace = true, features = ["bevy"] }
 arcana-terrain = { path = "../terrain" }
-bevy = { workspace = true, features = ["area_light_luts"] }
+bevy = { workspace = true, features = [
+    "area_light_luts", "bevy_ui_widgets", "bluenoise_texture", "experimental_pbr_pcss",
+    "ghost_nodes", "reflect_functions", "system_font_discovery",
+] }
 serde.workspace = true
 serde_json.workspace = true
 # With `std`, error scopes are thread-local, so shader validation can run
