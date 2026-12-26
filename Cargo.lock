@@ -716,6 +716,7 @@ dependencies = [
  "async-channel",
  "bevy 0.20.1",
  "bevy_remote",
+ "flate2",
  "hound",
  "image",
  "rodio",
