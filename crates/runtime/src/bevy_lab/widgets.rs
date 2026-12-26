@@ -33,6 +33,10 @@ pub(super) fn plugin(app: &mut App) {
     app.add_systems(Update, (paint, show_slider, show_tab, update_routes))
         .add_systems(
             Update,
+            toggle_widgets.before(paint).run_if(resource_exists::<ButtonInput<KeyCode>>),
+        )
+        .add_systems(
+            Update,
             navigate
                 .after(update_routes)
                 .run_if(resource_exists::<InputFocus>)
@@ -171,45 +175,85 @@ fn counter(c: &mut Commands, parent: Entity, status: Entity, title: &'static str
     button
 }
 
+#[derive(Component)]
+struct StandardWidgets {
+    controls: Vec<Entity>,
+    disabled: bool,
+}
+
+fn toggle_widgets(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut panels: Query<(&mut StandardWidgets, &mut Text)>,
+    mut commands: Commands,
+) {
+    if !keys.just_pressed(KeyCode::KeyD) {
+        return;
+    }
+    for (mut panel, mut hint) in &mut panels {
+        panel.disabled = !panel.disabled;
+        for &entity in &panel.controls {
+            if panel.disabled {
+                commands.entity(entity).insert(InteractionDisabled);
+            } else {
+                commands.entity(entity).remove::<InteractionDisabled>();
+            }
+        }
+        hint.0 = if panel.disabled { "Disabled · D to enable" } else { "Enabled · D to disable" }.into();
+    }
+}
+
+#[derive(Component)]
+struct TrackMode(widgets::TrackClick);
+
 fn controls(c: &mut Commands, p: Entity, events: bool) {
+    use widgets::TrackClick::{Drag, Snap, Step};
+
     let status = text(c, p, if events { "Waiting for widget events" } else { "Activations: 0" });
     let buttons = row(c, p);
     let button = counter(c, buttons, status, "Press me");
     c.entity(button).insert(AutoFocus);
-    let check = control(c, buttons, "Show grid");
+    let check = control(c, buttons, "Checkbox");
     c.entity(check)
         .insert((widgets::Checkbox, TabIndex(0)))
-        .observe(widgets::checkbox_self_update);
-    let group = row(c, p);
-    c.entity(group)
-        .insert((widgets::RadioGroup, TabIndex(0)))
-        .observe(widgets::radio_self_update);
-    let mut radios = Vec::new();
-    for name in ["Low", "Medium", "High"] {
-        let radio = control(c, group, name);
-        c.entity(radio).insert(widgets::RadioButton);
-        radios.push((radio, name));
-    }
-    c.entity(radios[1].0).insert(Checked);
-    let slider = slider(c, p, false, 45.);
-    if events {
-        c.entity(check).observe(move |on: On<widgets::ValueChange<bool>>, mut labels: Query<&mut Text>| {
+        .observe(widgets::checkbox_self_update)
+        .observe(move |on: On<widgets::ValueChange<bool>>, mut labels: Query<&mut Text>| {
             if let Ok(mut label) = labels.get_mut(status) {
-                label.0 = format!("Checkbox changed: {}", on.value);
+                label.set_if_neq(Text::new(format!("Checkbox changed: {}", on.value)));
             }
         });
-        c.entity(group).observe(move |on: On<widgets::ValueChange<Entity>>, mut labels: Query<&mut Text>| {
-            if let (Some((_, name)), Ok(mut label)) =
-                (radios.iter().find(|(e, _)| *e == on.value), labels.get_mut(status)) {
-                label.0 = format!("Radio selected: {name}");
-            }
-        });
+    let slider = slider(c, p, false, 50., if events { Drag } else { Snap });
+    let mut controls = vec![button, check, slider];
+    if events {
         c.entity(slider).observe(move |on: On<widgets::ValueChange<f32>>, mut labels: Query<&mut Text>| {
             if let Ok(mut label) = labels.get_mut(status) {
-                label.0 = format!("Slider changed: {:.0}", on.value);
+                label.set_if_neq(Text::new(format!("Slider changed: {:.0}", on.value)));
             }
         });
+    } else {
+        let group = row(c, p);
+        text(c, group, "Track Click:");
+        for mode in [Drag, Step, Snap] {
+            let radio = control(c, group, &format!("{mode:?}"));
+            c.entity(radio).insert((widgets::RadioButton, TrackMode(mode)));
+            if mode == Snap {
+                c.entity(radio).insert(Checked);
+            }
+            controls.push(radio);
+        }
+        c.entity(group)
+            .insert((widgets::RadioGroup, TabIndex(0)))
+            .observe(widgets::radio_self_update)
+            .observe(move |on: On<widgets::ValueChange<Entity>>, modes: Query<&TrackMode>,
+                           mut sliders: Query<&mut widgets::Slider>, mut labels: Query<&mut Text>| {
+                if let (Ok(mode), Ok(mut slider), Ok(mut label)) =
+                    (modes.get(on.value), sliders.get_mut(slider), labels.get_mut(status)) {
+                    slider.track_click = mode.0;
+                    label.set_if_neq(Text::new(format!("Track Click: {:?}", mode.0)));
+                }
+            });
     }
+    let hint = text(c, p, "Enabled · D to disable");
+    c.entity(hint).insert(StandardWidgets { controls, disabled: false });
 }
 
 #[derive(Component)]
@@ -222,12 +266,14 @@ struct Meter {
 fn levels(c: &mut Commands, p: Entity) {
     let group = row(c, p);
     for value in [20., 65., 90.] {
-        slider(c, group, true, value);
+        slider(c, group, true, value, widgets::TrackClick::Snap);
     }
-    slider(c, p, false, 50.);
+    slider(c, p, false, 50., widgets::TrackClick::Snap);
 }
 
-fn slider(c: &mut Commands, parent: Entity, vertical: bool, value: f32) -> Entity {
+fn slider(
+    c: &mut Commands, parent: Entity, vertical: bool, value: f32, track_click: widgets::TrackClick,
+) -> Entity {
     let group = c.spawn((ChildOf(parent), Node {
         flex_direction: if vertical { FlexDirection::Column } else { FlexDirection::Row },
         column_gap: px(12),
@@ -241,7 +287,7 @@ fn slider(c: &mut Commands, parent: Entity, vertical: bool, value: f32) -> Entit
         Node { width: px(width), height: px(height), ..default() },
         BackgroundColor(IDLE),
         widgets::Slider {
-            track_click: widgets::TrackClick::Snap,
+            track_click,
             orientation: if vertical { widgets::SliderOrientation::Vertical } else { widgets::SliderOrientation::Horizontal },
         },
         widgets::SliderValue(value),
@@ -286,7 +332,7 @@ fn show_slider(
             }
         }
         if let Ok(mut label) = labels.get_mut(meter.label) {
-            label.0 = format!("{:.0}%", value.0);
+            label.set_if_neq(Text::new(format!("{:.0}%", value.0)));
         }
     }
 }
@@ -573,6 +619,142 @@ mod input_tests {
         world.flush();
     }
 
+    fn standard_app(example: &str) -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            widgets::ButtonPlugin,
+            widgets::CheckboxPlugin,
+            widgets::RadioGroupPlugin,
+            widgets::SliderPlugin,
+        ))
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<UiScale>()
+        .init_resource::<PointerCaptureMap>()
+        .add_systems(Update, (toggle_widgets, show_slider));
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        assert!(spawn(example, root, &mut world.commands()));
+        world.flush();
+        let (track, meter) = world.query::<(Entity, &Meter)>().single(world).unwrap();
+        let thumb = meter.thumb;
+        let mut node = world.get_mut::<ComputedNode>(track).unwrap();
+        node.size = Vec2::new(220., 28.);
+        node.inverse_scale_factor = 1.;
+        world.get_mut::<ComputedNode>(thumb).unwrap().size = Vec2::splat(20.);
+        app.update();
+        app
+    }
+
+    fn click(world: &mut World, entity: Entity) {
+        let mut pointer = pointer();
+        pointer.position.x = 50.;
+        let button = PointerButton::Primary;
+        let hit = || HitData::new(entity, 0., None, None);
+        world.trigger(PointerPress { entity, pointer: pointer.clone(), button, hit: hit(), count: 1 });
+        world.flush();
+        world.trigger(PointerClick {
+            entity, pointer: pointer.clone(), button, hit: hit(), duration: default(), count: 1,
+        });
+        world.trigger(PointerRelease { entity, pointer, button, hit: hit() });
+        world.flush();
+    }
+
+    fn label_with(world: &mut World, value: &str) -> Entity {
+        world.query::<(Entity, &Text)>().iter(world)
+            .find(|(_, text)| text.0 == value).unwrap().0
+    }
+
+    #[test]
+    fn standard_controls_activate_once_and_d_disables_only_the_panel() {
+        for example in ["standard_widgets", "standard_widgets_observers"] {
+            let mut app = standard_app(example);
+            let world = app.world_mut();
+            let (hint, panel) = world.query::<(Entity, &StandardWidgets)>().single(world).unwrap();
+            let controls = panel.controls.clone();
+            let [button, check, track, ..] = controls[..] else { panic!() };
+            let other = world.spawn(widgets::Button).id();
+            click(world, button);
+            let status = label_with(world, "Press me  /  Activations: 1");
+            click(world, check);
+            assert!(world.get::<Checked>(check).is_some());
+            assert_eq!(world.get::<Text>(status).unwrap().0, "Checkbox changed: true");
+            world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyD);
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(world.get::<Text>(hint).unwrap().0, "Disabled · D to enable");
+            assert!(world.get::<InteractionDisabled>(other).is_none());
+            for &control in &controls {
+                assert!(world.get::<InteractionDisabled>(control).is_some());
+                click(world, control);
+            }
+            assert_eq!(world.get::<Text>(status).unwrap().0, "Checkbox changed: true");
+            assert!(world.get::<Checked>(check).is_some());
+            assert_eq!(world.get::<widgets::SliderValue>(track).unwrap().0, 50.);
+            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::KeyD);
+            keys.press(KeyCode::KeyD);
+            app.update();
+            let world = app.world_mut();
+            assert!(controls.iter().all(|&e| world.get::<InteractionDisabled>(e).is_none()));
+            click(world, button);
+            assert_eq!(world.get::<Text>(status).unwrap().0, "Press me  /  Activations: 2");
+            click(world, check);
+            assert_eq!(world.get::<Text>(status).unwrap().0, "Checkbox changed: false");
+        }
+    }
+
+    #[test]
+    fn standard_radio_selection_changes_real_track_click_behavior() {
+        use widgets::TrackClick::{Drag, Snap, Step};
+        let mut app = standard_app("standard_widgets");
+        let world = app.world_mut();
+        let track = world.query_filtered::<Entity, With<Meter>>().single(world).unwrap();
+        let label = world.get::<Meter>(track).unwrap().label;
+        assert_eq!(world.get::<widgets::Slider>(track).unwrap().track_click, Snap);
+        for (mode, expected) in [(Drag, "50%"), (Step, "51%"), (Snap, "75%")] {
+            let world = app.world_mut();
+            let radio = world.query::<(Entity, &TrackMode)>().iter(world)
+                .find(|(_, value)| value.0 == mode).unwrap().0;
+            click(world, radio);
+            assert_eq!(world.query_filtered::<Entity, (With<TrackMode>, With<Checked>)>()
+                .single(world).unwrap(), radio);
+            assert_eq!(world.get::<widgets::Slider>(track).unwrap().track_click, mode);
+            click(world, track);
+            app.update();
+            assert_eq!(app.world().get::<Text>(label).unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn observer_drag_final_event_does_not_rewrite_visible_labels() {
+        let mut app = standard_app("standard_widgets_observers");
+        let world = app.world_mut();
+        assert!(world.query::<&widgets::RadioGroup>().iter(world).next().is_none());
+        let track = world.query_filtered::<Entity, With<Meter>>().single(world).unwrap();
+        let label = world.get::<Meter>(track).unwrap().label;
+        let status = label_with(world, "Waiting for widget events");
+        assert_eq!(world.get::<widgets::Slider>(track).unwrap().track_click, widgets::TrackClick::Drag);
+        begin(world, track);
+        let distance = Vec2::new(50., 0.);
+        drag(world, track, distance);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.get::<Text>(status).unwrap().0, "Slider changed: 75");
+        assert_eq!(world.get::<Text>(label).unwrap().0, "75%");
+        let changed = |world: &World| [status, label].map(|entity| {
+            world.entity(entity).get_ref::<Text>().unwrap().last_changed()
+        });
+        let before_release = changed(world);
+        world.trigger(PointerDragEnd {
+            entity: track, pointer: pointer(), button: PointerButton::Primary, distance,
+        });
+        world.flush();
+        app.update();
+        assert_eq!(changed(app.world()), before_release);
+    }
+
     #[test]
     fn slider_drags_round_the_value_before_updating_the_thumb_and_label() {
         let mut app = App::new();
@@ -583,7 +765,7 @@ mod input_tests {
         let root = app.world_mut().spawn_empty().id();
         for vertical in [false, true] {
             let world = app.world_mut();
-            let track = slider(&mut world.commands(), root, vertical, 50.);
+            let track = slider(&mut world.commands(), root, vertical, 50., widgets::TrackClick::Snap);
             world.flush();
             let mut node = world.get_mut::<ComputedNode>(track).unwrap();
             node.size = Vec2::splat(100.);
