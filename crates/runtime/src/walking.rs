@@ -431,6 +431,8 @@ pub enum RaceStatus {
     TimedOut,
 }
 
+mod save;
+
 impl WalkingRace {
     pub fn from_scene(race: &Race, scene: &Scene) -> Option<Self> {
         let checkpoints = resolve_checkpoint_positions(race, scene);

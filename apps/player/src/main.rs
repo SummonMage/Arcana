@@ -15,6 +15,8 @@
 //!
 //! Pass `--window` to open a Bevy window instead. A scene-authored controller
 //! drives a visible cube; platform-only scenes use a first-person camera.
+//! Set `ARCANA_WALK_SAVE` to a writable file outside the project to enable
+//! F5/F9 save and load of walking physics and ordered race progress.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -184,10 +186,17 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
     )
     .add_systems(PostStartup, spawn_sprites);
     app.insert_resource(active_sky)
+    let slot = std::env::var_os("ARCANA_WALK_SAVE").map(|path| walking::SaveSlot {
+        path: path.into(),
+        scene: format!("{}:{}", loaded.manifest.project.0, loaded.scene.name),
+    });
         .insert_resource(active_materials)
         .insert_resource(active_sun_shafts)
         .insert_resource(active_fog)
         .add_systems(PostUpdate, materials::sync)
+    if let Some(slot) = slot {
+        app.insert_resource(slot);
+    }
         .add_systems(PostUpdate, sky::sync);
     if app.world().contains_resource::<TerrainGround>()
         || app

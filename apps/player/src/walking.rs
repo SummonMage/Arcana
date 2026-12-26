@@ -13,6 +13,41 @@ use bevy::prelude::*;
 const EYE_HEIGHT: f32 = 1.65;
 const LOOK_SENSITIVITY: f32 = 0.0025;
 
+/// The host opts into a writable slot outside the immutable project/bundle.
+#[derive(Resource)]
+pub(super) struct SaveSlot {
+    pub(super) path: std::path::PathBuf,
+    pub(super) scene: String,
+}
+
+impl SaveSlot {
+    fn save(&self, player: &Walker, race: Option<&WalkingRace>) -> Result<(), String> {
+        use std::io::Write;
+        let bytes = player.save_walk(&self.scene, race)?;
+        let mut tmp = self.path.as_os_str().to_owned();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        written.and_then(|_| std::fs::rename(&tmp, &self.path)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
+    }
+
+    fn load(&self, player: &mut Walker, race: Option<&mut WalkingRace>) -> Result<(), String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&self.path)
+            .and_then(|file| file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("Walking save exceeds 4 MiB".into());
+        }
+        player.load_walk(&self.scene, race, &bytes)
+    }
+}
+
 #[derive(Component, Default)]
 pub(super) struct FollowCube {
     zoom: FollowCameraZoom,
@@ -255,6 +290,7 @@ pub(super) fn walk(
     time: Res<Time>,
     mut race: Option<ResMut<WalkingRace>>,
     mut mouse: WalkingCameraMouse,
+    slot: Option<Res<SaveSlot>>,
 ) {
     let Ok((mut transform, mut state, cube)) = walker.single_mut() else {
         mouse.sample(false, MouseButton::Right, true, true, |_| false);
@@ -265,7 +301,11 @@ pub(super) fn walk(
     let axis = |positive, negative| {
         i32::from(keys.pressed(positive)) as f32 - i32::from(keys.pressed(negative)) as f32
     };
-    if keys.just_pressed(KeyCode::KeyR) {
+    if let Some(slot) = slot.as_deref().filter(|_| keys.just_pressed(KeyCode::F9)) {
+        if let Err(e) = slot.load(&mut state, race.as_deref_mut()) {
+            error!("Load walking save: {e}");
+        }
+    } else if keys.just_pressed(KeyCode::KeyR) {
         state.restart(race.as_deref_mut());
         if race.is_some() && cube.is_none() {
             transform.rotation = Quat::from_rotation_x(-0.35);
@@ -294,6 +334,11 @@ pub(super) fn walk(
             terrain.as_deref(),
             race.as_deref_mut(),
         );
+    }
+    if let Some(slot) = slot.as_deref().filter(|_| keys.just_pressed(KeyCode::F5)) {
+        if let Err(e) = slot.save(&state, race.as_deref()) {
+            error!("Write walking save: {e}");
+        }
     }
     if let Some(ControlledCube(player)) = cube {
         transform.translation = state.feet() + Vec3::Y * (player.size / 2.0);
@@ -453,6 +498,24 @@ mod tests {
         assert!(hud(&mut app).contains("Checkpoints: 0/3\nNext (1/3): west"));
         ticks(&mut app, Some(KeyCode::KeyA), 20);
         assert!(hud(&mut app).contains("Checkpoints: 1/3\nNext (2/3): east"));
+        let path = std::env::temp_dir().join(format!("arcana-race-{}.json", std::process::id()));
+        assert!(!path.exists());
+        app.insert_resource(SaveSlot {
+            scene: "test:race".into(),
+            path: path.clone(),
+        });
+        ticks(&mut app, Some(KeyCode::F5), 1);
+        let saved = hud(&mut app);
+        assert!(path.is_file());
+        ticks(&mut app, Some(KeyCode::KeyR), 1);
+        assert!(hud(&mut app).contains("Checkpoints: 0/3"));
+        ticks(&mut app, Some(KeyCode::F9), 1);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(hud(&mut app), saved);
+        // Return to the exact race tick before the save key consumed a frame.
+        ticks(&mut app, Some(KeyCode::KeyR), 1);
+        ticks(&mut app, Some(KeyCode::KeyD), 10);
+        ticks(&mut app, Some(KeyCode::KeyA), 20);
         ticks(&mut app, Some(KeyCode::KeyD), 20);
         assert!(hud(&mut app).contains("Checkpoints: 2/3\nNext (3/3): north"));
         ticks(&mut app, Some(KeyCode::KeyA), 10);
