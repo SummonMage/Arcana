@@ -90,9 +90,9 @@ pub(super) fn starter(id: &str) -> Option<Value> {
         "mouse_grab" => ("mouse_grab", "Space: lock and hide the cursor. Escape: release and show it."),
         "touch_input" => ("touch", "Touch and drag with one or more fingers to track each contact. Lift to see releases."),
         "touch_input_events" => ("touch_events", "Touch, drag and lift. Each event shows the contact ID, phase and position."),
-        "gamepad_input" => ("gamepad", "Connect a gamepad. Press South, then move the left stick or squeeze the left trigger."),
+        "gamepad_input" => ("gamepad", "Connect a gamepad. Press and release South, move the left stick horizontally or squeeze the right trigger."),
         "gamepad_input_events" => ("gamepad_events", "Connect or disconnect a gamepad, press buttons and move the sticks to see the event stream."),
-        "gamepad_rumble" => ("gamepad_rumble", "Gamepad vibration: North adds a half-strength pulse, East runs both motors, South runs the strong motor. West stops."),
+        "gamepad_rumble" => ("gamepad_rumble", "For 5s: North adds 10% strong, East runs both at maximum, West runs 50% strong and 25% weak. South runs 25% weak for 0.5s. Start stops rumble."),
         _ => return None,
     };
     if operations.is_empty() {

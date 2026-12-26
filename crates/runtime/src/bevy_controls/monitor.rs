@@ -141,15 +141,16 @@ impl Events<'_, '_> {
 fn rumble(gamepad: Entity, button: GamepadButton) -> Option<GamepadRumbleRequest> {
     use GamepadRumbleIntensity as Motor;
     let (intensity, millis) = match button {
-        GamepadButton::North => (
+        GamepadButton::North => (Motor::strong_motor(0.1), 5000),
+        GamepadButton::East => (Motor::MAX, 5000),
+        GamepadButton::South => (Motor::weak_motor(0.25), 500),
+        GamepadButton::West => (
             Motor {
                 strong_motor: 0.5,
-                weak_motor: 0.5,
+                weak_motor: 0.25,
             },
-            500,
+            5000,
         ),
-        GamepadButton::South => (Motor::STRONG_MAX, 5000),
-        GamepadButton::East => (Motor::MAX, 5000),
         _ => return None,
     };
     Some(GamepadRumbleRequest::Add {
@@ -252,32 +253,41 @@ pub(super) fn observe(
     }
     if monitor.modes.contains(&Input::GamepadRumble) {
         for (entity, pad) in &gamepads {
-            if pad.just_pressed(GamepadButton::West) {
+            for &button in pad.get_just_pressed() {
+                if let Some(request) = rumble(entity, button) {
+                    if !monitor.rumbling.contains(&entity) {
+                        monitor.rumbling.push(entity);
+                    }
+                    monitor.record(format!("Gamepad {entity}: {button:?} rumble"));
+                    requests.write(request);
+                }
+            }
+            if pad.just_pressed(GamepadButton::Start) {
                 monitor.rumbling.retain(|id| *id != entity);
                 monitor.record(format!("Gamepad {entity}: rumble stopped"));
                 requests.write(GamepadRumbleRequest::Stop { gamepad: entity });
-            } else {
-                for &button in pad.get_just_pressed() {
-                    if let Some(request) = rumble(entity, button) {
-                        if !monitor.rumbling.contains(&entity) {
-                            monitor.rumbling.push(entity);
-                        }
-                        monitor.record(format!("Gamepad {entity}: {button:?} rumble"));
-                        requests.write(request);
-                    }
-                }
             }
         }
     }
     if monitor.modes.contains(&Input::Gamepad) {
         for (entity, pad) in &gamepads {
             lines.push(format!(
-                "Gamepad {entity}: {:?}  L {:.2}  R {:.2}  Left trigger {:.2}",
+                "Gamepad {entity}: {:?}",
                 pad.get_pressed().collect::<Vec<_>>(),
-                pad.left_stick(),
-                pad.right_stick(),
-                pad.get(GamepadButton::LeftTrigger2).unwrap_or_default()
             ));
+            if pad.just_pressed(GamepadButton::South) {
+                lines.push(format!("{entity} just pressed South"));
+            } else if pad.just_released(GamepadButton::South) {
+                lines.push(format!("{entity} just released South"));
+            }
+            let trigger = pad.get(GamepadButton::RightTrigger2).unwrap_or_default();
+            if trigger.abs() > 0.01 {
+                lines.push(format!("Right trigger {trigger:.2}"));
+            }
+            let x = pad.get(GamepadAxis::LeftStickX).unwrap_or_default();
+            if x.abs() > 0.01 {
+                lines.push(format!("LeftStickX {x:.2}"));
+            }
         }
     }
     let state = lines.join("\n");

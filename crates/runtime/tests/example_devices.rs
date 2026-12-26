@@ -269,14 +269,19 @@ fn gamepad_input() {
     let (mut app, _) = devices("gamepad");
     let pad = connect(&mut app);
     app.world_mut().write_message(button(pad, GamepadButton::South, 1.));
-    app.world_mut().write_message(button(pad, GamepadButton::LeftTrigger2, 0.75));
+    app.world_mut().write_message(button(pad, GamepadButton::RightTrigger2, 0.75));
     app.world_mut().write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
         pad, GamepadAxis::LeftStickX, -1.,
     )));
     app.update();
     let text = hud(&mut app);
-    assert!(text.contains("South") && text.contains("-1.00") && text.contains("Left trigger 0.75"), "{text}");
+    assert!(text.contains("just pressed South") && text.contains("LeftStickX -1.00") && text.contains("Right trigger 0.75"), "{text}");
+    app.update();
+    let text = hud(&mut app);
+    assert!(text.contains("South") && !text.contains("just pressed"), "{text}");
     app.world_mut().write_message(button(pad, GamepadButton::South, 0.));
+    app.update();
+    assert!(hud(&mut app).contains("just released South"));
     app.update();
     assert!(!hud(&mut app).contains("South"));
 }
@@ -320,6 +325,13 @@ fn gamepad_rumble() {
     app.update();
     assert!(requests(&mut app).is_empty());
     app.world_mut().write_message(button(pad, GamepadButton::West, 1.));
+    app.update();
+    assert!(matches!(requests(&mut app).as_slice(),
+        [GamepadRumbleRequest::Add { gamepad, duration, intensity }]
+        if *gamepad == pad && *duration == Duration::from_secs(5)
+        && intensity.strong_motor == 0.5 && intensity.weak_motor == 0.25
+    ));
+    app.world_mut().write_message(button(pad, GamepadButton::Start, 1.));
     app.update();
     assert!(matches!(requests(&mut app).as_slice(),
         [GamepadRumbleRequest::Stop { gamepad }] if *gamepad == pad

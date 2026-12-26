@@ -113,7 +113,7 @@ fn mouse_and_touch_events_reach_hud_without_consuming_other_readers() {
 }
 
 #[test]
-fn rumble_targets_only_the_pressed_pad_and_stops_on_west_or_blocking() {
+fn rumble_targets_only_the_pressed_pad_and_stops_on_start_or_blocking() {
     let (mut app, _) = app(&["gamepad", "gamepad_events", "gamepad_rumble"]);
     let pad = app.world_mut().spawn(Gamepad::default()).id();
     app.world_mut().spawn(Gamepad::default());
@@ -132,20 +132,21 @@ fn rumble_targets_only_the_pressed_pad_and_stops_on_west_or_blocking() {
     };
     push(&mut app, GamepadButton::South);
     assert!(
-        matches!(requests(&mut app).as_slice(), [GamepadRumbleRequest::Add { gamepad, intensity, .. }]
-        if *gamepad == pad && intensity.strong_motor == 1.0 && intensity.weak_motor == 0.0)
+        matches!(requests(&mut app).as_slice(), [GamepadRumbleRequest::Add { gamepad, intensity, duration }]
+        if *gamepad == pad && *duration == Duration::from_millis(500)
+            && intensity.strong_motor == 0.0 && intensity.weak_motor == 0.25)
     );
     assert!(readout(&mut app).contains("South"));
     app.update();
     assert!(requests(&mut app).is_empty());
-    push(&mut app, GamepadButton::West);
+    push(&mut app, GamepadButton::Start);
     assert!(
         matches!(requests(&mut app).as_slice(), [GamepadRumbleRequest::Stop { gamepad }] if *gamepad == pad)
     );
     push(&mut app, GamepadButton::North);
     assert!(
         matches!(requests(&mut app).as_slice(), [GamepadRumbleRequest::Add { intensity, duration, .. }]
-            if *duration == Duration::from_millis(500) && intensity.strong_motor == 0.5 && intensity.weak_motor == 0.5)
+            if *duration == Duration::from_secs(5) && intensity.strong_motor == 0.1 && intensity.weak_motor == 0.0)
     );
     app.world_mut().resource_mut::<ControlsBlocked>().0 = true;
     app.update();
