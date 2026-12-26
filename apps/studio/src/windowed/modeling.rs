@@ -1941,7 +1941,7 @@ pub(super) fn sync(
                 .into(),
             Label::Backend => format!("Model · {}", state.backend.label()),
             Label::Resolution if state.backend == trellis_generate::Backend::Direct3d => {
-                "Fixed 512 · Preview · 1,024 tokens".into()
+                "Fixed 512 · Full surface".into()
             }
             Label::Resolution => format!("Resolution · {}", state.resolution.label()),
             Label::Reference if state.selected_backend() == trellis_generate::Backend::Worker(Port::TripoSf) => {
