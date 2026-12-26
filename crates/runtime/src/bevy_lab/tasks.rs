@@ -144,8 +144,13 @@ fn log_frames(
                 log.system = !log.system;
             }
         }
+        // A newly opened panel hasn't measured a frame yet. Don't display
+        // counts from the previous scene while the real clock is stationary.
+        if time.delta().is_zero() {
+            continue;
+        }
         let refresh = log.is_changed();
-        let due = !time.delta().is_zero() && log.timer.tick(time.delta()).just_finished();
+        let due = log.timer.tick(time.delta()).just_finished();
         if !refresh && !due {
             continue;
         }
@@ -199,6 +204,9 @@ fn toggle_diagnostics(
     frame: Res<FrameCount>,
     mut panels: Query<(&mut ToggleDiagnostics, &mut Text)>,
 ) {
+    if time.delta().is_zero() {
+        return;
+    }
     for (mut panel, mut text) in &mut panels {
         if panel.timer.tick(time.delta()).times_finished_this_tick() % 2 == 1 {
             let mut store = panel.sampler.resource_mut::<DiagnosticsStore>();
@@ -289,6 +297,23 @@ mod tests {
             .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(ms));
         app.update();
+    }
+
+    #[test]
+    fn a_stopped_clock_never_publishes_unmeasured_host_frames() {
+        for id in ["log_diagnostics", "enabling_disabling_diagnostic"] {
+            let (mut app, root) = live(id);
+            let panel = app.world().get::<Children>(root).unwrap()[0];
+            let initial = app.world().get::<Text>(panel).unwrap().0.clone();
+            tick(&mut app, 0);
+            tick(&mut app, 0);
+            assert_eq!(app.world().get::<Text>(panel).unwrap().0, initial);
+            tick(&mut app, 1000);
+            let measured = app.world().get::<Text>(panel).unwrap().0.clone();
+            assert_ne!(measured, initial);
+            tick(&mut app, 0);
+            assert_eq!(app.world().get::<Text>(panel).unwrap().0, measured);
+        }
     }
 
     #[test]
