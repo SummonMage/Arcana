@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub mod bevy_camera;
+pub mod bevy_controls;
+pub mod bevy_gizmo;
 pub mod bevy_hud;
 pub mod bevy_light;
 pub mod bevy_mesh;
 pub mod bevy_motion;
+pub mod bevy_sprite;
 pub mod terrain;
 
 /// A data-only scene plugin that replaces its host entity's marker with a
@@ -725,10 +728,20 @@ pub fn validate_scene(scene: &Scene) -> Report {
             let native_valid = match component.kind.as_str() {
                 bevy_light::KIND => {
                     light_count += 1;
-                    Some(light_count <= bevy_light::MAX_LIGHTS && bevy_light::valid(&component.data))
+                    Some(
+                        light_count <= bevy_light::MAX_LIGHTS && bevy_light::valid(&component.data),
+                    )
                 }
                 bevy_mesh::KIND => Some(bevy_mesh::valid(&component.data)),
                 bevy_motion::KIND => Some(bevy_motion::valid(&component.data)),
+                bevy_controls::KIND => Some(
+                    bevy_controls::valid(&component.data)
+                        && e.components.iter().any(|c| c.kind == bevy_mesh::KIND)
+                        && !(bevy_controls::conflicts_with_motion(&component.data)
+                            && e.components.iter().any(|c| c.kind == bevy_motion::KIND)),
+                ),
+                bevy_gizmo::KIND => Some(bevy_gizmo::valid(&component.data)),
+                bevy_sprite::KIND => Some(bevy_sprite::valid(&component.data)),
                 bevy_camera::KIND => {
                     camera_count += 1;
                     Some(camera_count == 1 && bevy_camera::valid(&component.data))

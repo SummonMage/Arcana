@@ -53,6 +53,10 @@ pub fn spawn_loaded_project(world: &mut World, loaded: &LoadedProject) -> SceneS
 
 /// Spawn a [`Scene`] into `world`, mapping components by kind.
 pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
+    use arcana_project::{
+        bevy_camera, bevy_controls, bevy_gizmo, bevy_hud, bevy_light, bevy_mesh, bevy_motion,
+        bevy_sprite,
+    };
     let mut stats = SceneSpawnStats::default();
 
     for entity_def in &scene.entities {
@@ -61,6 +65,28 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
 
         for component in &entity_def.components {
             match component.kind.as_str() {
+                bevy_mesh::KIND if bevy_mesh::valid(&component.data) => {}
+                bevy_motion::KIND if bevy_motion::valid(&component.data) => {}
+                bevy_light::KIND if bevy_light::valid(&component.data) => {}
+                bevy_camera::KIND if bevy_camera::valid(&component.data) => {}
+                bevy_hud::KIND if bevy_hud::valid(&component.data) => {}
+                bevy_sprite::KIND if bevy_sprite::valid(&component.data) => {}
+                bevy_controls::KIND => {
+                    if let Some(controls) =
+                        crate::bevy_controls::BevyControls::from_data(&component.data)
+                    {
+                        entity.insert(controls);
+                    } else {
+                        stats.record_skip(bevy_controls::KIND);
+                    }
+                }
+                bevy_gizmo::KIND => {
+                    if let Some(spec) = bevy_gizmo::parse(&component.data) {
+                        entity.insert(crate::bevy_gizmo::BevyGizmo(spec));
+                    } else {
+                        stats.record_skip(bevy_gizmo::KIND);
+                    }
+                }
                 arcana_project::ContentModel::KIND => {
                     if let Some(model) = arcana_project::ContentModel::from_entity(entity_def) {
                         entity.insert(PlacedContentModel(model.asset_id));
@@ -152,6 +178,9 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
                 entity.insert(PlayerAppearanceChoices(customization));
             }
         }
+        crate::bevy_mesh::attach(&mut entity, entity_def);
+        crate::bevy_light::attach(&mut entity, entity_def);
+        crate::bevy_motion::attach(&mut entity, entity_def);
     }
 
     stats
