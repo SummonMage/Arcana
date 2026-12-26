@@ -292,6 +292,9 @@ fn show_slider(
 #[derive(Component)]
 struct Tile;
 
+#[derive(Component)]
+struct TileSlot;
+
 fn tiles(c: &mut Commands, p: Entity) {
     let board = c.spawn((ChildOf(p), Node {
         display: Display::Grid,
@@ -300,9 +303,9 @@ fn tiles(c: &mut Commands, p: Entity) {
         ..default()
     })).id();
     for i in 0..12 {
-        let tile = c.spawn((
+        let mut slot = c.spawn((
             ChildOf(board),
-            Tile,
+            TileSlot,
             Node {
                 width: px(72),
                 height: px(64),
@@ -310,6 +313,20 @@ fn tiles(c: &mut Commands, p: Entity) {
                 grid_column: GridPlacement::start(i % 4 + 1),
                 ..stack()
             },
+            BackgroundColor(PANEL),
+        ));
+        // A blank slot trades positions with the dropped tile just like a numbered one.
+        slot.observe(|on: On<PointerDragDrop>, mut slots: Query<(&mut Node, Has<Tile>), With<TileSlot>>| {
+            if let Ok([(mut target, _), (mut source, true)]) = slots.get_many_mut([on.event_target(), on.dropped]) {
+                std::mem::swap(&mut target.grid_row, &mut source.grid_row);
+                std::mem::swap(&mut target.grid_column, &mut source.grid_column);
+            }
+        });
+        if i >= 8 {
+            continue;
+        }
+        let tile = slot.insert((
+            Tile,
             Pickable { should_block_lower: false, is_hoverable: true },
             BackgroundColor(if (i + i / 4) % 2 == 0 { ACTIVE } else { IDLE }),
             GlobalZIndex::default(),
@@ -325,14 +342,54 @@ fn tiles(c: &mut Commands, p: Entity) {
                 transform.translation = Val2::ZERO;
                 z.0 = 0;
             }
-        })
-        .observe(|on: On<PointerDragDrop>, mut tiles: Query<&mut Node, With<Tile>>| {
-            if let Ok([mut a, mut b]) = tiles.get_many_mut([on.event_target(), on.dropped]) {
-                std::mem::swap(&mut a.grid_row, &mut b.grid_row);
-                std::mem::swap(&mut a.grid_column, &mut b.grid_column);
-            }
         }).id();
         text(c, tile, &(i + 1).to_string());
+    }
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+    use bevy::{
+        camera::NormalizedRenderTarget,
+        picking::{backend::HitData, pointer::{Location, PointerId}},
+    };
+
+    #[test]
+    fn empty_slots_move_to_the_source_and_occupied_slots_swap() {
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        tiles(&mut world.commands(), root);
+        world.flush();
+        let mut slots = world.query_filtered::<(Entity, Has<Tile>), With<TileSlot>>();
+        let mut items = slots.iter(&world).filter_map(|(id, filled)| filled.then_some(id));
+        let a = items.next().unwrap();
+        let b = items.next().unwrap();
+        let blank = slots.iter(&world).find(|(_, filled)| !filled).unwrap().0;
+        let position = |world: &World, id| {
+            let node = world.get::<Node>(id).unwrap();
+            (node.grid_row, node.grid_column)
+        };
+        let start = [a, b, blank].map(|id| position(&world, id));
+        let drop_on = |world: &mut World, dropped, entity| {
+            world.trigger(PointerDragDrop {
+                entity,
+                dropped,
+                pointer: Pointer::new(PointerId::Mouse, Location {
+                    target: NormalizedRenderTarget::None { width: 800, height: 600 },
+                    position: Vec2::ZERO,
+                }),
+                button: PointerButton::Primary,
+                hit: HitData::new(root, 0., None, None),
+            });
+        };
+
+        drop_on(&mut world, a, blank);
+        assert_eq!([blank, b, a].map(|id| position(&world, id)), start);
+        drop_on(&mut world, blank, b);
+        assert_eq!([blank, b, a].map(|id| position(&world, id)), start);
+        drop_on(&mut world, a, b);
+        assert_eq!([blank, a, b].map(|id| position(&world, id)), start);
     }
 }
 
@@ -595,21 +652,58 @@ fn update_routes(
 
 fn navigate(
     keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<&Gamepad>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
     buttons: Query<(), With<GridButton>>,
     mut nav: AutoDirectionalNavigator,
+    mut commands: Commands,
 ) {
-    if !nav.input_focus().is_some_and(|e| buttons.contains(e)) {
+    if blocked.is_some_and(|b| b.0) || !nav.input_focus().is_some_and(|e| buttons.contains(e)) {
         return;
     }
-    for (key, direction) in [
-        (KeyCode::ArrowLeft, CompassOctant::West),
-        (KeyCode::ArrowRight, CompassOctant::East),
-        (KeyCode::ArrowUp, CompassOctant::North),
-        (KeyCode::ArrowDown, CompassOctant::South),
+    let pressed = |button| pads.iter().any(|pad| pad.just_pressed(button));
+    for (key, button, direction) in [
+        (KeyCode::ArrowLeft, GamepadButton::DPadLeft, CompassOctant::West),
+        (KeyCode::ArrowRight, GamepadButton::DPadRight, CompassOctant::East),
+        (KeyCode::ArrowUp, GamepadButton::DPadUp, CompassOctant::North),
+        (KeyCode::ArrowDown, GamepadButton::DPadDown, CompassOctant::South),
     ] {
-        if keys.just_pressed(key) {
+        if keys.just_pressed(key) || pressed(button) {
             let _ = nav.navigate(direction);
             break;
         }
     }
+    if pressed(GamepadButton::South) {
+        if let Some(entity) = nav.input_focus().filter(|e| buttons.contains(*e)) {
+            commands.trigger(widgets::Activate { entity });
+        }
+    }
+}
+
+#[test]
+fn gamepad_follows_override_and_activates_focused_button() {
+    use bevy::input_focus::{directional_navigation::AutoNavigationConfig, FocusCause};
+    let mut app = App::new();
+    app.init_resource::<InputFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<AutoNavigationConfig>()
+        .init_resource::<DirectionalNavigationMap>()
+        .add_systems(Update, (update_routes, navigate).chain());
+    let right = app.world_mut().spawn((GridButton, Clicks::default()))
+        .observe(|event: On<widgets::Activate>, mut clicks: Query<&mut Clicks>| {
+            clicks.get_mut(event.entity).unwrap().0 += 1;
+        }).id();
+    let left = app.world_mut().spawn((GridButton, Route(CompassOctant::West, right))).id();
+    app.world_mut().resource_mut::<InputFocus>().set(left, FocusCause::Navigated);
+    let mut pad = Gamepad::default();
+    pad.digital_mut().press(GamepadButton::DPadLeft);
+    pad.digital_mut().press(GamepadButton::South);
+    app.world_mut().spawn(pad);
+    app.insert_resource(crate::bevy_controls::ControlsBlocked(true));
+    app.update();
+    assert_eq!(app.world().resource::<InputFocus>().get(), Some(left));
+    app.world_mut().resource_mut::<crate::bevy_controls::ControlsBlocked>().0 = false;
+    app.update();
+    assert_eq!(app.world().resource::<InputFocus>().get(), Some(right));
+    assert_eq!(app.world().get::<Clicks>(right).unwrap().0, 1);
 }
