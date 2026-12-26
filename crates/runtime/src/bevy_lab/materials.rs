@@ -2,8 +2,9 @@
 //! linear data maps, so these also work outside the Bevy examples checkout.
 use bevy::{
     asset::RenderAssetUsages,
-    camera::visibility::VisibilityRange,
-    core_pipeline::prepass::DepthPrepass,
+    camera::visibility::{RenderLayers, VisibilityRange},
+    core_pipeline::prepass::{DepthPrepass, NormalPrepass},
+    input::mouse::{AccumulatedMouseScroll, MouseScrollPixelsPerLine},
     light::{ClusteredDecal, SpotLightTexture},
     mesh::{Indices, VertexAttributeValues},
     pbr::{decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt}, ExtendedMaterial},
@@ -31,7 +32,6 @@ enum Demo {
 enum Motion {
     Spin,
     Card(f32),
-    Lod(f32),
     KeyLight,
     Projector(f32),
     Gobo,
@@ -46,8 +46,58 @@ struct AtlasCube;
 #[derive(Component)]
 struct ParallaxCube;
 
+#[derive(Component)]
+struct RangeStage {
+    distance: f32,
+    angle: f32,
+    added: Option<AddedPrepasses>,
+}
+
+struct AddedPrepasses {
+    camera: Entity,
+    depth: bool,
+    normal: bool,
+}
+
+impl AddedPrepasses {
+    fn release(self, commands: &mut Commands) {
+        if self.depth { commands.entity(self.camera).try_remove::<DepthPrepass>(); }
+        if self.normal { commands.entity(self.camera).try_remove::<NormalPrepass>(); }
+    }
+}
+
+fn release_prepasses(on: On<Remove<RangeStage>>, mut stages: Query<&mut RangeStage>, mut commands: Commands) {
+    let Ok(mut stage) = stages.get_mut(on.entity) else { return };
+    if let Some(added) = stage.added.take() {
+        added.release(&mut commands);
+    }
+}
+
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Detail { High, Low }
+
+impl Detail {
+    fn range(self, only: Option<Self>) -> VisibilityRange {
+        let (start_margin, end_margin) = match only {
+            Some(detail) if detail != self => (0.0..0.0, 0.0..0.0),
+            Some(_) => (0.0..0.0, 8.0..9.0),
+            None if self == Self::High => (0.0..0.0, 5.8..6.6),
+            None => (5.8..6.6, 8.0..9.0),
+        };
+        VisibilityRange { start_margin, end_margin, use_aabb: false }
+    }
+}
+
+const BRUSH_LIGHT: usize = 64;
+
+#[derive(Component)]
+struct BrushLight;
+
+#[derive(Component)]
+struct Brushed;
+
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (animate, atlas_controls, parallax_controls));
+    app.add_systems(Update, (animate, atlas_controls, parallax_controls, range_controls, brush_controls));
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -97,7 +147,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
                 ChildOf(stage),
             )).id();
             if demo == Demo::Anisotropy {
-                world.entity_mut(light).insert(Motion::KeyLight);
+                world.entity_mut(light).insert((Motion::KeyLight, BrushLight, RenderLayers::from_layers(&[BRUSH_LIGHT])));
             }
         }
         match demo {
@@ -270,10 +320,16 @@ fn cards(world: &mut World, stage: Entity, demo: Demo) {
 
 fn compare(world: &mut World, stage: Entity, demo: Demo) {
     if demo == Demo::Anisotropy {
+        world.spawn((
+            DirectionalLight { illuminance: 9_000., ..default() },
+            Transform::from_xyz(2., 2., 3.).looking_at(Vec3::ZERO, Vec3::Y),
+            Visibility::Hidden, BrushLight, Motion::KeyLight,
+            RenderLayers::from_layers(&[BRUSH_LIGHT]), ChildOf(stage),
+        ));
         for side in [-1., 1.] {
             let mesh = Sphere::new(1.12).mesh().uv(64, 32)
                 .with_generated_tangents().expect("UV sphere has normals and texture coordinates");
-            object(world, stage, mesh, StandardMaterial {
+            let id = object(world, stage, mesh, StandardMaterial {
                 base_color: Color::srgb(0.94, 0.61, 0.34),
                 metallic: 0.78,
                 perceptual_roughness: 0.33,
@@ -281,17 +337,21 @@ fn compare(world: &mut World, stage: Entity, demo: Demo) {
                 anisotropy_rotation: PI / 4.,
                 ..default()
             }, Transform::from_xyz(side * 1.24, 0., 0.));
+            world.entity_mut(id).insert(RenderLayers::default().with(BRUSH_LIGHT));
+            if side > 0. {
+                world.entity_mut(id).insert(Brushed);
+            }
         }
     } else {
+        world.entity_mut(stage).insert(RangeStage {
+            distance: 6., angle: 0., added: None,
+        }).observe(release_prepasses);
         for i in 0..3 {
             let pose = Transform::from_xyz((i as f32 - 1.) * 1.64, 0., 0.);
             let near = object(world, stage, Sphere::new(0.72), Color::srgb(1., 0.65, 0.12), pose);
             let far = object(world, stage, Cuboid::new(1.1, 1.1, 1.1), Color::srgb(0.1, 0.58, 1.), pose);
-            for (id, start_margin, end_margin) in [(near, 0.0..0.0, 5.8..6.6), (far, 5.8..6.6, 30.0..31.0)] {
-                world.entity_mut(id).insert((
-                    Motion::Lod(i as f32 * TAU / 3.),
-                    VisibilityRange { start_margin, end_margin, ..default() },
-                ));
+            for (id, detail) in [(near, Detail::High), (far, Detail::Low)] {
+                world.entity_mut(id).insert((detail, detail.range(None)));
             }
         }
     }
@@ -398,13 +458,89 @@ fn animate(
                 let away = pose.translation - eye;
                 pose.look_to(away, inverse * view.rotation * Vec3::Y);
             }
-            Motion::Lod(phase) => pose.translation.z = 1.65 * (t * 0.83 + phase).sin(),
-            Motion::KeyLight => pose.translation.x = 3. * (t * 0.95).sin(),
+            Motion::KeyLight => {
+                pose.translation = Vec3::new(3. * t.cos(), 4., 3. * t.sin());
+                pose.look_at(Vec3::ZERO, Vec3::Y);
+            }
             Motion::Projector(phase) => {
                 pose.translation.x = 1.38 * (t * 0.73 + phase).cos();
                 pose.translation.y = 0.43 * (t * 0.73 + phase).sin();
             }
             Motion::Gobo => pose.rotation = Quat::from_rotation_z(t * 0.38),
+        }
+    }
+}
+
+fn brush_controls(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    mut lights: Query<&mut Visibility, With<BrushLight>>,
+    brushed: Query<&MeshMaterial3d<StandardMaterial>, With<Brushed>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    let Some(keys) = keys else { return };
+    if blocked.is_some_and(|b| b.0) { return }
+    if keys.just_pressed(KeyCode::Space) {
+        for mut light in &mut lights { light.toggle_inherited_hidden(); }
+    }
+    if keys.any_just_pressed([KeyCode::Enter, KeyCode::KeyQ]) {
+        let Some(materials) = materials.as_mut() else { return };
+        for handle in &brushed {
+            if let Some(mut mat) = materials.get_mut(&handle.0) {
+                if keys.just_pressed(KeyCode::Enter) {
+                    mat.anisotropy_strength = if mat.anisotropy_strength > 0. { 0. } else { 0.95 };
+                }
+                if keys.just_pressed(KeyCode::KeyQ) {
+                    mat.anisotropy_rotation = (mat.anisotropy_rotation + TAU / 4.) % TAU;
+                }
+            }
+        }
+    }
+}
+
+fn range_controls(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    time: Option<Res<Time>>,
+    scroll: Option<Res<AccumulatedMouseScroll>>,
+    conversion: Option<Res<MouseScrollPixelsPerLine>>,
+    mut stages: Query<(&Stage, &mut RangeStage, &mut Transform)>,
+    views: Query<(&Transform, Has<DepthPrepass>, Has<NormalPrepass>), (With<Camera3d>, Without<RangeStage>)>,
+    mut ranges: Query<(&Detail, &mut VisibilityRange)>,
+) {
+    let Some(keys) = keys else { return };
+    if blocked.is_some_and(|b| b.0) || stages.is_empty() { return }
+    let mode = if keys.any_just_pressed([KeyCode::Digit1, KeyCode::Numpad1]) {
+        Some(None)
+    } else if keys.any_just_pressed([KeyCode::Digit2, KeyCode::Numpad2]) {
+        Some(Some(Detail::High))
+    } else if keys.any_just_pressed([KeyCode::Digit3, KeyCode::Numpad3]) {
+        Some(Some(Detail::Low))
+    } else { None };
+    if let Some(only) = mode {
+        for (detail, mut range) in &mut ranges { *range = detail.range(only); }
+    }
+    let dt = time.map_or(0., |time| time.delta_secs());
+    let wheel = scroll.map_or(0., |s| s.to_lines(conversion.as_deref().unwrap_or(&default())).delta.y);
+    let axis = |plus, minus| keys.any_pressed(plus) as i8 as f32 - keys.any_pressed(minus) as i8 as f32;
+    let zoom = axis([KeyCode::KeyS, KeyCode::ArrowDown], [KeyCode::KeyW, KeyCode::ArrowUp]);
+    let pan = axis([KeyCode::KeyD, KeyCode::ArrowRight], [KeyCode::KeyA, KeyCode::ArrowLeft]);
+    for (stage, mut state, mut pose) in &mut stages {
+        let Ok((view, depth, normal)) = views.get(stage.0) else { continue };
+        // Move the comparison stage relative to the host view, not the host camera.
+        state.distance = (state.distance + 3. * dt * zoom - 0.25 * wheel).clamp(2., 10.);
+        state.angle += 0.6 * dt * pan;
+        pose.translation = view.translation + view.rotation * Vec3::NEG_Z * state.distance;
+        pose.rotation = view.rotation * Quat::from_rotation_y(-state.angle);
+        if keys.just_pressed(KeyCode::Space) {
+            if let Some(added) = state.added.take() {
+                added.release(&mut commands);
+            } else {
+                if !depth { commands.entity(stage.0).insert(DepthPrepass); }
+                if !normal { commands.entity(stage.0).insert(NormalPrepass); }
+                state.added = Some(AddedPrepasses { camera: stage.0, depth: !depth, normal: !normal });
+            }
         }
     }
 }
@@ -482,6 +618,72 @@ mod tests {
         let camera = world.spawn(Camera3d::default()).id();
         let root = world.spawn((Node::default(), Transform::default(), UiTargetCamera(camera))).id();
         (world, root)
+    }
+
+    #[test]
+    fn range_moves_stage_selects_detail_and_releases_only_added_prepasses() {
+        use crate::bevy_controls::ControlsBlocked;
+        let (mut world, root) = scene();
+        let camera = world.get::<UiTargetCamera>(root).unwrap().0;
+        world.entity_mut(camera).insert(DepthPrepass);
+        assert!(spawn("visibility_range", root, &mut world.commands()));
+        world.flush();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(range_controls);
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        world.insert_resource(time);
+        for (blocked, key, only) in [
+            (true, KeyCode::Digit2, None),
+            (false, KeyCode::Digit2, Some(Detail::High)),
+            (false, KeyCode::Numpad3, Some(Detail::Low)),
+            (false, KeyCode::Digit1, None),
+        ] {
+            let mut keys = ButtonInput::default();
+            for k in [key, KeyCode::Space, KeyCode::ArrowUp, KeyCode::KeyA] { keys.press(k); }
+            world.insert_resource(keys);
+            world.insert_resource(ControlsBlocked(blocked));
+            schedule.run(&mut world);
+            let stage = world.query::<&RangeStage>().single(&world).unwrap();
+            assert_eq!(stage.distance < 6. && stage.angle != 0., !blocked);
+            assert_eq!(world.get::<NormalPrepass>(camera).is_some(), !blocked && only != Some(Detail::Low));
+            for (detail, range) in world.query::<(&Detail, &VisibilityRange)>().iter(&world) {
+                assert_eq!(range.end_margin, detail.range(only).end_margin);
+                assert_eq!(range.start_margin, detail.range(only).start_margin);
+            }
+        }
+        world.despawn(root);
+        world.flush();
+        assert!(world.get::<DepthPrepass>(camera).is_some());
+        assert!(world.get::<NormalPrepass>(camera).is_none());
+        assert_eq!(world.get::<Transform>(camera).unwrap().translation, Vec3::ZERO);
+    }
+
+    #[test]
+    fn brush_keys_are_gated_and_leave_host_light_alone() {
+        use crate::bevy_controls::ControlsBlocked;
+        let (mut world, root) = scene();
+        let host = world.spawn(DirectionalLight::default()).id();
+        assert!(spawn("anisotropy", root, &mut world.commands()));
+        world.flush();
+        let mut keys = ButtonInput::default();
+        for k in [KeyCode::Space, KeyCode::Enter, KeyCode::KeyQ] { keys.press(k); }
+        world.insert_resource(keys);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(brush_controls);
+        for blocked in [true, false] {
+            world.insert_resource(ControlsBlocked(blocked));
+            schedule.run(&mut world);
+            let handle = world.query_filtered::<&MeshMaterial3d<StandardMaterial>, With<Brushed>>()
+                .single(&world).unwrap();
+            let mat = world.resource::<Assets<StandardMaterial>>().get(&handle.0).unwrap();
+            assert_eq!(mat.anisotropy_strength > 0., blocked);
+            assert_eq!(mat.anisotropy_rotation > 1., !blocked);
+            for (visibility, point) in world.query_filtered::<(&Visibility, Has<PointLight>), With<BrushLight>>().iter(&world) {
+                assert_eq!(*visibility == Visibility::Inherited, point == blocked);
+            }
+            assert_eq!(world.get::<Visibility>(host), Some(&Visibility::Inherited));
+        }
     }
 
     #[test]
