@@ -28,30 +28,58 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             }]}}]}));
         }
         "gamepad_viewer" => {
-            for (x, side) in [(-150, "left"), (150, "right")] {
-                let controls = if x < 0 {
-                    ["d_pad_up", "d_pad_right", "d_pad_down", "d_pad_left"]
-                } else {
-                    ["north", "east", "south", "west"]
-                };
-                for (input, (dx, dy)) in controls.into_iter().zip([(0,50),(50,0),(0,-50),(-50,0)]) {
-                    spawn(json!({"shape":"circle","size":[50,50],"position":[x+dx,-80-dy],
-                        "color":[0.3,0.3,0.3,1],"gamepad":input}));
+            let mut labels = Vec::new();
+            let mut label = |text: &str, position: [i32; 2], width: i32| {
+                labels.push(json!({"anchor":"center","offset":position,"width":width,
+                    "align":"center","font_size":14,"bold":true,"text":text}));
+            };
+            let dpad = [
+                ("d_pad_up", "Up"),
+                ("d_pad_right", "Right"),
+                ("d_pad_down", "Down"),
+                ("d_pad_left", "Left"),
+            ];
+            let face = [
+                ("north", "North"),
+                ("east", "East"),
+                ("south", "South"),
+                ("west", "West"),
+            ];
+            for (x, side, controls, shoulder, trigger) in [
+                (-150, "left", dpad, "L1", "L2"),
+                (150, "right", face, "R1", "R2"),
+            ] {
+                let offsets = [(0, -56), (56, 0), (0, 56), (-56, 0)];
+                for ((input, text), (dx, dy)) in controls.into_iter().zip(offsets) {
+                    let position = [x + dx, -72 + dy];
+                    spawn(json!({"shape":"circle","size":[60,60],"position":position,
+                        "color":palette[1],"gamepad":input}));
+                    label(text, position, 60);
                 }
-                for (y, suffix) in [(195,"trigger"),(225,"trigger2")] {
-                    spawn(json!({"size":[70,20],"position":[x,-y],"color":[0.3,0.3,0.3,1],
+                for (y, suffix, text) in [(-186, "trigger", shoulder), (-224, "trigger2", trigger)] {
+                    spawn(json!({"size":[128,28],"position":[x,y],"color":palette[1],
                         "gamepad":format!("{side}_{suffix}")}));
+                    label(text, [x, y], 128);
                 }
-                spawn(json!({"size":[200,200],"position":[x,135],"color":[0.13,0.13,0.13,1]}));
-                spawn(json!({"size":[190,190],"position":[x,135],"color":[0.4,0.4,0.4,1]}));
-                spawn(json!({"shape":"circle","size":[30,30],"position":[x,135],
-                    "color":[0.3,0.3,0.3,1],"gamepad":format!("{side}_thumb")}));
-                spawn(json!({"shape":"circle","size":[12,12],"position":[x,135],
-                    "color":[0.1,0.9,0.9,1],"gamepad":format!("{side}_stick")}));
+                // Both axes can reach ±100 px independently. Leave room for the marker at the corners.
+                let center = [x, 135];
+                spawn(json!({"size":[224,224],"position":center,"color":palette[1]}));
+                spawn(json!({"size":[220,220],"position":center,"color":palette[0]}));
+                for size in [[200, 2], [2, 200]] {
+                    spawn(json!({"size":size,"position":center,"color":palette[1]}));
+                }
+                spawn(json!({"shape":"circle","size":[32,32],"position":center,
+                    "color":palette[1],"gamepad":format!("{side}_thumb")}));
+                spawn(json!({"shape":"circle","size":[16,16],"position":center,
+                    "color":palette[2],"gamepad":format!("{side}_stick")}));
             }
-            for (x, input) in [(-30,"select"),(30,"start")] {
-                spawn(json!({"size":[30,15],"position":[x,-80],"color":[0.3,0.3,0.3,1],"gamepad":input}));
+            for (x, input, text) in [(-33, "select", "Select"), (33, "start", "Start")] {
+                spawn(json!({"size":[56,28],"position":[x,-72],"color":palette[1],"gamepad":input}));
+                label(text, [x, -72], 56);
             }
+            ops.push(json!({"op":"createEntity","id":"labels","components":[
+                {"kind":"BevyHud","data":{"items":labels}}
+            ]}));
         }
         "sprite_sheet" => spawn(json!({
             "texture":"textures/rpg/chars/gabe/gabe-idle-run.png",

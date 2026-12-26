@@ -707,7 +707,77 @@ fn animate(
 mod tests {
     use super::*;
     use arcana_project::{Component as SceneComponent, Entity as SceneEntity, EntityId};
+    use bevy::input::{
+        gamepad::{RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent},
+        InputPlugin,
+    };
     use serde_json::json;
+
+    fn pad_test() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin)
+            .add_systems(Update, update_pad_indicators);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        (app, pad)
+    }
+
+    fn indicator(app: &mut App, input: PadIndicator, rest: Val2, color: Color) -> Entity {
+        app.world_mut()
+            .spawn((
+                PadDisplay { input, rest, color },
+                UiTransform::from_translation(rest),
+                BackgroundColor(color),
+            ))
+            .id()
+    }
+
+    #[test]
+    fn sticks_move_independently_from_their_authored_origins_and_recenter() {
+        use GamepadAxis::*;
+        let (mut app, pad) = pad_test();
+        let left_rest = Val2::px(-158., 127.);
+        let right_rest = Val2::px(142., 127.);
+        let left = indicator(&mut app, PadIndicator::LeftStick, left_rest, Color::WHITE);
+        let right = indicator(&mut app, PadIndicator::RightStick, right_rest, Color::WHITE);
+        let move_sticks = |app: &mut App, values: [f32; 4]| {
+            let axes = [LeftStickX, LeftStickY, RightStickX, RightStickY];
+            for (axis, value) in axes.into_iter().zip(values) {
+                app.world_mut().write_message(RawGamepadEvent::Axis(
+                    RawGamepadAxisChangedEvent::new(pad, axis, value),
+                ));
+            }
+            app.update();
+        };
+        let position = |app: &App, id| app.world().get::<UiTransform>(id).unwrap().translation;
+        move_sticks(&mut app, [-0.5, 0.25, 0.75, -0.5]);
+        app.update(); // Holding the sticks must not accumulate displacement.
+        assert_eq!(position(&app, left), Val2::px(-208., 102.));
+        assert_eq!(position(&app, right), Val2::px(217., 177.));
+        move_sticks(&mut app, [0.; 4]);
+        assert_eq!(position(&app, left), left_rest);
+        assert_eq!(position(&app, right), right_rest);
+    }
+
+    #[test]
+    fn trigger_pressure_blends_below_and_above_the_digital_threshold() {
+        let (mut app, pad) = pad_test();
+        let base = Color::srgb(0.2, 0.3, 0.4);
+        let highlight = Color::srgb(0.5, 0., 0.5);
+        let trigger = indicator(&mut app, PadIndicator::RightTrigger2, Val2::ZERO, base);
+        let shoulder = indicator(&mut app, PadIndicator::RightTrigger, Val2::ZERO, base);
+        let tint = |app: &App, id| app.world().get::<BackgroundColor>(id).unwrap().0;
+        // Digital buttons stay pressed between Bevy's press and release thresholds.
+        for (pressure, expected) in [(0.25, base), (0.875, highlight), (0.7, highlight), (0., base)] {
+            for button in [GamepadButton::RightTrigger2, GamepadButton::RightTrigger] {
+                app.world_mut().write_message(RawGamepadEvent::Button(
+                    RawGamepadButtonChangedEvent::new(pad, button, pressure),
+                ));
+            }
+            app.update();
+            assert_eq!(tint(&app, trigger), base.mix(&highlight, pressure));
+            assert_eq!(tint(&app, shoulder), expected);
+        }
+    }
 
     #[test]
     fn scale_modes_fit_the_destination_or_crop_the_source_without_stretching() {
