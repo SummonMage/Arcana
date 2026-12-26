@@ -1,4 +1,4 @@
-//! Fixed-size interactive workloads, not timing estimates or benchmark scores.
+//! Bounded interactive workloads, not benchmark scores.
 use bevy::{
     asset::RenderAssetUsages,
     camera::{visibility::RenderLayers, CameraUpdateSystems, RenderTarget, ScalingMode, Viewport},
@@ -35,7 +35,7 @@ struct View {
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(
         Update,
-        (animate, flipbook, blend, channels, hover, reflow),
+        (animate, update_bevymark, flipbook, blend, channels, hover, reflow),
     )
     .add_systems(PostUpdate, follow.before(CameraUpdateSystems));
 }
@@ -293,6 +293,17 @@ fn animate(time: Option<Res<Time>>, mut query: Query<(&mut Motion, &mut Transfor
                     p.y = -260. * unit;
                     velocity.y = velocity.y.abs().min(700. * unit);
                 }
+                if p.y > 260. * unit {
+                    p.y = 260. * unit;
+                    velocity.y = 0.;
+                }
+                if velocity.z != 0. {
+                    if p.z.abs() > 1.5 {
+                        p.z = p.z.signum() * 1.5;
+                        velocity.z = -velocity.z;
+                    }
+                    transform.rotate_y(dt);
+                }
             }
             Motion::Wave(origin, phase) => {
                 transform.translation.y = origin.y + 9. * (t * 2. + phase).sin();
@@ -313,21 +324,151 @@ fn animate(time: Option<Res<Time>>, mut query: Query<(&mut Motion, &mut Transfor
     }
 }
 
-fn bouncing(i: usize, unit: f32) -> (Transform, Motion) {
+fn bouncing(i: usize, unit: f32, depth_speed: f32) -> (Transform, Motion) {
     let pos = Vec3::new((i * 53 % 960) as f32 - 480., (i * 107 % 460) as f32 - 220., 0.);
-    let velocity = Vec3::new((i * 17 % 400) as f32 - 200., (i * 47 % 200) as f32, 0.);
+    let velocity = Vec3::new((i * 17 % 400) as f32 - 200., (i * 47 % 200) as f32, depth_speed);
     (Transform::from_translation(pos * unit), Motion::Bounce(velocity * unit, unit))
+}
+
+#[derive(Clone)]
+enum Population {
+    Sprites,
+    Cubes(Handle<Mesh>, Vec<Handle<StandardMaterial>>),
+}
+
+impl Population {
+    fn spawn(&self, world: &mut World, stage: Entity, range: std::ops::Range<usize>) {
+        match self {
+            Self::Sprites => {
+                world.spawn_batch(range.map(|i| (
+                    Sprite::from_color(color(i), Vec2::splat(11.)),
+                    bouncing(i, 1., 0.),
+                    LAYER,
+                    ChildOf(stage),
+                )));
+            }
+            Self::Cubes(mesh, palette) => {
+                world.spawn_batch(range.map(|i| {
+                    let (mut transform, motion) = bouncing(i, 0.03, 20. + (i % 24) as f32);
+                    transform.translation.z = (i % 8) as f32 * 0.15;
+                    transform.scale = Vec3::splat(0.55);
+                    transform.rotation = Quat::from_rotation_y(i as f32 * 0.3);
+                    (
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(palette[i % palette.len()].clone()),
+                        transform, motion, LAYER, ChildOf(stage),
+                    )
+                }));
+            }
+        }
+    }
+}
+
+#[derive(Component)]
+struct Bevymark {
+    stage: Entity,
+    population: Population,
+    count: usize,
+    cap: usize,
+    pending: f32,
+    elapsed: f32,
+    frames: u32,
+    fps: f32,
+}
+
+impl Bevymark {
+    fn label(&self) -> String {
+        let noun = match self.population {
+            Population::Sprites => "sprites",
+            Population::Cubes(..) => "cubes",
+        };
+        format!("{} / {} {noun}    {:.1} FPS", self.count, self.cap, self.fps)
+    }
+}
+
+fn bevymark(world: &mut World, root: Entity, stage: Entity, population: Population) {
+    let (count, cap) = match population {
+        Population::Sprites => (1024, 8192),
+        Population::Cubes(..) => (512, 4096),
+    };
+    // Render the HUD on the stage camera, above the sprites/meshes rather than behind them.
+    let camera = world.get::<Children>(stage)
+        .and_then(|children| children.iter().find(|&id| world.get::<View>(id).is_some()));
+    population.spawn(world, stage, 0..count);
+    let mark = Bevymark {
+        stage, population, count, cap, pending: 0., elapsed: 0., frames: 0, fps: 0.,
+    };
+    let mut hud = world.spawn((
+        StageOf(root),
+        Text::new(mark.label()),
+        TextFont::from_font_size(18.),
+        BackgroundColor(Color::srgba(0.025, 0.045, 0.075, 0.94)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: px(12),
+            left: px(12),
+            padding: UiRect::all(px(8)),
+            ..default()
+        },
+        Pickable::IGNORE,
+        mark,
+    ));
+    if let Some(camera) = camera {
+        hud.insert(UiTargetCamera(camera));
+    }
+}
+
+fn update_bevymark(
+    mut commands: Commands,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    time: Option<Res<Time>>,
+    real: Option<Res<Time<Real>>>,
+    mut marks: Query<(&mut Bevymark, &mut Text)>,
+) {
+    let Some(time) = time else { return };
+    let held = mouse.is_some_and(|buttons| buttons.pressed(MouseButton::Left));
+    let dt = real.map_or(time.delta_secs(), |clock| clock.delta_secs());
+    for (mut mark, mut text) in &mut marks {
+        let start = mark.count;
+        if held && start < mark.cap {
+            mark.pending += time.delta_secs().min(0.1) * 1024.;
+            let amount = (mark.pending as usize).min(mark.cap - start);
+            if amount > 0 {
+                mark.pending -= amount as f32;
+                mark.count += amount;
+                let stage = mark.stage;
+                let population = mark.population.clone();
+                commands.queue(move |world: &mut World| {
+                    if world.get_entity(stage).is_ok() {
+                        population.spawn(world, stage, start..start + amount);
+                    }
+                });
+            }
+        } else {
+            mark.pending = 0.;
+        }
+        mark.elapsed += dt;
+        mark.frames += 1;
+        let sample = mark.elapsed >= 0.25;
+        if sample {
+            mark.fps = mark.frames as f32 / mark.elapsed;
+            mark.frames = 0;
+            mark.elapsed = 0.;
+        }
+        if sample || start != mark.count {
+            text.0 = mark.label();
+        }
+    }
 }
 
 fn sprites(world: &mut World, root: Entity, bounce: bool) {
     let stage = stage(world, root, None);
-    world.spawn_batch((0..if bounce { 1024 } else { 2048 }).map(|i| {
-        let motion = if bounce {
-            bouncing(i, 1.)
-        } else {
-            let pos = Vec3::new((i % 64) as f32 * 15. - 472.5, (i / 64) as f32 * 16. - 248., 0.);
-            (Transform::from_translation(pos), Motion::Wave(pos, i as f32 * 0.14))
-        };
+    if bounce {
+        return bevymark(world, root, stage, Population::Sprites);
+    }
+    world.spawn_batch((0..2048).map(|i| {
+        let pos = Vec3::new((i % 64) as f32 * 15. - 472.5, (i / 64) as f32 * 16. - 248., 0.);
+        let motion = (Transform::from_translation(pos), Motion::Wave(pos, i as f32 * 0.14));
         (Sprite::from_color(color(i), Vec2::splat(11.)), motion, LAYER, ChildOf(stage))
     }));
 }
@@ -503,15 +644,7 @@ fn meshes(world: &mut World, root: Entity, scene: Scene) {
         ));
     }
     match scene {
-        Scene::Bounce => {
-            world.spawn_batch((0..512).map(|i| {
-                let (mut transform, motion) = bouncing(i, 0.03);
-                transform.translation.z = (i % 8) as f32 * 0.15;
-                transform.scale = Vec3::splat(0.55);
-                transform.rotation = Quat::from_rotation_y(i as f32 * 0.3);
-                (block(i), transform, motion)
-            }));
-        }
+        Scene::Bounce => bevymark(world, root, stage, Population::Cubes(mesh, palette)),
         Scene::Cubes => {
             world.spawn_batch((0..1024).map(|i| {
                 let x = (i % 32) as f32 - 15.5;
@@ -593,6 +726,70 @@ mod tests {
 
     fn count<T: Component>(world: &mut World) -> usize {
         world.query::<&T>().iter(world).count()
+    }
+
+    #[test]
+    fn bevymark_hold_release_motion_hud_and_limit() {
+        use std::time::Duration;
+
+        for (id, initial, cap, noun) in [
+            ("bevymark", 1024, 8192, "sprites"),
+            ("bevymark_3d", 512, 4096, "cubes"),
+        ] {
+            let mut app = App::new();
+            plugin(&mut app);
+            let world = app.world_mut();
+            world.init_resource::<Assets<Mesh>>();
+            world.init_resource::<Assets<StandardMaterial>>();
+            world.init_resource::<ButtonInput<MouseButton>>();
+            world.init_resource::<Time>();
+            world.init_resource::<Time<Real>>();
+            world.resource_mut::<Time>().advance_by(Duration::from_millis(50));
+            world.resource_mut::<Time<Real>>().advance_by(Duration::from_millis(125));
+            let camera = world.spawn(Camera3d::default()).id();
+            let root = world.spawn((Node::default(), UiTargetCamera(camera))).id();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            let hud = world.query_filtered::<Entity, With<Bevymark>>().single(world).unwrap();
+            let target = world.get::<UiTargetCamera>(hud).unwrap().0;
+            assert!(world.get::<View>(target).is_some());
+            assert_eq!(world.get::<Bevymark>(hud).unwrap().cap, cap);
+            assert_eq!(count::<Motion>(world), initial);
+            let mut bodies = world.query_filtered::<Entity, With<Motion>>();
+            let first = bodies.iter(world).next().unwrap();
+            let before = *world.get::<Transform>(first).unwrap();
+
+            world.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            let held = count::<Motion>(app.world_mut());
+            assert!(held > initial);
+            app.update();
+            let world = app.world_mut();
+            let after = world.get::<Transform>(first).unwrap();
+            assert_ne!(before.translation, after.translation);
+            assert_eq!(before.rotation != after.rotation, id == "bevymark_3d");
+            let grown = count::<Motion>(world);
+            assert!(grown > held);
+            let text = &world.get::<Text>(hud).unwrap().0;
+            assert!(text.contains(&format!("{grown} / {cap} {noun}")));
+            assert!(text.contains("8.0 FPS"));
+
+            world.resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(count::<Motion>(world), grown);
+            // Exercise the final partial batch without filling the entire workload.
+            world.get_mut::<Bevymark>(hud).unwrap().cap = grown + 1;
+            world.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(count::<Motion>(world), grown + 1);
+            world.despawn(root);
+            world.flush();
+            assert_eq!(count::<Motion>(world), 0);
+            assert_eq!(count::<Bevymark>(world), 0);
+        }
     }
 
     #[test]

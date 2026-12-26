@@ -1,7 +1,7 @@
 pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
-        "bevymark" => "1,024 sprites bouncing under gravity",
-        "bevymark_3d" => "512 bouncing cubes sharing a mesh and palette",
+        "bevymark" => "Hold the left mouse button to add bouncing sprites. Watch the count and FPS.",
+        "bevymark_3d" => "Hold the left mouse button to add bouncing cubes. Watch the count and FPS.",
         "many_animated_sprites" => "640 moving sprites on an eight-frame atlas",
         "many_buttons" => "Hover over a grid of 288 native buttons",
         "many_gradients" => "288 individually angled gradients",
@@ -19,4 +19,16 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         _ => return None,
     };
     Some(super::lab(id, caption))
+}
+
+#[test]
+fn bevymark_starters_explain_the_mouse_control_and_hud() {
+    for (id, noun) in [("bevymark", "sprites"), ("bevymark_3d", "cubes")] {
+        let ops = starter(id).unwrap();
+        let data = &ops[0]["components"][0]["data"];
+        assert_eq!(data["id"], id);
+        let caption = data["caption"].as_str().unwrap();
+        assert!(caption.contains("Hold the left mouse button"));
+        assert!(caption.contains(noun) && caption.contains("FPS"));
+    }
 }
