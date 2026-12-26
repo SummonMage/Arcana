@@ -5,7 +5,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "feathers_fallback_fonts" => "Compare the bundled font with a multilingual fallback list.",
         "feathers_counter" => "Use the Feathers buttons to subtract or add one.",
         "feathers_dock" => "Select a tab or drag it to the other pane header.",
-        "feathers_number_input" => "Drag the values or type a number to compare decimal precision.",
+        "feathers_number_input" => "Type a number, then use - or + to step by 1 or 0.01.",
         "testbed_feathers" => "Compare normal, selected and disabled controls with Tab.",
         _ => return None,
     };

@@ -115,7 +115,8 @@ fn counter(commands: &mut Commands, panel: Entity) {
 fn numbers(commands: &mut Commands, panel: Entity) {
     for (title, precision, step) in [("Whole units", 0, 1.0), ("Hundredths", 2, 0.01)] {
         commands.spawn_scene(label(title)).insert(ChildOf(panel));
-        commands
+        let controls = row(commands, panel);
+        let input = commands
             .spawn_scene(bsn! {
                 @FeathersNumberInput
                 NumberInputValue::F32(6.0)
@@ -123,12 +124,70 @@ fn numbers(commands: &mut Commands, panel: Entity) {
                 NumberInputStep(step)
                 Node { width: px(160) }
             })
-            .insert(ChildOf(panel))
+            .insert(ChildOf(controls))
             .observe(|change: On<ValueChange<f32>>, mut commands: Commands| {
                 commands
                     .entity(change.event_target())
                     .insert(NumberInputValue::F32(change.value));
-            });
+            })
+            .id();
+        for (title, direction) in [("-", -1.0), ("+", 1.0)] {
+            commands
+                .spawn_scene(bsn! {
+                    @FeathersButton { @caption: bsn! { @caption(title) } }
+                })
+                .insert(ChildOf(controls))
+                .observe(
+                    move |_: On<Activate>,
+                          inputs: Query<(&NumberInputValue, &NumberInputStep)>,
+                          mut commands: Commands| {
+                        if let Ok((&NumberInputValue::F32(value), step)) = inputs.get(input) {
+                            commands.trigger(ValueChange {
+                                source: input,
+                                value: (f64::from(value) + direction * step.0) as f32,
+                                is_final: true,
+                            });
+                        }
+                    },
+                );
+        }
+    }
+}
+
+#[test]
+fn number_buttons_step_from_the_edited_value() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::scene::ScenePlugin))
+        .init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<bevy::feathers::theme::UiTheme>()
+        .init_resource::<bevy::feathers::controls::UnitsRegistry>()
+        .init_asset::<Font>()
+        .init_asset::<Image>();
+    let world = app.world_mut();
+    world.init_resource::<bevy::feathers::controls::UnitsRegistry>();
+    world.insert_resource(UiTheme(create_dark_theme()));
+    let panel = world.spawn_empty().id();
+    numbers(&mut world.commands(), panel);
+    world.flush();
+
+    for (row_index, next) in [(1, 13.0), (3, 12.01)] {
+        let row = world.get::<Children>(panel).unwrap()[row_index];
+        let children = world.get::<Children>(row).unwrap();
+        let (input, minus, plus) = (children[0], children[1], children[2]);
+        world.trigger(ValueChange {
+            source: input,
+            value: 12.0_f32,
+            is_final: true,
+        });
+        world.flush();
+        for (entity, expected) in [(plus, next), (minus, 12.0)] {
+            world.trigger(Activate { entity });
+            world.flush();
+            assert_eq!(
+                world.get::<NumberInputValue>(input),
+                Some(&NumberInputValue::F32(expected))
+            );
+        }
     }
 }
 
