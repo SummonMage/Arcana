@@ -18,7 +18,8 @@ outside the modeling workspace. Try these one at a time:
 | Use BevyCamera to set a 45 degree field of view and subtle bloom. | The view narrows. Undo restores the lens. |
 | Add a top-left BevyHud panel saying “Charge” with a 60% bar. | Text and bar remain fixed as the camera moves. |
 | Use `easing_functions` to compare seven animation curves. | The spheres reach the endpoints together but travel at different speeds. |
-| Use `sprite_sheet` to make two animated pixel-art characters. | The same frames play at variable durations, with one character mirrored. |
+| Use `sprite_sheet` with the upstream Gabe texture. | One character loops through cells 1–6 at 10 fps. |
+| Use `sprite_animation` with the same texture. | Left and right arrows replay the two one-shots independently at 10 and 20 fps. |
 | Use `keyboard_input` to control a cube. | The arrow keys move it within bounds. Space toggles visibility. |
 
 Save and reopen, then change the ring's material, undo and redo. Try deleting it and check
@@ -28,10 +29,49 @@ are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
 retrieve starter operations where available. The tool never runs example Rust code.
-The 60 starter scenes represent selected behaviors, not verified reproductions. For
+The starter scenes represent selected behaviors, not verified reproductions. For
 example, `many_lights` demonstrates the eight-light budget, not the upstream stress test.
 The player uses the shared runtime components. A packaged headless test verifies both
-independent and Cosmos bundles; check visual equivalence separately in windowed mode.
+independent and Cosmos bundles. Input monitors use real Bevy events; gamepad, touch,
+gesture and cursor behavior still require checks on the corresponding devices.
+
+Enter `/example move_sprite` or `/example ` followed by an exact queue prompt in
+Studio chat. The command refuses attachments and unsupported IDs; ordinary chat
+still goes through the configured model. The integration test builds Studio's
+chat panel, presses its launcher, commits each of the 460 local prompts through
+Bevy IME and presses Send. It checks that review appears only for supported
+prompts, presses Apply, checks native player spawning and undoes the edit.
+Unsupported prompts must leave the scene unchanged. These are in-process UI
+interactions, not rendered pointer clicks or freeform model responses.
+
+`python3 checks/bevy-examples/coverage.py --include-ignored > /tmp/coverage.jsonl`
+runs that command loop, Studio navigation and `example_*.rs` targets. It counts
+passing exact-ID tests and completed review cycles, deduplicated by catalogue ID.
+Omit `--include-ignored` to skip opt-in native checks. Use `--require-all` to fail
+on any unsupported command. Native checks need Xvfb, `xdotool`, Vulkan, X11
+libraries, FFmpeg and ALSA. Neither a starter nor a test ID proves full parity.
+Add `--upstream-showcase` to run `compare-showcase.sh` against `BEVY_ROOT`
+(default `../bevy`). It compiles the upstream behavior systems for all seven
+Games entries without their window runners or asset setup. These tests count
+toward the distinct total under `upstream_showcase_test`, not toward Studio
+apply/undo or runtime coverage. They do not satisfy `--require-all`.
+The same harness enables Bevy's optional `ghost_nodes` feature and tests
+nested layout and focus through actual UI picking (`optional_ui_test`).
+GPU tests that default to software can opt into hardware with
+`ARCANA_TEST_HARDWARE=1` and `VK_DRIVER_FILES` pointing at the hardware ICD.
+`--upstream-libraries` adds `compare-libraries.sh`: it checks delivery through
+the upstream `no_std` library, static type registration through the library
+and its binary, and ranking the upstream inventory using `bevy_fuzzy`. These
+are recorded as `upstream_library_test`, not successful Studio commands.
+The ledger maps an exact `package::target` Rust test to `package:target`
+only when that target exists in the catalogue.
+The `gamepad_viewer` starter uses editable shapes for sticks, thumb presses,
+face buttons, D-pad, shoulders, pressure triggers, select and start. The raw
+input tests include disconnect and return to rest; these are synthetic, not
+physical controller acceptance.
+Some tests use controlled substitutes: input streams in place of stdin,
+an explicit stepping executor, and registered function type data in place of Bevy's
+optional reflected-functions feature. These checks do not change the manual review queue.
 
 The headless checks exercise structured replies, not the language model or rendered pixels:
 
@@ -39,8 +79,76 @@ The headless checks exercise structured replies, not the language model or rende
 cargo test --locked -p arcana-studio --bin arcana-studio native_chat_batch
 cargo test --locked -p arcana-studio --bin arcana-studio example_starters -- --nocapture
 cargo test --locked -p arcana-player --test native_scene
+cargo test --locked -p arcana-runtime --tests
 cargo test --locked -p arcana-project native_visual_limits
 ```
+
+On Linux, with Vulkan, ImageMagick `import` and `xdotool`, use the private
+Xvfb/lavapipe or virtual KWin/rootful Xwayland harness:
+
+```sh
+bash checks/bevy-examples/compare-exports.sh software
+bash checks/bevy-examples/compare-exports.sh radeon
+bash checks/bevy-examples/compare-sprite.sh
+bash checks/bevy-examples/compare-sprite.sh --cursor
+bash checks/bevy-examples/compare-sprite.sh --flat
+bash checks/bevy-examples/compare-3d-scene.sh
+bash checks/bevy-examples/compare-camera.sh
+```
+
+The flat mesh check captures the generated scene and upstream Bevy setup
+at 1200×400. It compares the rectangle, vertex colors with and without the
+banner, overlapping alpha modes, arcs and both rows of 2D shapes. It excludes
+the upstream wireframe controls and arc bounding-box overlays.
+
+The cursor check installs the Studio starter in the actual player and reads
+native pointer masks and hotspots from private Xvfb via XFixes. It checks three
+upstream atlas cells, flipping, four crops and restoration, not physical input.
+The alignment check verifies both vector constraints on the hull, wings and
+cockpit on T press, hold and release. It does not compare smooth interpolation.
+
+The export tests launch real source, independent and Cosmos windows and compare
+every RGB byte at 0, 250 and 500 ms and after Space. Each must demonstrate changes
+in the moving sprite, rotating lit mesh and fire regions. A separate walking scene
+exercises 1,200 replay ticks, project reload and 3,600 further ticks from a source
+save loaded against each exported course. A windowed test also passes the first
+race gate, saves with F5, starts each package in a fresh process, restores with F9
+and crosses the second gate. It checks the entire save, including the route
+cursor, elapsed race time and finished status, against the source player. Run the
+window tests serially on a private display. This is not cross-platform verification.
+
+The 3D comparison runs the sibling `3d_scene` setup and the editable starter
+using its own authored `look_at_origin` camera rig. It compares the circle,
+lit cube and shadow pixel for pixel. It also compares the `parenting` scene
+at 0, 250 and 500 ms and requires visible movement between frames.
+The `parenting` starter uses `BevyMeshParent` to reference an earlier mesh by
+entity ID; the child transform is local and inherits the parent's X-axis spin.
+The orbit comparison includes the instruction text, plane and off-center cube.
+`compare-camera.sh` separately compares `camera_orbit` and `projection_zoom`
+transforms and clip matrices against upstream with simulated input in landscape
+and portrait. Zoom uses a native stand-in for the external Fox model; the
+camera checks do not establish visual parity for that scene.
+
+`ARCANA_WALK_SAVE=/path/to/slot.json` enables F5 save and F9 restore in the player.
+Use a writable file outside the installation. This restores the walker, fall
+velocity and ordered race state, not arbitrary ECS, animation or script state.
+
+The sprite check needs a sibling Bevy checkout or `BEVY_ROOT` and `BEVY_ASSETS`.
+It compares the upstream `move_sprite` program against the native sprite at nine
+frozen times, including both reversals, using the same `branding/icon.png`.
+The starter looks under the game's asset root; it does not bundle Bevy artwork.
+Without the icon, a cyan rectangle follows the same path. The script checks
+visible bounds, coverage and mean RGB along the path, not pixel identity.
+It also compares exact RGB for `sprite` and `sprite_flipping` using the same
+checkout's `branding/bevy_bird_dark.png`, and for `image_node` and
+`transparency_2d` using the icon. The clock waits for a rendered foreground
+before sampling. `rotate_to_cursor` uses the upstream ship and four synthetic
+cursor positions. The rotated edges allow at most four RGB channels per frame
+to differ by one. A missing asset must still render the moving rectangle.
+For `sprite_sheet` and `sprite_animation`, place the Bevy asset at
+`textures/rpg/chars/gabe/gabe-idle-run.png` under the asset root. The comparison
+checks 21 playfield frames per example, including loop wrap and independent
+keyboard replay. The instruction label is outside the compared region.
 
 ## Verify or refresh
 
