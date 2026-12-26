@@ -1,10 +1,15 @@
-//! CPU cluster LOD using ordinary indexed meshes, not native mesh shaders.
+//! CPU cluster LOD by default, with an opt-in Bevy meshlet renderer.
+mod native;
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{visibility::RenderLayers, RenderTarget},
     mesh::Indices,
     prelude::*,
-    render::render_resource::{Extent3d, PrimitiveTopology, TextureFormat},
+    render::{
+        render_resource::{Extent3d, PrimitiveTopology, TextureFormat},
+        renderer::RenderDevice,
+    },
     ui::FocusPolicy,
 };
 
@@ -14,7 +19,7 @@ const PATCH: usize = 16;
 const WIDTH: usize = SIDE * PATCH + 1;
 const STEPS: [usize; 3] = [2, 4, 8];
 
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 enum Demo {
     Relief,
     Palette,
@@ -30,13 +35,17 @@ struct Cluster {
 struct Orbit {
     seconds: f32,
     readout: Entity,
+    screen: Entity,
+    demo: Demo,
+    unsupported: bool,
 }
 
 #[derive(Component)]
-struct Screen;
+struct Screen(Handle<Image>);
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (setup, resize, orbit).chain());
+    app.insert_non_send(None::<native::Renderer>)
+        .add_systems(Update, (setup, resize, orbit).chain());
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -150,6 +159,15 @@ impl Topology {
     }
 }
 
+fn tile_material(i: usize) -> StandardMaterial {
+    let hue = (i * 137 % (SIDE * SIDE)) as f32 * 360. / (SIDE * SIDE) as f32;
+    StandardMaterial {
+        base_color: Color::hsl(hue, 0.72, 0.6),
+        perceptual_roughness: 0.36 + 0.02 * (i % SIDE) as f32,
+        ..default()
+    }
+}
+
 fn setup(
     roots: Query<(Entity, &Demo), Added<Demo>>,
     mut commands: Commands,
@@ -165,8 +183,8 @@ fn setup(
         let target = images.add(Image::new_target_texture(
             960, 540, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb),
         ));
-        commands.spawn((
-            Screen,
+        let screen = commands.spawn((
+            Screen(target.clone()),
             ImageNode::new(target.clone()),
             Node {
                 position_type: PositionType::Absolute,
@@ -175,7 +193,7 @@ fn setup(
                 ..default()
             },
             ChildOf(root), Pickable::IGNORE, FocusPolicy::Pass,
-        ));
+        )).id();
         let readout = commands.spawn((
             Text::new("CPU cluster LOD"),
             TextFont::from_font_size(16.),
@@ -199,7 +217,7 @@ fn setup(
                 ..default()
             },
             RenderTarget::Image(target.into()),
-            Orbit { seconds: 0., readout },
+            Orbit { seconds: 0., readout, screen, demo: *demo, unsupported: false },
             initial_eye, STAGE, ChildOf(root),
         ));
         commands.spawn((
@@ -218,14 +236,7 @@ fn setup(
             let levels = layouts.each_ref().map(|layout| {
                 meshes.add(layout.mesh(&samples, start, relief))
             });
-            let material = shared.clone().unwrap_or_else(|| {
-                let hue = (i * 137 % (SIDE * SIDE)) as f32 * 360. / (SIDE * SIDE) as f32;
-                materials.add(StandardMaterial {
-                    base_color: Color::hsl(hue, 0.72, 0.6),
-                    perceptual_roughness: 0.36 + 0.02 * (i % SIDE) as f32,
-                    ..default()
-                })
-            });
+            let material = shared.clone().unwrap_or_else(|| materials.add(tile_material(i)));
             commands.spawn((
                 Mesh3d(levels[detail(center, initial_eye.translation)].clone()),
                 MeshMaterial3d(material),
@@ -237,7 +248,7 @@ fn setup(
 }
 
 fn resize(
-    screens: Query<(&ComputedNode, &ImageNode), (With<Screen>, Changed<ComputedNode>)>,
+    screens: Query<(&ComputedNode, &Screen), Changed<ComputedNode>>,
     images: Option<ResMut<Assets<Image>>>,
 ) {
     let Some(mut images) = images else { return };
@@ -246,7 +257,7 @@ fn resize(
         if size.min_element() < 2 {
             continue;
         }
-        if let Some(mut image) = images.get_mut(&screen.image) {
+        if let Some(mut image) = images.get_mut(&screen.0) {
             if image.size() != size {
                 image.resize(Extent3d {
                     width: size.x,
@@ -272,14 +283,51 @@ fn detail(center: Vec3, eye: Vec3) -> usize {
 
 fn orbit(
     time: Option<Res<Time>>,
-    mut cameras: Query<(&ChildOf, &mut Orbit, &mut Transform)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    device: Option<Res<RenderDevice>>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    mut renderer: NonSendMut<Option<native::Renderer>>,
+    mut cameras: Query<(&ChildOf, &mut Orbit, &mut Transform, &mut Camera)>,
+    mut screens: Query<(&Screen, &mut ImageNode)>,
     mut clusters: Query<(&ChildOf, &Cluster, &mut Mesh3d)>,
     mut labels: Query<&mut Text>,
 ) {
+    let renderer = &mut *renderer;
+    if renderer.as_ref().is_some_and(|r| !screens.contains(r.screen)) {
+        *renderer = None;
+    }
     let Some(time) = time else { return };
-    for (root, mut orbit, mut camera) in &mut cameras {
+    let toggle = keys.is_some_and(|k| k.just_pressed(KeyCode::KeyT))
+        && !blocked.is_some_and(|b| b.0);
+    for (root, mut orbit, mut camera, mut cpu) in &mut cameras {
         orbit.seconds += time.delta_secs();
         *camera = eye(orbit.seconds);
+        if let (Ok((screen, mut node)), Some(images)) =
+            (screens.get_mut(orbit.screen), images.as_deref_mut())
+        {
+            if toggle && renderer.is_none() {
+                *renderer = native::Renderer::start(orbit.screen, orbit.demo, device.as_deref(), images);
+                orbit.unsupported = renderer.is_none();
+            } else if toggle && renderer.as_ref().is_some_and(|r| r.screen == orbit.screen) {
+                *renderer = None;
+            }
+            if let Some(active) = renderer.as_mut().filter(|r| r.screen == orbit.screen) {
+                if active.draw(*camera, images, &mut node) {
+                    cpu.is_active = false;
+                    if let Ok(mut label) = labels.get_mut(orbit.readout) {
+                        label.0 = "Native Bevy meshlets    GPU cluster LOD    T: CPU".into();
+                    }
+                    continue;
+                }
+                *renderer = None;
+                orbit.unsupported = true;
+            }
+            if !cpu.is_active {
+                cpu.is_active = true;
+                node.image = screen.0.clone();
+            }
+        }
         let mut counts = [0; 3];
         for (owner, cluster, mut mesh) in &mut clusters {
             if owner.parent() != root.parent() {
@@ -295,6 +343,11 @@ fn orbit(
         if let Ok(mut label) = labels.get_mut(orbit.readout) {
             let [fine, medium, coarse] = counts;
             label.0 = format!("CPU cluster LOD    Fine {fine}    Medium {medium}    Coarse {coarse}");
+            if orbit.unsupported {
+                label.0.push_str("    Native meshlets unavailable");
+            } else {
+                label.0.push_str("    T: native");
+            }
         }
     }
 }
@@ -356,6 +409,7 @@ mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.init_resource::<Assets<StandardMaterial>>();
             world.init_resource::<Time>();
+            world.insert_non_send(None::<native::Renderer>);
             let root = world.spawn_empty().id();
             assert!(spawn(id, root, &mut world.commands()));
             world.flush();
