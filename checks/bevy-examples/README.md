@@ -17,17 +17,28 @@ outside the modeling workspace. Try these one at a time:
 | Create a warm BevyLight point light two units above the ring. | The material responds to the light. The lamp has no cube. |
 | Use BevyCamera to set a 45 degree field of view and subtle bloom. | The view narrows. Undo restores the lens. |
 | Add a top-left BevyHud panel saying “Charge” with a 60% bar. | Text and bar remain fixed as the camera moves. |
+| Use `easing_functions` to compare seven animation curves. | The spheres reach the endpoints together but travel at different speeds. |
+| Use `sprite_sheet` to make two animated pixel-art characters. | The same frames play at variable durations, with one character mirrored. |
+| Use `keyboard_input` to control a cube. | The arrow keys move it within bounds. Space toggles visibility. |
 
 Save and reopen, then change the ring's material, undo and redo. Try deleting it and check
 that Studio requests review before removal. The automatic path is for validated, native-only
 creations and updates; pose locks and revision checks still apply. Camera and HUD settings
-are scene-wide, with one of each per scene. Lights are capped at eight. These previews do
-not establish support in an exported game.
+are scene-wide, with one of each per scene. Lights are capped at eight.
+
+Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
+retrieve starter operations where available. The tool never runs example Rust code.
+The 59 starter scenes represent selected behaviors, not verified reproductions. For
+example, `many_lights` demonstrates the eight-light budget, not the upstream stress test.
+The player uses the shared runtime components. A packaged headless test verifies both
+independent and Cosmos bundles; check visual equivalence separately in windowed mode.
 
 The headless checks exercise structured replies, not the language model or rendered pixels:
 
 ```sh
 cargo test --locked -p arcana-studio --bin arcana-studio native_chat_batch
+cargo test --locked -p arcana-studio --bin arcana-studio example_starters -- --nocapture
+cargo test --locked -p arcana-player --test native_scene
 cargo test --locked -p arcana-project native_visual_limits
 ```
 

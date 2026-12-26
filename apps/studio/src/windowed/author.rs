@@ -1563,12 +1563,14 @@ mod tests {
             let draft = visual_draft(&session, operations);
             assert!(live_visual_edit(&draft, &session), "{id}");
             super::super::apply_pending(&mut editor, &mut session, draft, false).unwrap();
-            assert!(!session.scene().unwrap().entities.is_empty(), "{id}");
+            let scene = session.scene().unwrap();
+            assert!(!scene.entities.is_empty(), "{id}");
+            bevy_examples::verify_player_scene(id, scene);
             session.undo().unwrap();
             assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             count += 1;
         }
-        assert!(count >= 32, "only {count} executable examples");
+        assert!(count >= 59, "only {count} executable examples");
         eprintln!("Applied and undid {count} native example starters");
     }
 

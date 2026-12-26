@@ -228,6 +228,91 @@ pub(super) fn starter(id: &str) -> Option<Value> {
     Some(Value::Array(operations))
 }
 
+/// Run the same loaders and materialization systems as the windowed player,
+/// without relying on a display server or inferring parity from JSON alone.
+#[cfg(test)]
+pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
+    use arcana_runtime::{bevy_controls, bevy_gizmo, bevy_mesh, bevy_motion, bevy_sprite};
+    use bevy::prelude::*;
+    let mut app = App::new();
+    app.init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Assets<GizmoAsset>>()
+        .init_resource::<Time>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_plugins(bevy_gizmo::BevyGizmoPlugin)
+        .add_systems(PreUpdate, bevy_mesh::materialize)
+        .add_systems(
+            Update,
+            (bevy_motion::animate, bevy_controls::update).chain(),
+        );
+    let stats = arcana_runtime::scene::spawn_scene(app.world_mut(), scene);
+    assert_eq!(
+        stats.skipped_components, 0,
+        "{id}: {:?}",
+        stats.skipped_kinds
+    );
+    assert_eq!(stats.entities_spawned, scene.entities.len());
+    let camera = app.world_mut().spawn(Camera3d::default()).id();
+    let count = |kind: &str| {
+        scene
+            .entities
+            .iter()
+            .flat_map(|e| &e.components)
+            .filter(|c| c.kind == kind)
+            .count()
+    };
+    let root = bevy_sprite::spawn(&mut app.world_mut().commands(), camera, scene);
+    assert_eq!(root.is_some(), count("BevySprite") > 0, "{id}");
+    for _ in 0..2 {
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world
+                .query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>()
+                .iter(world)
+                .count(),
+            count("BevyMesh"),
+            "{id}"
+        );
+        assert_eq!(
+            world
+                .query::<&bevy_controls::BevyControls>()
+                .iter(world)
+                .count(),
+            count("BevyControls"),
+            "{id}"
+        );
+        assert_eq!(
+            world
+                .query::<&bevy_motion::BevyMotion>()
+                .iter(world)
+                .count(),
+            count("BevyMotion"),
+            "{id}"
+        );
+        let lights = world
+            .query_filtered::<Entity, Or<(
+                With<PointLight>,
+                With<SpotLight>,
+                With<DirectionalLight>,
+                With<RectLight>,
+            )>>()
+            .iter(world)
+            .count();
+        assert_eq!(lights, count("BevyLight"), "{id}");
+        assert_eq!(
+            world
+                .query::<(&bevy_gizmo::BevyGizmo, &Gizmo)>()
+                .iter(world)
+                .count(),
+            count("BevyGizmo"),
+            "{id}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
