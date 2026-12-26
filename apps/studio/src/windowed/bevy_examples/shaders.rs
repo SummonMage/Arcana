@@ -17,7 +17,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "storage_buffer" => "Shader buffer · animated color table",
         "gpu_component_array_buffer" => "GPU component array · per-entity colors",
         "custom_vertex_attribute" => "Custom vertex attribute · interpolated corner colors",
-        "render_depth_to_texture" => "Render to texture · depth monitor",
+        "render_depth_to_texture" => "Depth texture · WASD to orbit the secondary camera",
         _ => return None,
     };
     Some(super::lab(id, caption))

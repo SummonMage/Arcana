@@ -25,6 +25,7 @@ use bevy::{
     },
 };
 
+mod depth;
 mod programs;
 
 const LAYER: usize = 27;
@@ -320,9 +321,6 @@ struct Flow(Handle<ShaderBuffer>);
 struct ShaderView;
 
 #[derive(Component)]
-struct CyclePrepass;
-
-#[derive(Component)]
 struct Dissolve {
     hiding: bool,
 }
@@ -331,7 +329,7 @@ fn shader_controls(
     time: Res<Time>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
-    views: Query<&MeshMaterial3d<Monitor>, With<CyclePrepass>>,
+    views: Query<&MeshMaterial3d<Monitor>>,
     mut monitors: ResMut<Assets<Monitor>>,
     mut sprites: Query<(&SpriteMaterial<Scanlines>, &mut Dissolve)>,
     mut filters: ResMut<Assets<Scanlines>>,
@@ -408,6 +406,7 @@ pub(super) fn plugin(app: &mut App) {
             Shader::from_wesl(source, format!("arcana_lab/inline_{index}.wesl")),
         ).expect("static shader UUID");
     }
+    depth::install(app);
     app.add_plugins((
         MaterialPlugin::<Surface>::default(),
         MaterialPlugin::<Corners>::default(),
@@ -511,16 +510,19 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         if matches!(demo, Demo::Constants | Demo::Cloth | Demo::IndexedCloth | Demo::Sprite) {
             camera.insert(Camera2d);
             flat(world, root, demo);
+        } else if demo == Demo::Depth {
+            camera.insert((
+                Camera3d::default(),
+                Transform::from_xyz(5., 2., 30.).looking_at(Vec3::new(5., 2., 0.), Vec3::Y),
+            ));
+            depth::spawn(world, root);
         } else {
             camera.insert((
                 Camera3d::default(),
                 Transform::from_xyz(0., 0., 8.).looking_at(Vec3::ZERO, Vec3::Y),
             ));
-            if matches!(demo, Demo::Prepass | Demo::Depth) {
-                camera.insert((DepthPrepass, NormalPrepass));
-            }
             if demo == Demo::Prepass {
-                camera.insert(MotionVectorPrepass);
+                camera.insert((DepthPrepass, NormalPrepass, MotionVectorPrepass));
             }
             spatial(world, root, demo);
         }
@@ -705,7 +707,7 @@ fn spatial(world: &mut World, root: Entity, demo: Demo) {
                 }
             }
         }
-        Demo::Toon | Demo::IndexedToon | Demo::Prepass | Demo::Depth => {
+        Demo::Toon | Demo::IndexedToon | Demo::Prepass => {
             world.spawn((
                 DirectionalLight { illuminance: 12_000., ..default() },
                 Transform::from_xyz(4., 6., 5.).looking_at(Vec3::ZERO, Vec3::Y),
@@ -739,13 +741,10 @@ fn spatial(world: &mut World, root: Entity, demo: Demo) {
                     }
                 }
             }
-            if matches!(demo, Demo::Prepass | Demo::Depth) {
+            if demo == Demo::Prepass {
                 let quad = add(world, Mesh::from(Rectangle::new(3., 2.)));
-                let material = add(world, Monitor { view: u32::from(demo == Demo::Depth) });
-                let id = object(world, root, &quad, material, Transform::from_xyz(0., 0., 7.));
-                if demo == Demo::Prepass {
-                    world.entity_mut(id).insert(CyclePrepass);
-                }
+                let material = add(world, Monitor { view: 0 });
+                object(world, root, &quad, material, Transform::from_xyz(0., 0., 7.));
             }
         }
         _ => {
@@ -805,24 +804,19 @@ mod tests {
     }
 
     #[test]
-    fn space_cycles_prepass_without_changing_depth_monitor() {
+    fn space_cycles_prepass_once_per_press() {
         let mut app = app();
         let world = app.world_mut();
         let root = world.spawn_empty().id();
         spatial(world, root, Demo::Prepass);
-        spatial(world, root, Demo::Depth);
-        let mut views = world.query::<(&MeshMaterial3d<Monitor>, Has<CyclePrepass>)>();
-        let mut view = |world: &World, interactive| {
-            let (handle, _) = views.iter(world).find(|(_, cycle)| *cycle == interactive).unwrap();
-            world.resource::<Assets<Monitor>>().get(&handle.0).unwrap().view
-        };
+        let handle = world.query::<&MeshMaterial3d<Monitor>>().single(world).unwrap().0.clone();
+        let view = |world: &World| world.resource::<Assets<Monitor>>().get(&handle).unwrap().view;
         space(&mut app, true);
-        assert_eq!(view(app.world(), true), 0);
+        assert_eq!(view(app.world()), 0);
         for expected in [1, 2, 3, 4, 1] {
             space(&mut app, false);
             app.update(); // Holding Space must not advance the view again.
-            assert_eq!(view(app.world(), true), expected);
-            assert_eq!(view(app.world(), false), 1);
+            assert_eq!(view(app.world()), expected);
         }
     }
 

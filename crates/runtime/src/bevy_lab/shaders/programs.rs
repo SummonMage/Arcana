@@ -11,7 +11,9 @@ pub(super) const TOON: usize = 8;
 pub(super) const INDEXED_3D: usize = 9;
 pub(super) const INDEXED_2D: usize = 10;
 
-pub(super) fn sources() -> [String; 11] {
+pub(super) const DEPTH_TEXTURE: usize = 11;
+
+pub(super) fn sources() -> [String; 12] {
     [
         ENAMEL.into(),
         GRADIENT.into(),
@@ -24,8 +26,21 @@ pub(super) fn sources() -> [String; 11] {
         QUANTIZE.into(),
         indexed(false),
         indexed(true),
+        SHOW_DEPTH.into(),
     ]
 }
+
+const SHOW_DEPTH: &str = r#"
+import bevy_pbr::render::forward_io::VertexOutput;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var depth_image: texture_depth_2d;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var depth_sampler: sampler_comparison;
+
+@fragment
+fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(input.uv * vec2<f32>(textureDimensions(depth_image)));
+    return vec4<f32>(vec3<f32>(textureLoad(depth_image, pixel, 0)), 1.0);
+}
+"#;
 
 const ENAMEL: &str = r#"
 import bevy_pbr::render::{
