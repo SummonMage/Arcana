@@ -86,6 +86,9 @@ pub fn plugin(app: &mut App) {
     postfx::plugin(app);
     raytrace::plugin(app);
     recovery::plugin(app);
+    ecs_a::plugin(app);
+    ecs_b::plugin(app);
+    tasks::plugin(app);
     assets::alter::plugin(app);
     assets::reload::plugin(app);
     assets::saving::plugin(app);
@@ -135,6 +138,9 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || postfx::spawn(id, root, commands)
         || raytrace::spawn(id, root, commands)
         || recovery::spawn(id, root, commands)
+        || ecs_a::spawn(id, root, commands)
+        || ecs_b::spawn(id, root, commands)
+        || tasks::spawn(id, root, commands)
         || assets::alter::spawn(id, root, commands)
         || assets::reload::spawn(id, root, commands)
         || assets::saving::spawn(id, root, commands)

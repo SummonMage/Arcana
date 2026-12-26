@@ -1,3 +1,4 @@
+use crate::bevy_controls::{self, ControlsBlocked};
 use bevy::{
     ecs::{
         schedule::SingleThreadedExecutor,
@@ -17,7 +18,6 @@ pub(super) fn run(id: &str) -> Option<String> {
     Some(match id {
         "relationships" => relationships(),
         "removal_detection" => removal_detection(),
-        "run_conditions" => run_conditions(),
         "fallible_params" => fallible_params(),
         "error_handling" => error_handling(),
         "startup_system" => startup_system(),
@@ -93,27 +93,67 @@ fn removal_detection() -> String {
     )
 }
 
-fn run_conditions() -> String {
-    let mut world = World::new();
-    world.init_resource::<Count>();
-    world.init_resource::<ButtonInput<KeyCode>>();
-    let mut schedule = local_schedule();
-    schedule.add_systems(
-        (|mut shots: ResMut<Count>| shots.0 += 1).run_if(input_just_pressed(KeyCode::Space)),
+#[derive(Component)]
+struct InputCounter {
+    delay: Timer,
+    inputs: u32,
+}
+
+pub(super) fn plugin(app: &mut App) {
+    let pressed = input_just_pressed(KeyCode::Space)
+        .or_else(input_just_pressed(KeyCode::Enter))
+        .or_else(|mouse: Option<Res<ButtonInput<MouseButton>>>| {
+            mouse.is_some_and(|m| m.any_just_pressed([MouseButton::Left, MouseButton::Right]))
+        })
+        .or_else(|touches: Option<Res<Touches>>| touches.is_some_and(|t| t.any_just_pressed()));
+    app.add_systems(
+        Update,
+        (
+            tick_delay,
+            count_inputs.run_if(input_ready.and_then(pressed)),
+        )
+            .chain()
+            .after(bevy_controls::update)
+            .run_if(any_with_component::<InputCounter>),
     );
-    let totals = [false, true, true, false, true].map(|down| {
-        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-        keys.clear();
-        if down {
-            keys.press(KeyCode::Space);
-        } else {
-            keys.release(KeyCode::Space);
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    if id != "run_conditions" {
+        return false;
+    }
+    commands.spawn((
+        super::ecs_a::ecs_panel(root, "Waiting two seconds…\nInputs: 0"),
+        InputCounter {
+            delay: Timer::from_seconds(2.0, TimerMode::Once),
+            inputs: 0,
+        },
+    ));
+    true
+}
+
+fn tick_delay(time: Res<Time>, mut panels: Query<(&mut InputCounter, &mut Text)>) {
+    for (mut counter, mut text) in &mut panels {
+        if !counter.delay.is_finished() && counter.delay.tick(time.delta()).just_finished() {
+            text.0 = "Ready\nInputs: 0".into();
+            info!("Two seconds elapsed. Accepting inputs.");
         }
-        schedule.run(&mut world);
-        world.resource::<Count>().0
-    });
-    assert_eq!(totals, [0, 1, 1, 1, 2]);
-    format!("Up / press / hold / up / press → shots {totals:?}")
+    }
+}
+
+fn input_ready(blocked: Option<Res<ControlsBlocked>>, counters: Query<&InputCounter>) -> bool {
+    !blocked.is_some_and(|blocked| blocked.0)
+        && counters.iter().any(|counter| counter.delay.is_finished())
+}
+
+fn count_inputs(mut panels: Query<(&mut InputCounter, &mut Text)>) {
+    for (mut counter, mut text) in &mut panels {
+        if counter.delay.is_finished() {
+            counter.inputs += 1;
+            info!("Input counter: {}", counter.inputs);
+            text.0 = format!("Ready\nInputs: {}", counter.inputs);
+        }
+    }
 }
 
 fn fallible_params() -> String {
@@ -401,4 +441,67 @@ fn contiguous_query() -> String {
     let total: u32 = world.query::<&Signal>().iter(&world).map(|s| s.0).sum();
     assert_eq!((slices, total), (2, 34));
     format!("{slices} contiguous batches; amplified signal total: {total}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(app: &mut App, key: Option<KeyCode>) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        if let Some(key) = key {
+            keys.release(key);
+            keys.press(key);
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs(1));
+        app.update();
+    }
+
+    #[test]
+    fn gate_and_input_edges_are_scoped_to_the_panel() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>();
+        plugin(&mut app);
+        let world = app.world_mut();
+        let root = world.spawn(Node::default()).id();
+        assert!(spawn("run_conditions", root, &mut world.commands()));
+        world.flush();
+        let panel = world.get::<Children>(root).unwrap()[0];
+        let inputs = |app: &App| app.world().get::<InputCounter>(panel).unwrap().inputs;
+        frame(&mut app, Some(KeyCode::Space));
+        assert_eq!(inputs(&app), 0);
+        frame(&mut app, None); // Holding Space through the gate is not a new press.
+        assert_eq!(inputs(&app), 0);
+        frame(&mut app, Some(KeyCode::Space));
+        frame(&mut app, None);
+        assert_eq!(inputs(&app), 1);
+
+        app.insert_resource(ControlsBlocked(true));
+        frame(&mut app, Some(KeyCode::Enter));
+        app.insert_resource(ControlsBlocked(false));
+        frame(&mut app, None);
+        assert_eq!(inputs(&app), 1);
+        frame(&mut app, Some(KeyCode::Enter));
+        assert_eq!(inputs(&app), 2);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        frame(&mut app, None);
+        assert_eq!(inputs(&app), 3);
+
+        let world = app.world_mut();
+        world.despawn(root);
+        assert!(world.get::<InputCounter>(panel).is_none());
+        let root = world.spawn(Node::default()).id();
+        assert!(spawn("run_conditions", root, &mut world.commands()));
+        world.flush();
+        let panel = world.get::<Children>(root).unwrap()[0];
+        frame(&mut app, Some(KeyCode::Space));
+        assert_eq!(app.world().get::<InputCounter>(panel).unwrap().inputs, 0);
+    }
 }

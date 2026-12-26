@@ -2,7 +2,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
         "relationships" => "Retarget a drone and inspect both reverse links",
         "removal_detection" => "Detect a removed component without despawning its owner",
-        "run_conditions" => "Gate a system on a simulated Space key press",
+        "run_conditions" => "Wait two seconds, then press Space or Enter, click or tap.",
         "fallible_params" => "Run Single with zero, one and two matches",
         "error_handling" => "Catch a failed system, repair its input and retry",
         "startup_system" => "Compare Startup and Update across three frames",

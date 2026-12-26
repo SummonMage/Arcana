@@ -15,7 +15,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "hierarchy" => "A child follows a moving parent and despawns with it.",
         "immutable_components" => "Replacing an immutable position updates a spatial index.",
         "iter_combinations" => "Each pair of bodies exchanges equal and opposite impulses once.",
-        "one_shot_systems" => "Scripted A and B presses run registered systems only on key-down.",
+        "one_shot_systems" => "Press A or B to run its registered system once per press.",
         "parallel_query" => "Move a batch of transforms in parallel and check every displacement.",
         _ => return None,
     };

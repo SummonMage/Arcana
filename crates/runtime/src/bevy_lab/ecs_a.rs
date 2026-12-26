@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::bevy_controls::{self, ControlsBlocked};
 use bevy::{
     app::{MainScheduleOrder, SubApp},
     ecs::{
@@ -34,7 +35,6 @@ pub(super) fn run(id: &str) -> Option<String> {
         "hierarchy" => hierarchy(&mut world),
         "immutable_components" => immutable(&mut world),
         "iter_combinations" => combinations(&mut world),
-        "one_shot_systems" => one_shots(&mut world),
         "parallel_query" => parallel(&mut world),
         _ => return None,
     })
@@ -480,23 +480,79 @@ fn combinations(world: &mut World) -> String {
     )
 }
 
-fn one_shots(world: &mut World) -> String {
-    world.init_resource::<Trace>();
-    let jump = world.register_system(|mut log: ResMut<Trace>| log.0.push("jump"));
-    let dash = world.register_system(|mut log: ResMut<Trace>| log.0.push("dash"));
-    let mut keys = ButtonInput::default();
-    for key in [KeyCode::KeyA, KeyCode::KeyA, KeyCode::KeyB] {
-        keys.clear();
-        keys.press(key);
-        for (trigger, action) in [(KeyCode::KeyA, jump), (KeyCode::KeyB, dash)] {
-            if keys.just_pressed(trigger) {
-                world.run_system(action).unwrap();
+#[derive(Component)]
+struct Callback(KeyCode, SystemId);
+
+pub(super) fn ecs_panel(root: Entity, body: &str) -> impl Bundle {
+    (
+        ChildOf(root),
+        Transform::default(),
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(24),
+            left: percent(6),
+            width: percent(88),
+            padding: UiRect::all(px(16)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.025, 0.045, 0.075, 0.94)),
+        Text::new(body),
+        TextFont::from_font_size(19.),
+    )
+}
+
+pub(super) fn plugin(app: &mut App) {
+    app.add_systems(
+        Update,
+        trigger_callbacks
+            .after(bevy_controls::update)
+            .run_if(any_with_component::<Callback>),
+    );
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    if id != "one_shot_systems" {
+        return false;
+    }
+    let panel = commands.spawn(ecs_panel(root, "Last triggered: —")).id();
+    let callback = move |label: char, source: &'static str| {
+        move |mut texts: Query<&mut Text>, mut calls: Local<u32>| {
+            *calls += 1;
+            info!("{label}: One shot system registered with {source} was triggered");
+            if let Ok(mut text) = texts.get_mut(panel) {
+                text.0 = format!("Last triggered: {label}\nSystem {label} calls: {}", *calls);
             }
         }
+    };
+    // Parent the registrations themselves so their local state leaves with the lab.
+    let a = commands.register_system(callback('A', "Commands"));
+    commands
+        .entity(a.entity())
+        .insert((ChildOf(root), Callback(KeyCode::KeyA, a)));
+    commands.queue(move |world: &mut World| {
+        let b = world.register_system(callback('B', "World"));
+        world
+            .entity_mut(b.entity())
+            .insert((ChildOf(root), Callback(KeyCode::KeyB, b)));
+    });
+    true
+}
+
+fn trigger_callbacks(
+    keys: Res<ButtonInput<KeyCode>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    callbacks: Query<&Callback>,
+    mut commands: Commands,
+) {
+    if blocked.is_some_and(|blocked| blocked.0) {
+        return;
     }
-    let events = &world.resource::<Trace>().0;
-    assert_eq!(events, &["jump", "dash"]);
-    format!("A, held A, B: {}", events.join(" → "))
+    for callback in &callbacks {
+        if keys.just_pressed(callback.0) {
+            commands.run_system(callback.1);
+        }
+    }
 }
 
 fn parallel(world: &mut World) -> String {
@@ -518,4 +574,64 @@ fn parallel(world: &mut World) -> String {
         .count();
     assert_eq!(moved, 128);
     format!("{moved} transforms moved +2 on Y in 0.5 s (batch size 16)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_key_runs_only_its_registered_system_on_the_edge() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        plugin(&mut app);
+        let world = app.world_mut();
+        let root = world.spawn(Node::default()).id();
+        assert!(spawn("one_shot_systems", root, &mut world.commands()));
+        world.flush();
+        let panel = world
+            .query_filtered::<Entity, With<Text>>()
+            .single(world)
+            .unwrap();
+        let systems: HashMap<_, _> = world
+            .query::<&Callback>()
+            .iter(world)
+            .map(|callback| (callback.0, callback.1))
+            .collect();
+        let a = systems[&KeyCode::KeyA];
+        let b = systems[&KeyCode::KeyB];
+        assert_ne!(a, b);
+        let text = |app: &App| app.world().get::<Text>(panel).unwrap().0.clone();
+
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert_eq!(text(&app), "Last triggered: A\nSystem A calls: 1");
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        // Direct invocation observes the same Local as the callback used by the key.
+        app.world_mut().run_system(a).unwrap();
+        assert_eq!(text(&app), "Last triggered: A\nSystem A calls: 2");
+
+        app.insert_resource(ControlsBlocked(true));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyB);
+        app.update();
+        assert_eq!(text(&app), "Last triggered: A\nSystem A calls: 2");
+        app.insert_resource(ControlsBlocked(false));
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.release(KeyCode::KeyB);
+        keys.press(KeyCode::KeyB);
+        app.update();
+        assert_eq!(text(&app), "Last triggered: B\nSystem B calls: 1");
+
+        app.world_mut().despawn(root);
+        assert!(app.world_mut().run_system(a).is_err());
+        assert!(app.world_mut().run_system(b).is_err());
+    }
 }

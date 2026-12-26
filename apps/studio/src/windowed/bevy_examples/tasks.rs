@@ -4,7 +4,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "sub_states" => "Pause a game and watch its substate disappear on return to the menu.",
         "computed_states" => "Track InGame as Bevy derives it from the active screen.",
         "custom_transitions" => "Compare OnEnter with a schedule that also runs on reentry.",
-        "log_diagnostics" => "Log frame diagnostics using a simulated clock, not the host FPS.",
+        "log_diagnostics" => "Watch measured frame time and FPS update in the log every second.",
         "custom_diagnostic" => "Record system iterations and inspect their average.",
         "enabling_disabling_diagnostic" => "Toggle FPS recording and compare sample counts.",
         "async_compute" => "Apply a transform computed by a task through a CommandQueue.",

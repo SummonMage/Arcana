@@ -1,4 +1,4 @@
-//! Finite state, diagnostic and task examples, isolated from the host world's schedules.
+//! Live frame diagnostics and isolated state, diagnostic and task examples.
 use bevy::{
     diagnostic::{
         Diagnostic, DiagnosticPath, Diagnostics, DiagnosticsStore, FrameCountPlugin,
@@ -14,14 +14,84 @@ use bevy::{
 };
 use std::{sync::mpsc, thread, time::Duration};
 
+#[derive(Component)]
+struct FrameLog(Timer);
+
+pub(super) fn plugin(app: &mut App) {
+    // Use Bevy's sampler, but only while the lab is open. A global log plugin
+    // would keep logging the host's diagnostics after the scene is closed.
+    if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
+        app.register_diagnostic(
+            Diagnostic::new(FrameTimeDiagnosticsPlugin::FRAME_TIME).with_suffix("ms"),
+        )
+        .register_diagnostic(Diagnostic::new(FrameTimeDiagnosticsPlugin::FPS))
+        .add_systems(
+            Update,
+            FrameTimeDiagnosticsPlugin::diagnostic_system.run_if(any_with_component::<FrameLog>),
+        );
+    }
+    app.add_systems(
+        PostUpdate,
+        log_frames.run_if(any_with_component::<FrameLog>),
+    );
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    if id != "log_diagnostics" {
+        return false;
+    }
+    commands.spawn((
+        ChildOf(root),
+        FrameLog(Timer::new(
+            LogDiagnosticsPlugin::default().wait_duration,
+            TimerMode::Repeating,
+        )),
+        Text::new("Waiting for frame measurements…"),
+        TextFont::from_font_size(19.),
+        Node {
+            position_type: PositionType::Absolute,
+            left: percent(6),
+            top: percent(24),
+            width: percent(88),
+            padding: UiRect::all(px(16)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.025, 0.045, 0.075, 0.94)),
+        Pickable::IGNORE,
+    ));
+    true
+}
+
+fn log_frames(
+    time: Res<Time<Real>>,
+    store: Res<DiagnosticsStore>,
+    mut logs: Query<(&mut FrameLog, &mut Text)>,
+) {
+    if time.delta().is_zero() {
+        return;
+    }
+    for (mut log, mut text) in &mut logs {
+        if !log.0.tick(time.delta()).just_finished() {
+            continue;
+        }
+        let (Some(ms), Some(fps)) = (
+            store.get_measurement(&FrameTimeDiagnosticsPlugin::FRAME_TIME),
+            store.get_measurement(&FrameTimeDiagnosticsPlugin::FPS),
+        ) else {
+            continue;
+        };
+        text.0 = format!("Frame time: {:.2} ms   FPS: {:.2}", ms.value, fps.value);
+        info!(target: "bevy_diagnostic", "{}", text.0);
+    }
+}
+
 pub(super) fn run(id: &str) -> Option<String> {
     Some(match id {
         "states" => states(),
         "sub_states" => sub_states(),
         "computed_states" => computed_states(),
         "custom_transitions" => custom_transitions(),
-        "log_diagnostics" => frame_diagnostics(false),
-        "enabling_disabling_diagnostic" => frame_diagnostics(true),
+        "enabling_disabling_diagnostic" => toggle_diagnostics(),
         "custom_diagnostic" => custom_diagnostic(),
         "async_compute" => async_compute(),
         "async_channel_pattern" => async_channel(),
@@ -188,26 +258,18 @@ fn custom_diagnostic() -> String {
     )
 }
 
-fn frame_diagnostics(toggle: bool) -> String {
+fn toggle_diagnostics() -> String {
     // A controlled input clock, not a measurement of the editor's frame rate.
     let step = Duration::from_millis(20);
     let mut app = App::new();
     app.init_resource::<Time<Real>>()
         .add_plugins((FrameCountPlugin, FrameTimeDiagnosticsPlugin::default()));
-    if !toggle {
-        app.add_plugins(LogDiagnosticsPlugin {
-            wait_duration: step,
-            ..default()
-        });
-    }
     local_schedules(&mut app);
     let mut samples = Vec::new();
     for enabled in [true, false, true] {
-        if toggle {
-            let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
-            for diagnostic in store.iter_mut() {
-                diagnostic.is_enabled = enabled;
-            }
+        let mut store = app.world_mut().resource_mut::<DiagnosticsStore>();
+        for diagnostic in store.iter_mut() {
+            diagnostic.is_enabled = enabled;
         }
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -217,16 +279,7 @@ fn frame_diagnostics(toggle: bool) -> String {
         let fps = store.get(&FrameTimeDiagnosticsPlugin::FPS).unwrap();
         samples.push(fps.values().count());
     }
-    if toggle {
-        return format!("FPS samples (on/off/on): {samples:?}");
-    }
-    let store = app.world().resource::<DiagnosticsStore>();
-    let latest = |path| store.get(path).and_then(Diagnostic::value).unwrap();
-    format!(
-        "Simulated clock: {} ms/frame, {} FPS",
-        latest(&FrameTimeDiagnosticsPlugin::FRAME_TIME),
-        latest(&FrameTimeDiagnosticsPlugin::FPS)
-    )
+    format!("FPS samples (on/off/on): {samples:?}")
 }
 
 fn async_compute() -> String {
@@ -341,10 +394,67 @@ mod tests {
     #[test]
     fn diagnostics_record_only_while_enabled() {
         assert!(custom_diagnostic().contains("[1.0, 2.0, 3.0]"));
-        assert!(frame_diagnostics(true).ends_with("[1, 1, 2]"));
+        assert!(toggle_diagnostics().ends_with("[1, 1, 2]"));
+    }
+
+    #[test]
+    fn log_diagnostics_tracks_live_frames_only_while_open() {
+        use bevy::log::{
+            tracing::{field::Field, Event, Subscriber},
+            tracing_subscriber::{layer::Context, prelude::*, registry, Layer},
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<String>>>);
+
+        impl<S: Subscriber> Layer<S> for Lines {
+            fn on_event(&self, event: &Event, _: Context<S>) {
+                if event.metadata().target() == "bevy_diagnostic" {
+                    event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "message" {
+                            self.0.lock().unwrap().push(format!("{value:?}"));
+                        }
+                    });
+                }
+            }
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .add_plugins(FrameCountPlugin);
+        plugin(&mut app);
+        local_schedules(&mut app);
+        let lines = Lines::default();
+        let _guard = registry().with(lines.clone()).set_default();
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        assert!(spawn("log_diagnostics", root, &mut world.commands()));
+        world.flush();
+        let tick = |app: &mut App, ms| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(ms));
+            app.update();
+        };
+        tick(&mut app, 0);
+        tick(&mut app, 980);
+        tick(&mut app, 0);
+        assert!(lines.0.lock().unwrap().is_empty());
+        tick(&mut app, 20);
+        assert_eq!(lines.0.lock().unwrap().len(), 1);
+        tick(&mut app, 0);
+        tick(&mut app, 990);
+        assert_eq!(lines.0.lock().unwrap().len(), 1);
+        tick(&mut app, 10);
+        app.world_mut().despawn(root);
+        tick(&mut app, 1000);
         assert_eq!(
-            frame_diagnostics(false),
-            "Simulated clock: 20 ms/frame, 50 FPS"
+            *lines.0.lock().unwrap(),
+            [
+                "Frame time: 20.00 ms   FPS: 50.00",
+                "Frame time: 10.00 ms   FPS: 100.00",
+            ]
         );
     }
 
