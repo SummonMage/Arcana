@@ -2,25 +2,25 @@ use serde_json::{json, Value};
 
 pub(super) fn starter(id: &str) -> Option<Value> {
     let caption = match id {
-        "atmospheric_fog" => "Atmospheric distance fog • compare the near and distant columns.",
-        "atmosphere" => "Earth scattering medium and a directional sun • look up at the sky.",
-        "fog" => "Linear distance fog • the columns fade into blue with depth.",
-        "auto_exposure" => "Automatic exposure responds to a pulsing point light.",
-        "contact_shadows" => "Screen-space contact shadows • this sun uses no shadow map.",
-        "ssao" => "Screen-space ambient occlusion • inspect the bases of the columns.",
+        "atmospheric_fog" => "Space toggles the haze; S toggles sunlight scattered through it.",
+        "atmosphere" => "Enter pauses the sun. 1/2 change sky rendering. Up/Down adjust exposure.",
+        "fog" => "1–3 change falloff. A/S adjust start or density, Z/X adjust the end.",
+        "auto_exposure" => "Left/right orbit. C toggles compensation, M toggles center metering. Hold V to see the mask.",
+        "contact_shadows" => "Space toggles screen-space contact shadows.",
+        "ssao" => "1 disables occlusion; 2–5 select quality. Arrows tune radius and thickness; Space toggles jitter.",
         "deferred_rendering" => "Two deferred spheres above a forward-shaded floor.",
-        "motion_blur" => "Motion-vector blur on a spinning orange bar.",
-        "order_independent_transparency" => "Overlapping translucent shells with OIT.",
+        "motion_blur" => "Space switches track/chase cameras. 1/2 change shutter angle, 3/4 change samples.",
+        "order_independent_transparency" => "T toggles OIT, D toggles depth prepass. A/S cycle scenes. Drag to orbit. Up/Down adjust sorted layers.",
         "orthographic" => "Orthographic projection • equal columns keep their size with depth.",
-        "shadow_caster_receiver" => "−X sphere casts no shadow; +X sphere receives none.",
+        "shadow_caster_receiver" => "C toggles casting, R toggles receiving, L switches light sources.",
         "transmission" => "Screen-space refraction through a glass sphere.",
-        "color_grading" => "Warm temperature, increased saturation and stronger shadow contrast.",
-        "volumetric_fog" => "Volumetric sunlight scattered by a fog box around the columns.",
+        "color_grading" => "Left/Right select a channel. Up/Down adjust it. R resets grading.",
+        "volumetric_fog" => "WASD or arrows steer the sun. P/L toggle scattering from the moving point light and spotlight.",
         "fog_volumes" => "Two local fog volumes tinted blue and orange.",
         "scrolling_fog" => "A repeating 3D density texture moves through the fog volume.",
         "pcss" => "Soft sun shadows • compare edges near and far from the columns.",
         "occlusion_culling" => "A wall hides blocks for GPU culling on supported devices.",
-        "ssr" => "Screen-space reflections of two spheres on a smooth metallic floor.",
+        "ssr" => "Space toggles reflections. A/D orbit, W/S zoom. Up/Down adjust roughness cutoff.",
         _ => return None,
     };
     let mut starter = super::lab(id, caption);
@@ -32,7 +32,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             {"kind":"BevyMesh","data":material}
         ]}));
     };
-    if id != "ssr" {
+    if !matches!(id, "ssr" | "order_independent_transparency") {
         mesh(
             [0., -1.05, -4.],
             [24., 0.1, 24.],
@@ -40,32 +40,8 @@ pub(super) fn starter(id: &str) -> Option<Value> {
         );
     }
     match id {
-        "deferred_rendering" | "shadow_caster_receiver" | "ssr" => {}
-        "motion_blur" => {
-            mesh(
-                [0.; 3],
-                [4., 0.45, 0.45],
-                json!({"shape":"cuboid","color":[1,0.32,0.08]}),
-            );
-            ops.last_mut()?["components"].as_array_mut()?.push(json!({
-                "kind":"BevyMotion","data":{"spin":{"axis":[0,1,0],"degrees_per_second":540}}
-            }));
-        }
-        "order_independent_transparency" => {
-            for (x, color) in [
-                (-0.75, [1., 0.25, 0.1]),
-                (0., [0.2, 1., 0.4]),
-                (0.75, [0.1, 0.4, 1.]),
-            ] {
-                mesh(
-                    [x, 0., 0.],
-                    [2.; 3],
-                    json!({
-                        "shape":"sphere","color":color,"alpha":0.45,"alpha_mode":"blend","double_sided":true
-                    }),
-                );
-            }
-        }
+        "deferred_rendering" | "shadow_caster_receiver" | "ssr" | "motion_blur"
+        | "order_independent_transparency" => {}
         "occlusion_culling" => {
             mesh(
                 [0., 0.5, 1.],

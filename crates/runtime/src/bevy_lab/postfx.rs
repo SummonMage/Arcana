@@ -1,4 +1,11 @@
 //! Camera-local versions of Bevy's 3D lighting and post-processing examples.
+mod controls;
+mod grading;
+mod motion;
+mod exposure;
+mod volume;
+mod oit;
+
 use bevy::{
     camera::{Hdr, ScalingMode},
     core_pipeline::{
@@ -33,7 +40,8 @@ pub(super) fn plugin(app: &mut App) {
     if app.get_sub_app(RenderApp).is_some() && !app.is_plugin_added::<AutoExposurePlugin>() {
         app.add_plugins(AutoExposurePlugin);
     }
-    app.add_systems(Update, animate);
+    app.add_systems(Update, (animate, controls::input, controls::orbit, motion::drive));
+    app.add_systems(Update, (exposure::input, volume::input, oit::input));
 }
 
 // Unwind only what this root changed, including Bevy's required prepasses.
@@ -45,8 +53,12 @@ struct CameraChanges(Vec<Restore>);
 
 impl CameraChanges {
     fn set<T: Component + Clone>(&mut self, world: &mut World, camera: Entity, value: T) {
-        let old = world.get::<T>(camera).cloned();
+        self.remember::<T>(world, camera);
         world.entity_mut(camera).insert(value);
+    }
+
+    fn remember<T: Component + Clone>(&mut self, world: &World, camera: Entity) {
+        let old = world.get::<T>(camera).cloned();
         self.0.push(Box::new(move |world| {
             if let Ok(mut camera) = world.get_entity_mut(camera) {
                 if let Some(value) = old {
@@ -91,6 +103,11 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
             return;
         }
         setup(world, root, camera, &id);
+        if matches!(id.as_str(), "atmospheric_fog" | "fog" | "atmosphere" | "contact_shadows"
+            | "ssao" | "motion_blur" | "shadow_caster_receiver" | "color_grading" | "ssr")
+        {
+            world.entity_mut(root).insert(controls::Panel { camera, id });
+        }
     });
     true
 }
@@ -121,6 +138,7 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
             });
         }
         "atmosphere" => {
+            changes.remember::<bevy::camera::Exposure>(world, camera);
             if let Some(mut media) = world.get_resource_mut::<Assets<ScatteringMedium>>() {
                 let medium = media.add(ScatteringMedium::default());
                 world.spawn((ChildOf(root), Atmosphere::earth(medium)));
@@ -129,7 +147,9 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
             }
         }
         "auto_exposure" => {
-            set!(Hdr, AutoExposure::default());
+            changes.remember::<Transform>(world, camera);
+            let exposure = exposure::setup(world, root, camera);
+            set!(Hdr, exposure);
             world.spawn((
                 ChildOf(root),
                 Transform::from_xyz(0., 2.5, 1.),
@@ -138,13 +158,11 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
             ));
         }
         "contact_shadows" => {
-            set!(Msaa::Off, DepthPrepass, ContactShadows {
-                length: 1.2,
-                ..default()
-            });
+            set!(Msaa::Off, DepthPrepass, contact_shadows());
             sun(world, root, id);
         }
         "ssao" => {
+            changes.remember::<bevy::render::camera::TemporalJitter>(world, camera);
             set!(
                 Hdr,
                 Msaa::Off,
@@ -161,17 +179,24 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
             set!(Hdr, Msaa::Off, DepthPrepass, DeferredPrepass);
             if id == "ssr" {
                 set!(ScreenSpaceReflections::default());
+                changes.remember::<Transform>(world, camera);
             }
             special_meshes(world, root, id);
         }
         "motion_blur" => {
+            changes.remember::<Transform>(world, camera);
+            motion::setup(world, root, camera);
             set!(Hdr, Msaa::Off, DepthPrepass, MotionVectorPrepass, MotionBlur {
                 shutter_angle: 1.,
                 samples: 12,
             });
         }
         "order_independent_transparency" => {
-            set!(Msaa::Off, OrderIndependentTransparencySettings::default());
+            changes.remember::<Transform>(world, camera);
+            changes.remember::<DepthPrepass>(world, camera);
+            set!(Hdr, Msaa::Off, OrderIndependentTransparencySettings::default());
+            sun(world, root, id);
+            oit::setup(world, root, camera);
         }
         "orthographic" => {
             set!(Projection::Orthographic(OrthographicProjection {
@@ -181,6 +206,11 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
         }
         "shadow_caster_receiver" => {
             sun(world, root, id);
+            world.spawn((
+                ChildOf(root),
+                PointLight { intensity: 0., shadow_maps_enabled: true, ..default() },
+                Transform::from_xyz(4., 5., 0.),
+            ));
             special_meshes(world, root, id);
         }
         "transmission" => {
@@ -198,6 +228,9 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
             set!(Hdr, Msaa::Off, DepthPrepass, VolumetricFog::default());
             sun(world, root, id);
             fog_volumes(world, root, id);
+            if id == "volumetric_fog" {
+                volume::setup(world, root);
+            }
         }
         "pcss" => sun(world, root, id),
         "occlusion_culling" => {
@@ -206,6 +239,10 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
         _ => return,
     }
     world.entity_mut(root).insert(changes);
+}
+
+fn contact_shadows() -> ContactShadows {
+    ContactShadows { length: 1.2, ..default() }
 }
 
 fn sun(world: &mut World, root: Entity, id: &str) {
@@ -222,6 +259,9 @@ fn sun(world: &mut World, root: Entity, id: &str) {
     ));
     if matches!(id, "volumetric_fog" | "fog_volumes" | "scrolling_fog") {
         sun.insert(VolumetricLight);
+    }
+    if id == "atmosphere" {
+        sun.insert(controls::Orbit::default());
     }
 }
 
@@ -252,6 +292,12 @@ fn special_meshes(world: &mut World, root: Entity, id: &str) {
             let right = add(sphere, Vec3::new(1.3, 0., 0.), material);
             world.entity_mut(left).insert(NotShadowCaster);
             world.entity_mut(right).insert(NotShadowReceiver);
+            // Keep the receiver under the lab root too, so R visibly affects the ground.
+            let floor = world.resource_mut::<Assets<Mesh>>().add(Cuboid::new(24., 0.1, 24.));
+            let material = world.resource_mut::<Assets<StandardMaterial>>()
+                .add(Color::srgb(0.58, 0.64, 0.72));
+            world.spawn((ChildOf(root), Mesh3d(floor), MeshMaterial3d(material),
+                Transform::from_xyz(0., -1.05, -4.)));
         }
         _ => {
             // Opt individual materials into the G-buffer, never change the global renderer.
@@ -340,6 +386,54 @@ fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_effects_release_the_host_camera_and_obey_the_input_gate() {
+        use crate::bevy_controls::ControlsBlocked;
+        use bevy::render::camera::TemporalJitter;
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(ControlsBlocked(true));
+        plugin(&mut app);
+        let target = app.world_mut().spawn(Camera3d::default()).id();
+        let other = app.world_mut().spawn(Camera3d::default()).id();
+        for id in ["ssao", "contact_shadows", "motion_blur", "atmospheric_fog"] {
+            let world = app.world_mut();
+            let root = world.spawn(UiTargetCamera(target)).id();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Space);
+            world.resource_mut::<ControlsBlocked>().0 = true;
+            app.update();
+            assert!(app.world().get::<TemporalJitter>(target).is_none());
+            if id == "motion_blur" {
+                assert!(!app.world().get::<motion::Rig>(root).unwrap().chase);
+            }
+            app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+            app.update();
+            let world = app.world_mut();
+            match id {
+                "ssao" => assert!(world.get::<TemporalJitter>(target).is_some()),
+                "contact_shadows" => assert!(world.get::<ContactShadows>(target).is_none()),
+                "motion_blur" => {
+                    assert!(world.get::<motion::Rig>(root).unwrap().chase);
+                    assert_eq!(world.get::<MotionBlur>(target).unwrap().shutter_angle, 1.);
+                    assert_eq!(world.get::<Transform>(target).unwrap().translation, Vec3::new(2., 2., 5.));
+                }
+                _ => assert_eq!(world.get::<DistanceFog>(target).unwrap().color.alpha(), 0.),
+            }
+            assert!(world.get::<TemporalJitter>(other).is_none());
+            world.despawn(root);
+            world.flush();
+            assert!(world.get::<TemporalJitter>(target).is_none());
+            assert!(world.get::<DistanceFog>(target).is_none());
+            assert!(world.get::<MotionBlur>(target).is_none());
+            assert_eq!(world.get::<Transform>(target).unwrap().translation, Vec3::ZERO);
+        }
+    }
 
     #[test]
     fn restores_only_the_target_camera_when_the_lab_closes() {
