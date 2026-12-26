@@ -1302,6 +1302,49 @@ fn handle_sky_shader(
     }
 }
 
+// Only called after plan_at and prepare_preview_with_models have validated
+// the whole batch. A native edit must not smuggle a gameplay or asset edit
+// through the automatic path, even when they target the same entity.
+fn live_visual_edit(review: &Pending, session: &StudioSession) -> bool {
+    use arcana_mage_bridge::Change;
+    use arcana_project::{bevy_camera, bevy_hud, bevy_light, bevy_mesh, bevy_motion};
+
+    let native = |kind: &str| {
+        matches!(
+            kind,
+            bevy_mesh::KIND
+                | bevy_light::KIND
+                | bevy_motion::KIND
+                | bevy_camera::KIND
+                | bevy_hud::KIND
+        )
+    };
+    let visual = |entity: &arcana_project::Entity| {
+        entity.prefab.is_none()
+            && entity.components.iter().any(|c| native(&c.kind))
+            && entity
+                .components
+                .iter()
+                .all(|c| native(&c.kind) || c.kind == "Transform")
+    };
+    let Some(scene) = session.scene() else {
+        return false;
+    };
+    review.proposal.base_revision == session.revision()
+        && review.race.is_none()
+        && review.terrain.is_none()
+        && !review.proposal.requires_explicit_approval()
+        && !review.proposal.changes.is_empty()
+        && review.proposal.changes.iter().all(|change| match change {
+            Change::AddEntity { entity } => visual(entity),
+            Change::SetComponent { entity, component } => {
+                (native(&component.kind) || component.kind == "Transform")
+                    && scene.entities.iter().any(|e| &e.id == entity && visual(e))
+            }
+            _ => false,
+        })
+}
+
 pub(super) fn poll(
     mut editor: ResMut<Editor>,
     mut session: ResMut<StudioSession>,
@@ -1429,8 +1472,9 @@ pub(super) fn poll(
             let error = match review {
                 Ok(review)
                     if active
-                        && live.is_walking()
-                        && !review.proposal.requires_explicit_approval() =>
+                        && !review.proposal.requires_explicit_approval()
+                        && (live.is_walking()
+                            || (!editor.modeling.open && live_visual_edit(&review, &session))) =>
                 {
                     match super::apply_pending(&mut editor, &mut session, review, false) {
                         Ok(_) => {
@@ -1467,6 +1511,120 @@ pub(super) fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn visual_draft(session: &StudioSession, operations: Value) -> Pending {
+        let answer = format!(
+            "```arcana-edits\n{}\n```",
+            json!({"version":1, "operations":operations})
+        );
+        let (proposal, race) = scene_tools::plan_at(
+            edit_block(&answer).unwrap(),
+            session.revision(),
+            session.scene().unwrap(),
+            session.project_root(),
+        )
+        .unwrap();
+        review_with_models(session, proposal, EditSource::Generated, race, None).unwrap()
+    }
+
+    #[test]
+    fn native_chat_batch_reconciles_with_undo_and_keeps_review_guards() {
+        use arcana_studio::input::camera::SceneCameraEntity;
+        use std::time::Duration;
+
+        let mut session = StudioSession::new();
+        session.set_scene("Visual chat").unwrap();
+        let mut editor = Editor::default();
+        let create = visual_draft(
+            &session,
+            json!([
+                {"op":"createEntity","id":"orb","components":[
+                    {"kind":"BevyMesh","data":{"shape":"sphere"}},
+                    {"kind":"BevyMotion","data":{"spin":{"degrees_per_second":90}}}
+                ]},
+                {"op":"createEntity","id":"lamp","components":[
+                    {"kind":"BevyLight","data":{"kind":"point"}}
+                ]},
+                {"op":"createEntity","id":"view","components":[
+                    {"kind":"BevyCamera","data":{"fov_degrees":65}},
+                    {"kind":"BevyHud","data":{"items":[{"text":"Go!"}]}}
+                ]}
+            ]),
+        );
+        assert!(live_visual_edit(&create, &session));
+        super::super::apply_pending(&mut editor, &mut session, create, false).unwrap();
+
+        let change = json!([{"op":"setComponent","entity":"orb","component":{
+            "kind":"Transform","data":{"translation":[0,0,0],"scale":[3,3,3]}
+        }}]);
+        let stale = visual_draft(&session, change.clone());
+        let update = visual_draft(&session, change);
+        assert!(live_visual_edit(&update, &session));
+        let delete = visual_draft(&session, json!([{"op":"removeEntity","entity":"orb"}]));
+        assert!(!live_visual_edit(&delete, &session));
+        let mixed = visual_draft(
+            &session,
+            json!([
+                {"op":"setComponent","entity":"orb","component":{
+                    "kind":"BevyMesh","data":{"shape":"cuboid"}
+                }},
+                {"op":"createEntity","id":"other","components":[{"kind":"BoxMesh","data":{}}]}
+            ]),
+        );
+        assert!(!live_visual_edit(&mixed, &session));
+        super::super::apply_pending(&mut editor, &mut session, update, false).unwrap();
+        assert!(!live_visual_edit(&stale, &session));
+        assert!(super::super::apply_pending(&mut editor, &mut session, stale, false).is_err());
+
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs(1));
+        let mut app = App::new();
+        app.insert_resource(session)
+            .insert_resource(editor)
+            .insert_resource(time)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(
+                Update,
+                (
+                    bevy_mesh::sync,
+                    bevy_light::sync,
+                    bevy_hud::sync,
+                    bevy_motion::sync,
+                )
+                    .chain(),
+            )
+            .add_systems(PostUpdate, bevy_camera::sync);
+        let camera = app
+            .world_mut()
+            .spawn((SceneCameraEntity, Projection::default()))
+            .id();
+        app.update();
+        let world = app.world_mut();
+        let mut meshes = world.query_filtered::<&Transform, With<bevy_mesh::AuthoredMesh>>();
+        let pose = meshes.single(world).unwrap();
+        assert_eq!(pose.scale, Vec3::splat(3.));
+        assert_ne!(pose.rotation, Quat::IDENTITY);
+        let mut lights = world.query::<&PointLight>();
+        let mut hud = world.query::<&bevy_hud::HudRoot>();
+        assert_eq!(lights.iter(world).count(), 1);
+        assert_eq!(hud.iter(world).count(), 1);
+        let Projection::Perspective(lens) = world.get::<Projection>(camera).unwrap() else {
+            panic!("expected perspective");
+        };
+        assert_eq!(lens.fov, 65_f32.to_radians());
+        world.resource_mut::<StudioSession>().undo().unwrap();
+        app.update();
+        assert_eq!(meshes.single(app.world()).unwrap().scale, Vec3::ONE);
+        app.world_mut()
+            .resource_mut::<StudioSession>()
+            .undo()
+            .unwrap();
+        app.update();
+        assert_eq!(meshes.iter(app.world()).count(), 0);
+        assert_eq!(lights.iter(app.world()).count(), 0);
+        assert_eq!(hud.iter(app.world()).count(), 0);
+    }
 
     #[test]
     fn conversation_hides_edit_data_and_keeps_plain_replies() {
