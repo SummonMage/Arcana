@@ -1,5 +1,6 @@
 //! Use the window itself, not a second implementation of the player renderer.
 use super::*;
+use std::os::unix::fs::MetadataExt;
 use std::process::Child;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -198,14 +199,15 @@ fn press(window: &str, key: &str) {
 }
 
 fn save(window: &str, slot: &Path) -> serde_json::Value {
-    // Consume the last save so a dropped F5 can never pass by reading stale data.
-    if slot.exists() {
-        fs::remove_file(slot).unwrap();
-    }
+    // F9 may still need the old checkpoint. Hold it open until the player's
+    // atomic rename proves F5 ran, even if the new bytes are identical.
+    let previous = slot.try_exists().unwrap().then(|| fs::File::open(slot).unwrap());
+    let old_inode = previous.as_ref().map(|file| file.metadata().unwrap().ino());
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !slot.exists() {
+    press(window, "F5");
+    while !slot.try_exists().unwrap() || Some(fs::metadata(slot).unwrap().ino()) == old_inode {
         assert!(Instant::now() < deadline, "player did not save to {slot:?}");
-        press(window, "F5");
+        sleep(Duration::from_millis(50));
     }
     serde_json::from_slice(&fs::read(slot).unwrap()).unwrap()
 }
