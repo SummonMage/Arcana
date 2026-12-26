@@ -61,6 +61,7 @@ fn headless_with(configure: impl FnOnce(&mut App)) -> App {
 fn lab_update_and_undo() {
     use arcana_runtime::bevy_lab;
     use bevy::camera::visibility::RenderLayers;
+    use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 
     let mut app = headless_with(|app| {
         app.add_plugins((
@@ -69,31 +70,23 @@ fn lab_update_and_undo() {
             bevy_lab::plugin,
         ));
     });
+    app.insert_resource(bevy::render::error_handler::RenderErrorHandler(|error, _, _| {
+        panic!("lab render error: {error:?}")
+    }));
     let target = app.world_mut().resource_mut::<Assets<Image>>().add(
         Image::new_target_texture(320, 240, TextureFormat::Rgba8UnormSrgb, None),
     );
     let camera = app.world_mut().spawn((
         Camera3d::default(),
-        RenderTarget::Image(target.into()),
+        RenderTarget::Image(target.clone().into()),
         RenderLayers::layer(0),
     )).id();
     app.update();
-    for id in [
-        "hello_world", "grid", "button", "bounding_2d", "text_debug", "color_animation",
-        "custom_projection", "ui_texture_atlas", "simple_picking", "shader_material",
-        "shader_material_2d", "shader_defs", "array_texture", "storage_buffer", "animated_mesh",
-        "cpu_draw", "texture", "fps_overlay", "mines", "text_input", "character_creation",
-        "split_screen", "render_to_texture", "many_buttons",
-        "load_gltf", "gltf_skinned_mesh", "many_foxes", "compressed_image_saver",
-        "headless_renderer", "bevy_mobile_example", "gpu_readback", "compute_mesh",
-        "compute_shader_game_of_life", "fallback_image", "framepace", "mipmap_generator",
-        "feathers_gallery", "feathers_number_input", "feathers_dock", "gltf_extension_mesh_2d",
-        "gltf_extension_blend_graph", "custom_gltf_vertex_attribute", "manual_material",
-        "custom_shader_instancing", "specialized_mesh_pipeline", "fullscreen_material",
-        "custom_render_phase", "custom_phase_item", "meshlet", "solari_reflections",
-        "hotpatching_systems", "render_recovery", "web_asset",
-        "mesh_shader_intro",
-    ] {
+    let ids = arcana_project::bevy_lab::IDS;
+    let start = std::env::var("ARCANA_LAB_START").ok().map_or(0, |start| {
+        ids.iter().position(|id| *id == start).expect("unknown ARCANA_LAB_START")
+    });
+    for &id in &ids[start..] {
         eprintln!("updating lab {id}");
         let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[
             {"id":"lab","components":[{"kind":"BevyLab","data":{"id":id,"caption":"Check"}}]}
@@ -102,6 +95,31 @@ fn lab_update_and_undo() {
         app.world_mut().flush();
         app.update();
         app.update();
+        // Wait for an actual image from this scene before tearing down its cameras.
+        // A successful schedule tick alone doesn't prove the target rendered.
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.world_mut().spawn(Screenshot::image(target.clone()))
+            .observe(move |capture: On<ScreenshotCaptured>| {
+                tx.send(capture.image.clone()).unwrap();
+            });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let frame = loop {
+            app.update();
+            let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+            for pipeline in cache.pipelines() {
+                if let CachedPipelineState::Err(err) = &pipeline.state {
+                    panic!("pipeline failed in {id}: {err:?}");
+                }
+            }
+            if let Ok(frame) = rx.try_recv() {
+                break frame;
+            }
+            assert!(std::time::Instant::now() < deadline, "capture timeout: {id}");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(frame.size(), UVec2::new(320, 240), "{id}");
+        let pixels = frame.data.as_deref().expect("GPU readback");
+        assert!(pixels.chunks_exact(4).any(|p| p != &pixels[..4]), "solid frame: {id}");
         app.world_mut().despawn(root);
         app.update();
         let world = app.world_mut();
