@@ -25,7 +25,16 @@ pub(super) fn run(id: &str) -> Option<String> {
         "custom_schedule" => schedules(),
         "extraction" => extraction(&mut world),
         "custom_query_param" => custom_query(&mut world),
-        "dynamic" => dynamic(&mut world),
+        "dynamic" => dynamic(
+            &mut world,
+            "comp Position 2, Speed 1, Active
+             spawn Position 4 8, Speed 3, Active
+             spawn Position 9 1
+             query &mut Position, &Speed, Active
+             query &Position, ?&Speed
+             event OnMove
+             emit OnMove",
+        ),
         "message" => messages(&mut world),
         "generic_system" => generic(&mut world),
         "immutable_components" => immutable(&mut world),
@@ -275,50 +284,175 @@ fn custom_query(world: &mut World) -> String {
     )
 }
 
+// Replay the console example's input without blocking Studio on stdin. Only
+// the supplied script defines names and layouts, never a Rust component type.
 #[allow(unsafe_code)]
-fn dynamic(world: &mut World) -> String {
+fn dynamic(world: &mut World, script: &str) -> String {
     use bevy::{
-        ecs::component::{ComponentCloneBehavior, ComponentDescriptor, StorageType},
-        ptr::OwningPtr,
+        ecs::{
+            component::{ComponentCloneBehavior, ComponentDescriptor, StorageType},
+            event::EventKey,
+            observer::{Observer, ObserverRunner},
+            world::FilteredEntityMut,
+        },
+        ptr::{OwningPtr, PtrMut},
     };
-    use std::alloc::Layout;
+    use std::{alloc::Layout, ptr::NonNull, slice};
 
-    // SAFETY: every value for this private ID is a u32 (Send + Sync, no destructor).
-    let descriptor = unsafe {
-        ComponentDescriptor::new_with_layout(
-            "Bonus",
-            StorageType::Table,
-            Layout::new::<u32>(),
-            None,
-            true,
-            false,
-            ComponentCloneBehavior::Ignore,
-            None,
-        )
-    };
-    let id = world.register_component_with_descriptor(descriptor);
-    world.spawn_empty();
-    for value in [7_u32, 11] {
-        OwningPtr::make(value, |ptr| {
-            // SAFETY: id belongs to this world and has exactly the layout of value.
-            unsafe { world.spawn_empty().insert_by_id(id, ptr) };
-        });
+    #[derive(Resource, Default)]
+    struct Fires(HashMap<EventKey, usize>);
+
+    let mut components = HashMap::new();
+    let mut events = HashMap::new();
+    let mut trace = Vec::new();
+    for line in script.lines() {
+        let Some((command, args)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let fields = args.split(',').map(str::trim);
+        match command {
+            "comp" | "c" => {
+                for field in fields {
+                    let mut parts = field.split_whitespace();
+                    let name = parts.next().unwrap();
+                    let len = parts.next().map_or(0, |n| n.parse().unwrap());
+                    // SAFETY: every instance is [u64; len], Send + Sync, no drop.
+                    let id = world.register_component_with_descriptor(unsafe {
+                        ComponentDescriptor::new_with_layout(
+                            name.to_owned(),
+                            StorageType::Table,
+                            Layout::array::<u64>(len).unwrap(),
+                            None,
+                            true,
+                            false,
+                            ComponentCloneBehavior::Ignore,
+                            None,
+                        )
+                    });
+                    components.insert(name, (id, len));
+                    trace.push(format!("{name}: {len} × u64"));
+                }
+            }
+            "spawn" | "s" => {
+                let mut row = world.spawn_empty();
+                for field in fields {
+                    let mut parts = field.split_whitespace();
+                    let (id, len) = components[parts.next().unwrap()];
+                    let mut values = vec![0u64; len];
+                    for (value, input) in values.iter_mut().zip(parts) {
+                        *value = input.parse().unwrap();
+                    }
+                    // SAFETY: id and length come from the same registration.
+                    // The aligned slice lives through insertion, even for a tag
+                    // of length zero. Copying u64s transfers no drop obligations.
+                    unsafe {
+                        let ptr = NonNull::from(values.as_mut_slice()).cast();
+                        row.insert_by_id(id, OwningPtr::new(ptr));
+                    }
+                }
+            }
+            "query" | "q" => {
+                let mut builder = QueryBuilder::<FilteredEntityMut>::new(world);
+                let mut columns = Vec::new();
+                let mut term = |builder: &mut QueryBuilder, input: &str| {
+                    let input = input.trim();
+                    let access = input.trim_start_matches('?');
+                    let write = access.starts_with("&mut ");
+                    let name = access.trim_start_matches("&mut ").trim_start_matches('&');
+                    let (id, len) = components[name];
+                    let add = |b: &mut QueryBuilder| {
+                        if write {
+                            b.mut_id(id);
+                        } else if access.starts_with('&') {
+                            b.ref_id(id);
+                        } else {
+                            b.with_id(id);
+                        }
+                    };
+                    if input.starts_with('?') {
+                        builder.optional(add);
+                    } else {
+                        add(builder);
+                    }
+                    if access.starts_with('&') {
+                        columns.push((name.to_owned(), id, len, write));
+                    }
+                };
+                for field in fields {
+                    if field.contains("||") {
+                        builder.or(|b| field.split("||").for_each(|part| term(b, part)));
+                    } else {
+                        builder.and(|b| term(b, field));
+                    }
+                }
+                trace.push(format!("query {args}"));
+                for mut row in builder.build().iter_mut(world) {
+                    let mut output = Vec::new();
+                    for (name, id, len, write) in &columns {
+                        if *write {
+                            let Some(data) = row.get_mut_by_id(*id) else {
+                                continue;
+                            };
+                            let ptr = data.into_inner().as_ptr().cast::<u64>();
+                            // SAFETY: exclusive access to this registered [u64; len].
+                            for n in unsafe { slice::from_raw_parts_mut(ptr, *len) } {
+                                *n += 1;
+                            }
+                        }
+                        if let Some(data) = row.get_by_id(*id) {
+                            // SAFETY: this shared view of the registered array
+                            // never outlives the row borrow.
+                            let values = unsafe {
+                                slice::from_raw_parts(data.as_ptr().cast::<u64>(), *len)
+                            };
+                            output.push(format!("{name} {values:?}"));
+                        }
+                    }
+                    trace.push(format!("  {}", output.join(", ")));
+                }
+            }
+            "event" | "e" => {
+                world.init_resource::<Fires>();
+                for name in fields {
+                    let runner: ObserverRunner = |mut world, _, ctx, _, _| {
+                        let mut fires = world.get_resource_mut::<Fires>().unwrap();
+                        *fires.0.entry(ctx.event_key).or_default() += 1;
+                    };
+                    // SAFETY: each fresh id represents a unit event in this
+                    // world only. The runner ignores both payload pointers.
+                    let (key, observer) = unsafe {
+                        let id = world.register_component_with_descriptor(
+                            ComponentDescriptor::new_with_layout(
+                                format!("event:{name}"),
+                                StorageType::Table,
+                                Layout::new::<()>(),
+                                None,
+                                false,
+                                false,
+                                ComponentCloneBehavior::Ignore,
+                                None,
+                            ),
+                        );
+                        let key = EventKey::new(id);
+                        (key, Observer::with_dynamic_runner(runner).with_event_key(key))
+                    };
+                    world.spawn(observer);
+                    events.insert(name, key);
+                }
+            }
+            "emit" | "t" => {
+                let key = events[args];
+                // SAFETY: this key was registered above for a unit payload and trigger.
+                unsafe {
+                    world.trigger_dynamic(key, PtrMut::from(&mut ()), PtrMut::from(&mut ()));
+                }
+                let count = world.resource::<Fires>().0[&key];
+                trace.push(format!("{args} observer calls: {count}"));
+            }
+            _ => panic!("unknown command in dynamic lab: {command}"),
+        }
     }
-    let mut query = QueryBuilder::<Entity>::new(world).with_id(id).build();
-    let mut values: Vec<_> = query
-        .iter(world)
-        .map(|entity| {
-            let ptr = world.get_by_id(entity, id).unwrap();
-            // SAFETY: the only inserts under this ID above were u32 values.
-            unsafe { *ptr.deref::<u32>() }
-        })
-        .collect();
-    values.sort_unstable();
-    assert_eq!(values, [7, 11]);
-    format!(
-        "Runtime Bonus {id:?}: {} matches, values {values:?}",
-        values.len()
-    )
+    trace.join("\n")
 }
 
 fn messages(world: &mut World) -> String {
@@ -490,6 +624,35 @@ fn trigger_callbacks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_queries_filter_mutate_and_read_back_named_arrays() {
+        let trace = dynamic(
+            &mut World::new(),
+            "comp Pair 2, Label, Other
+             spawn Pair 6, Label
+             spawn Pair 5 9, Other
+             spawn Pair 2 3
+             query &mut Pair, Label || Other
+             query &Pair, ?&Label",
+        );
+        let (writes, reads) = trace.split_once("query &Pair, ?&Label").unwrap();
+        assert!(writes.contains("Pair [7, 1]"));
+        assert!(writes.contains("Pair [6, 10]"));
+        assert!(!writes.contains("Pair [3, 4]"));
+        assert!(reads.contains("Pair [7, 1], Label []"));
+        assert!(reads.contains("Pair [6, 10]"));
+        assert!(reads.contains("Pair [2, 3]"));
+    }
+
+    #[test]
+    fn dynamic_observers_route_by_runtime_event_key() {
+        let trace = dynamic(&mut World::new(), "e Hit, Move\nt Hit\nt Move\nt Hit");
+        assert_eq!(
+            trace,
+            "Hit observer calls: 1\nMove observer calls: 1\nHit observer calls: 2"
+        );
+    }
 
     #[test]
     fn each_key_runs_only_its_registered_system_on_the_edge() {
