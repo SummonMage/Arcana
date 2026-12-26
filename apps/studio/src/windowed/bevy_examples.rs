@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 mod inputs;
+mod scenes;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,11 +150,9 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             };
             add(json!([mesh,{"kind":"BevyMotion","data":data}]));
         }
-        "keyboard_input" => {
-            add(json!([mesh,{"kind":"BevyControls","data":{"bindings":[
+        "keyboard_input" => add(json!([mesh,{"kind":"BevyControls","data":{"bindings":[
             {"key":"ArrowLeft","translate":[-2,0,0]},{"key":"ArrowRight","translate":[2,0,0]},
-            {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}]))
-        }
+            {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}])),
         "sprite" | "move_sprite" | "sprite_scale" | "rotate_to_cursor" | "transparency_2d"
         | "gradients" | "animated_ui" => {
             let mut data = json!({"size":[112,64],"color":[0.2,0.8,1,1]});
@@ -214,13 +213,9 @@ pub(super) fn starter(id: &str) -> Option<Value> {
         "lighting" | "spotlight" | "light_gizmos" => {
             let kind = if id == "spotlight" { "spot" } else { "point" };
             add(json!([mesh]));
-            let mut components = json!([{"kind":"Transform","data":{"translation":[0,0,3]}},{"kind":"BevyLight","data":{"kind":kind}}]);
-            if id == "light_gizmos" {
-                components
-                    .as_array_mut()?
-                    .push(json!({"kind":"BevyGizmo","data":{"kind":"sphere","radius":0.25}}));
-            }
-            add(components);
+            add(json!([{"kind":"Transform","data":{"translation":[0,0,3]}},
+                {"kind":"BevyLight","data":{"kind":kind,"shadow_maps_enabled":true,
+                    "radius":0.25,"show_gizmo":id=="light_gizmos"}}]));
         }
         "text" | "text_background_colors" | "transparency_ui" | "borders" => {
             add(
@@ -228,7 +223,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 "background":[0.12,0.18,0.35,0.65],"radius":12,"padding":16}]}}]),
             );
         }
-        _ => return inputs::starter(id),
+        _ => return inputs::starter(id).or_else(|| scenes::starter(id)),
     }
     Some(Value::Array(operations))
 }
