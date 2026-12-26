@@ -14,11 +14,14 @@ use bevy::{
     ui::{FocusPolicy, RelativeCursorPosition},
 };
 
+mod lights;
+
 const STAGE: RenderLayers = RenderLayers::layer(35);
 const FEED: RenderLayers = RenderLayers::layer(36);
 
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Demo {
+    Lights,
     Baked,
     Mixed,
     Volume,
@@ -68,17 +71,19 @@ enum Motion {
     Spin,
     Sweep,
     Lamp,
+    Sun,
 }
 
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(
         Update,
-        (setup, resize, animate, orbit, volume_input, reflection_input).chain(),
+        (setup, resize, animate, orbit, volume_input, reflection_input, lights::update).chain(),
     );
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     let demo = match id {
+        "lighting" => Demo::Lights,
         "lightmaps" => Demo::Baked,
         "mixed_lighting" => Demo::Mixed,
         "irradiance_volumes" => Demo::Volume,
@@ -143,6 +148,7 @@ fn resize(
 fn setup(
     roots: Query<(Entity, &Demo), Added<Demo>>,
     mut commands: Commands,
+    server: Option<Res<AssetServer>>,
     images: Option<ResMut<Assets<Image>>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
@@ -241,6 +247,10 @@ fn setup(
             )
         };
         match demo {
+            Demo::Lights => lights::setup(
+                root, main_view, &mut commands, &mut meshes, &mut materials, &mut images,
+                server.as_deref(),
+            ),
             Demo::Sky => {
                 commands.spawn(object(0.));
             }
@@ -661,6 +671,7 @@ fn animate(time: Option<Res<Time>>, mut objects: Query<(&Motion, &mut Transform)
             Motion::Spin => transform.rotation = Quat::from_euler(EulerRot::YXZ, t, t * 0.7, 0.),
             Motion::Sweep => transform.translation.x = 1.9 * t.sin(),
             Motion::Lamp => transform.translation.x = 2.6 * t.sin(),
+            Motion::Sun => transform.rotate_y(time.delta_secs() * 0.5),
         }
     }
 }
@@ -672,6 +683,7 @@ mod tests {
     #[test]
     fn native_scenes_are_owned_by_the_lab() {
         for id in [
+            "lighting",
             "lightmaps",
             "mixed_lighting",
             "irradiance_volumes",
@@ -699,6 +711,61 @@ mod tests {
             let world = app.world_mut();
             assert_eq!(world.query::<&Screen>().iter(world).count(), 1, "{id}");
             match id {
+                "lighting" => {
+                    use bevy::{camera::Exposure, light::AmbientLight};
+                    let view = world
+                        .query_filtered::<Entity, (With<Camera3d>, With<AmbientLight>)>()
+                        .single(world)
+                        .unwrap();
+                    assert_ne!(view, scene);
+                    assert_eq!(world.query::<&PointLight>().iter(world).count(), 2);
+                    let spot = world.query::<&SpotLight>().single(world).unwrap();
+                    assert!(spot.shadow_maps_enabled);
+                    let sun = world
+                        .query_filtered::<Entity, With<DirectionalLight>>()
+                        .single(world)
+                        .unwrap();
+                    let rotation = world.get::<Transform>(sun).unwrap().rotation;
+                    let ev = world.get::<Exposure>(view).unwrap().ev100;
+                    let mut moving =
+                        world.query_filtered::<(Entity, &Transform), With<lights::Movable>>();
+                    let positions: Vec<_> = moving
+                        .iter(world)
+                        .map(|(id, t)| (id, t.translation))
+                        .collect();
+                    assert_eq!(positions.len(), 3);
+
+                    let mut keys = ButtonInput::default();
+                    keys.press(KeyCode::Space);
+                    keys.press(KeyCode::Digit2);
+                    keys.press(KeyCode::ArrowUp);
+                    world.insert_resource(keys);
+                    let mut time = Time::<()>::default();
+                    time.advance_by(std::time::Duration::from_millis(250));
+                    world.insert_resource(time);
+                    world.insert_resource(ControlsBlocked(true));
+                    app.update();
+                    let world = app.world_mut();
+                    assert_eq!(world.get::<AmbientLight>(view).unwrap().brightness, 200.);
+                    assert_eq!(world.get::<Exposure>(view).unwrap().ev100, ev);
+                    world.insert_resource(ControlsBlocked(false));
+                    app.update();
+                    let world = app.world_mut();
+                    assert_eq!(world.get::<AmbientLight>(view).unwrap().brightness, 0.);
+                    assert!(world.get::<Exposure>(view).unwrap().ev100 > ev);
+                    assert_ne!(world.get::<Transform>(sun).unwrap().rotation, rotation);
+                    for (id, start) in positions {
+                        assert_eq!(
+                            world.get::<Transform>(id).unwrap().translation,
+                            start + Vec3::Y * 0.5
+                        );
+                    }
+                    let mut keys = ButtonInput::default();
+                    keys.press(KeyCode::KeyR);
+                    world.insert_resource(keys);
+                    app.update();
+                    assert_eq!(app.world().get::<Exposure>(view).unwrap().ev100, ev);
+                }
                 "lightmaps" | "mixed_lighting" => {
                     let floor = world
                         .query_filtered::<&Mesh3d, With<Lightmap>>()
@@ -807,8 +874,8 @@ mod tests {
         plugin(&mut app);
         let world = app.world_mut();
         let root = world.spawn_empty().id();
-        assert!(!spawn("lighting", root, &mut world.commands()));
-        assert!(spawn("split_screen", root, &mut world.commands()));
+        assert!(!spawn("unrelated", root, &mut world.commands()));
+        assert!(spawn("lighting", root, &mut world.commands()));
         world.flush();
         app.update();
         assert!(app.world().get::<Children>(root).is_none());

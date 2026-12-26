@@ -211,8 +211,13 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 ]));
             }
         }
-        "3d_rotation" | "rotation" | "animated_transform" | "scale" | "translation"
-        | "transform" => {
+        "rotation" => {
+            return Some(lab(
+                id,
+                "Up arrow: move forward • Left / Right arrows: turn\nLeft and bottom snap to face you • Right turns 45°/s, top turns 90°/s",
+            ));
+        }
+        "3d_rotation" | "animated_transform" | "scale" | "translation" | "transform" => {
             let data = match id {
                 "scale" => json!({"breathe":{"amplitude":0.45,"hz":0.6}}),
                 "translation" => json!({"bob":{"axis":[1,0,0],"amplitude":2,"hz":0.25}}),
@@ -278,7 +283,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 json!([{"kind":"BevyMesh","data":{"shape":"torus","emissive":[0.1,0.8,1],"emissive_strength":10}}]),
             );
         }
-        "lighting" | "spotlight" | "light_gizmos" => {
+        "spotlight" | "light_gizmos" => {
             let kind = if id == "spotlight" { "spot" } else { "point" };
             add(json!([mesh]));
             add(json!([{"kind":"Transform","data":{"translation":[0,0,3]}},

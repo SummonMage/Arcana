@@ -13,6 +13,8 @@ use bevy::{
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 
+mod rotation;
+
 const WORLD: usize = 24;
 const ARM: usize = 25;
 const GOLD: Color = Color::srgb_u8(255, 180, 65);
@@ -23,6 +25,7 @@ const NAVY: Color = Color::srgb_u8(23, 35, 57);
 
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Demo {
+    Rotation,
     Follow,
     Shake,
     Overlay,
@@ -36,7 +39,7 @@ enum Demo {
 }
 
 #[derive(Component)]
-struct Screen;
+pub(super) struct Screen;
 
 #[derive(Component)]
 struct Player;
@@ -57,11 +60,13 @@ struct Rig {
 }
 
 pub(super) fn plugin(app: &mut App) {
+    rotation::plugin(app);
     app.add_systems(Update, (setup, resize, control, fly_control).chain());
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     let mode = match id {
+        "rotation" => Demo::Rotation,
         "2d_top_down_camera" => Demo::Follow,
         "2d_screen_shake" => Demo::Shake,
         "2d_on_ui" => Demo::Overlay,
@@ -81,6 +86,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
 fn setup(
     roots: Query<(Entity, &Demo), Added<Demo>>,
     mut commands: Commands,
+    server: Option<Res<AssetServer>>,
     images: Option<ResMut<Assets<Image>>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
@@ -157,7 +163,9 @@ fn setup(
                 ChildOf(root),
             ))
             .id();
-        if matches!(demo, Demo::Follow | Demo::Shake | Demo::Overlay | Demo::Pan) {
+        if demo == Demo::Rotation {
+            rotation::setup(&mut commands, root, camera, server.as_deref());
+        } else if matches!(demo, Demo::Follow | Demo::Shake | Demo::Overlay | Demo::Pan) {
             commands.entity(camera).insert((
                 Camera2d,
                 Projection::Orthographic(OrthographicProjection {
@@ -307,7 +315,7 @@ fn scene_2d(commands: &mut Commands, root: Entity, overlay: bool) {
 // Keep the controller on the render-to-texture camera. Bevy's FreeCameraPlugin
 // grabs OS windows, which would also lock the editor around this preview.
 #[derive(Component)]
-struct Fly {
+pub(super) struct Fly {
     screen: Entity,
     status: Entity,
     enabled: bool,
@@ -322,7 +330,7 @@ struct Fly {
 }
 
 impl Fly {
-    fn new(screen: Entity, status: Entity) -> Self {
+    pub(super) fn new(screen: Entity, status: Entity) -> Self {
         Self {
             screen,
             status,
@@ -338,7 +346,7 @@ impl Fly {
         }
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.velocity = Vec3::ZERO;
         self.mouse_look = false;
         self.target = None;
@@ -620,16 +628,36 @@ fn scene_3d(
             }
         }
     } else {
-        block(-Vec3::Y * 1.1, Vec3::new(18.0, 0.2, 18.0), 4);
+        if demo == Demo::Ortho {
+            // Recess the columns in slightly wider sockets. Even a shared
+            // outside edge can tie in the depth buffer at a grazing angle.
+            block(Vec3::new(0., -1.25, 0.), Vec3::new(17.98, 0.09, 17.98), 4);
+            for gap in 0..=5 {
+                let (center, width) = match gap {
+                    0 => (-7.8, 2.4),
+                    5 => (7.8, 2.4),
+                    n => (n as f32 * 3.0 - 7.5, 1.8),
+                };
+                block(Vec3::new(center, -1.1, 0.), Vec3::new(width, 0.2, 18.), 4);
+                for x in -2..=2 {
+                    block(
+                        Vec3::new(x as f32 * 3., -1.1, center),
+                        Vec3::new(1.2, 0.2, width),
+                        4,
+                    );
+                }
+            }
+        } else {
+            block(-Vec3::Y * 1.1, Vec3::new(18.0, 0.2, 18.0), 4);
+        }
         for x in -2..=2 {
             for z in -2..=2 {
                 let index = ((x * x + 5 * z + x + 32) % 4) as usize;
                 let height = 1.0 + index as f32 * 0.7;
+                let (width, recess) = if demo == Demo::Ortho { (1.14, 0.16) } else { (1.2, 0.02) };
                 block(
-                    // Embed each base slightly below the floor. Coplanar base
-                    // edges otherwise fight the floor in orthographic MSAA.
-                    Vec3::new(x as f32 * 3.0, height * 0.5 - 1.01, z as f32 * 3.0),
-                    Vec3::new(1.2, height + 0.02, 1.2),
+                    Vec3::new(x as f32 * 3.0, (height - recess) * 0.5 - 1., z as f32 * 3.0),
+                    Vec3::new(width, height + recess, width),
                     index,
                 );
             }
@@ -765,7 +793,7 @@ fn control(
                     transform.translation.y = transform.translation.y.clamp(-600.0, 600.0);
                 }
             }
-            Demo::Fly => continue, // Uses Fly instead of Rig.
+            Demo::Fly | Demo::Rotation => continue, // No Rig.
             Demo::ViewModel => {
                 if right || left {
                     look(&mut transform, delta, true);

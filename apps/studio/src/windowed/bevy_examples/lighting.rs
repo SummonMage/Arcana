@@ -1,5 +1,6 @@
 pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
+        "lighting" => "Arrows: move objects · Space: ambient light · 1/2: aperture · 3/4: shutter speed · 5/6: ISO · R: reset exposure",
         "lightmaps" => "Baked amber and blue light on a second UV channel",
         "mixed_lighting" => "Moving point light over a baked lightmap",
         "irradiance_volumes" => "Drag to place model · Space: indirect light · Tab: model · Backspace: voxels · Enter: orbit",
