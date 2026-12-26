@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 pub(super) fn starter(id: &str) -> Option<Value> {
     let caption = match id {
+        "bloom_3d" => "Bouncing emissive spheres. Space toggles bloom; hold the displayed keys to adjust.",
         "atmospheric_fog" => "Space toggles the haze; S toggles sunlight scattered through it.",
         "atmosphere" => "Enter pauses the sun. 1/2 change sky rendering. Up/Down adjust exposure.",
         "fog" => "1–3 change falloff. A/S adjust start or density, Z/X adjust the end.",
@@ -32,7 +33,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             {"kind":"BevyMesh","data":material}
         ]}));
     };
-    if !matches!(id, "ssr" | "order_independent_transparency") {
+    if !matches!(id, "ssr" | "order_independent_transparency" | "bloom_3d") {
         mesh(
             [0., -1.05, -4.],
             [24., 0.1, 24.],
@@ -41,7 +42,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
     }
     match id {
         "deferred_rendering" | "shadow_caster_receiver" | "ssr" | "motion_blur"
-        | "order_independent_transparency" => {}
+        | "order_independent_transparency" | "bloom_3d" => {}
         "occlusion_culling" => {
             mesh(
                 [0., 0.5, 1.],

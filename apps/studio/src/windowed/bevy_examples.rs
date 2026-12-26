@@ -277,7 +277,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 );
             }
         }
-        "tonemapping" | "bloom_3d" => {
+        "tonemapping" => {
             add(json!([{"kind":"BevyCamera","data":{"tonemapping":"agx","bloom_intensity":0.3}}]));
             add(
                 json!([{"kind":"BevyMesh","data":{"shape":"torus","emissive":[0.1,0.8,1],"emissive_strength":10}}]),

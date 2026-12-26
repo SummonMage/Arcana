@@ -5,6 +5,7 @@ mod motion;
 mod exposure;
 mod volume;
 mod oit;
+mod glow;
 
 use bevy::{
     camera::{Hdr, ScalingMode},
@@ -42,6 +43,7 @@ pub(super) fn plugin(app: &mut App) {
     }
     app.add_systems(Update, (animate, controls::input, controls::orbit, motion::drive));
     app.add_systems(Update, (exposure::input, volume::input, oit::input));
+    app.add_systems(Update, glow::update);
 }
 
 // Unwind only what this root changed, including Bevy's required prepasses.
@@ -89,7 +91,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
             | "ssao" | "deferred_rendering" | "motion_blur" | "order_independent_transparency"
             | "orthographic" | "shadow_caster_receiver" | "transmission" | "color_grading"
             | "volumetric_fog" | "fog_volumes" | "scrolling_fog" | "pcss"
-            | "occlusion_culling" | "ssr"
+            | "occlusion_culling" | "ssr" | "bloom_3d"
     ) {
         return false;
     }
@@ -120,6 +122,7 @@ fn setup(world: &mut World, root: Entity, camera: Entity, id: &str) {
         };
     }
     match id {
+        "bloom_3d" => glow::setup(world, root, camera, &mut changes),
         "fog" | "atmospheric_fog" => {
             let falloff = if id == "fog" {
                 FogFalloff::Linear { start: 5., end: 22. }

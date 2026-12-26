@@ -62,7 +62,7 @@ pub const IDS: &[&str] = &[
     "ui_texture_atlas_slice", "ui_material", "ui_target_camera", "render_ui_to_texture",
     "generate_custom_mesh", "billboard", "decal", "parallax_mapping", "texture", "vertex_colors",
     "visibility_range", "anisotropy", "clustered_decals", "clustered_decal_maps", "light_textures",
-    "atmospheric_fog", "atmosphere", "fog", "auto_exposure", "contact_shadows", "ssao",
+    "atmospheric_fog", "atmosphere", "fog", "auto_exposure", "bloom_3d", "contact_shadows", "ssao",
     "deferred_rendering", "motion_blur", "order_independent_transparency", "orthographic",
     "shadow_caster_receiver", "transmission", "color_grading", "volumetric_fog", "fog_volumes",
     "scrolling_fog", "pcss", "occlusion_culling", "ssr",

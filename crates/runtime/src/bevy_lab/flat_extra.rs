@@ -7,11 +7,11 @@ use bevy::{
             generate_mips_for_phase, MipGenerationJobs, MipGenerationPhaseId, MipGenerationPipelines,
         },
         schedule::Core2d,
-        tonemapping::Tonemapping,
+        tonemapping::{DebandDither, Tonemapping},
     },
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     math::Affine2,
-    post_process::bloom::Bloom,
+    post_process::bloom::{Bloom, BloomCompositeMode},
     prelude::*,
     render::{
         render_asset::RenderAssets,
@@ -169,19 +169,18 @@ fn mesh(
 
 #[derive(Component)]
 struct Glow {
-    enabled: bool,
-    intensity: f32,
+    readout: Entity,
 }
 
 fn bloom(world: &mut World, root: Entity, camera: Entity) {
-    let effect = Bloom::default();
+    let readout = label(world, root, "", 0., -158.);
+    world.entity_mut(readout).insert(TextFont::from_font_size(17.));
+    world.get_mut::<Camera>(camera).unwrap().clear_color = ClearColorConfig::Custom(Color::BLACK);
     world.entity_mut(camera).insert((
         Tonemapping::TonyMcMapface,
-        Glow {
-            enabled: true,
-            intensity: effect.intensity,
-        },
-        effect,
+        DebandDither::Enabled,
+        Glow { readout },
+        Bloom::default(),
     ));
     mesh(world, root, Circle::new(63.), ColorMaterial::from_color(Color::linear_rgb(12., 0.2, 1.)), -220.);
     mesh(world, root, RegularPolygon::new(76., 6), ColorMaterial::from_color(Color::linear_rgb(0.1, 2., 16.)), 220.);
@@ -191,21 +190,99 @@ fn bloom(world: &mut World, root: Entity, camera: Entity) {
         Sprite::from_color(Color::linear_rgb(1., 8., 2.), Vec2::splat(94.)),
         Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
     ));
-    label(world, root, "Space: bloom on/off     Q / A: intensity", 0., -177.);
 }
 
 fn adjust_bloom(
+    mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
-    mut cameras: Query<(&mut Glow, &mut Bloom)>,
+    mut cameras: Query<(Entity, &Glow, &mut Tonemapping, Option<&mut Bloom>)>,
+    mut labels: Query<&mut Text2d>,
 ) {
-    for (mut settings, mut bloom) in &mut cameras {
-        if keys.just_pressed(KeyCode::Space) {
-            settings.enabled = !settings.enabled;
+    for (camera, glow, mut tonemapping, effect) in &mut cameras {
+        if keys.just_pressed(KeyCode::KeyO) {
+            *tonemapping = next_tonemap(*tonemapping);
         }
-        let change = keys.pressed(KeyCode::KeyQ) as i8 - keys.pressed(KeyCode::KeyA) as i8;
-        settings.intensity = (settings.intensity + change as f32 * time.delta_secs() * 0.4).clamp(0., 1.);
-        bloom.intensity = if settings.enabled { settings.intensity } else { 0. };
+        let toggle = keys.just_pressed(KeyCode::Space);
+        let status = match effect {
+            Some(_) if toggle => {
+                commands.entity(camera).remove::<Bloom>();
+                "Space: Bloom off".to_owned()
+            }
+            Some(mut bloom) => {
+                tune_bloom(&mut bloom, &keys, time.delta_secs());
+                bloom_status(&bloom)
+            }
+            None if toggle => {
+                let bloom = Bloom::default();
+                let status = bloom_status(&bloom);
+                commands.entity(camera).insert(bloom);
+                status
+            }
+            None => "Space: Bloom off".to_owned(),
+        };
+        if let Ok(mut label) = labels.get_mut(glow.readout) {
+            let text = format!("{status}    O: Tonemapping {:?}", *tonemapping);
+            if label.0 != text {
+                label.0 = text;
+            }
+        }
+    }
+}
+
+pub(super) fn tune_bloom(bloom: &mut Bloom, keys: &ButtonInput<KeyCode>, dt: f32) {
+    use KeyCode::*;
+    let adjust = |value: &mut f32, up, down, step: f32, max| {
+        if keys.pressed(down) {
+            *value -= step;
+        }
+        if keys.pressed(up) {
+            *value += step;
+        }
+        *value = value.clamp(0., max);
+    };
+    adjust(&mut bloom.intensity, KeyQ, KeyA, dt / 10., 1.);
+    adjust(&mut bloom.low_frequency_boost, KeyW, KeyS, dt / 10., 1.);
+    adjust(&mut bloom.low_frequency_boost_curvature, KeyE, KeyD, dt / 10., 1.);
+    adjust(&mut bloom.high_pass_frequency, KeyR, KeyF, dt / 10., 1.);
+    adjust(&mut bloom.prefilter.threshold, KeyY, KeyH, dt, f32::INFINITY);
+    adjust(&mut bloom.prefilter.threshold_softness, KeyU, KeyJ, dt / 10., 1.);
+    adjust(&mut bloom.scale.x, KeyI, KeyK, dt * 2., 16.);
+    if keys.pressed(KeyT) {
+        bloom.composite_mode = BloomCompositeMode::EnergyConserving;
+    } else if keys.pressed(KeyG) {
+        bloom.composite_mode = BloomCompositeMode::Additive;
+    }
+}
+
+pub(super) fn bloom_status(bloom: &Bloom) -> String {
+    let mode = match bloom.composite_mode {
+        BloomCompositeMode::EnergyConserving => "Energy-conserving",
+        BloomCompositeMode::Additive => "Additive",
+    };
+    format!(
+        "Q/A: Intensity {:.2}    W/S: Low-frequency boost {:.2}\n\
+         E/D: Boost curvature {:.2}    R/F: High-pass frequency {:.2}\n\
+         Y/H: Threshold {:.2}    U/J: Threshold softness {:.2}\n\
+         I/K: Horizontal scale {:.2}    T/G: Mode {mode}\nSpace: Bloom on",
+        bloom.intensity, bloom.low_frequency_boost, bloom.low_frequency_boost_curvature,
+        bloom.high_pass_frequency, bloom.prefilter.threshold, bloom.prefilter.threshold_softness,
+        bloom.scale.x,
+    )
+}
+
+fn next_tonemap(current: Tonemapping) -> Tonemapping {
+    use Tonemapping::*;
+    match current {
+        Linear => AcesFitted,
+        AcesFitted => AgX,
+        AgX => BlenderFilmic,
+        BlenderFilmic => Reinhard,
+        Reinhard => ReinhardLuminance,
+        ReinhardLuminance => SomewhatBoringDisplayTransform,
+        SomewhatBoringDisplayTransform => TonyMcMapface,
+        TonyMcMapface => KhronosPbrNeutral,
+        None | KhronosPbrNeutral => Linear,
     }
 }
 
@@ -549,6 +626,65 @@ fn downsample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_bloom_controls_use_the_examples_rates_and_limits() {
+        use KeyCode::*;
+        let mut bloom = Bloom::default();
+        let mut keys = ButtonInput::default();
+        for key in [KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK] {
+            keys.press(key);
+        }
+        tune_bloom(&mut bloom, &keys, 20.);
+        assert_eq!(bloom.composite_mode, BloomCompositeMode::Additive);
+        assert_eq!(bloom.scale, Vec2::Y);
+        keys.reset_all();
+        for key in [KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI] {
+            keys.press(key);
+        }
+        tune_bloom(&mut bloom, &keys, 2.);
+        assert_eq!(bloom.composite_mode, BloomCompositeMode::EnergyConserving);
+        assert_eq!(bloom.prefilter.threshold, 2.);
+        assert_eq!(bloom.scale, Vec2::new(4., 1.));
+        let normalized = |b: &Bloom| [
+            b.intensity, b.low_frequency_boost, b.low_frequency_boost_curvature,
+            b.high_pass_frequency, b.prefilter.threshold_softness,
+        ];
+        assert_eq!(normalized(&bloom), [0.2; 5]);
+        tune_bloom(&mut bloom, &keys, 20.);
+        assert_eq!(normalized(&bloom), [1.; 5]);
+        assert_eq!(bloom.scale, Vec2::new(16., 1.));
+    }
+
+    #[test]
+    fn bloom_toggles_back_to_defaults_and_tonemapping_works_while_off() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        let root = world.spawn_empty().id();
+        let camera = world.spawn((Camera2d, ChildOf(root))).id();
+        bloom(&mut world, root, camera);
+        let readout = world.get::<Glow>(camera).unwrap().readout;
+        world.get_mut::<Bloom>(camera).unwrap().intensity = 1.;
+        let press = |world: &mut World, key| {
+            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(key);
+            world.run_system_once(adjust_bloom).unwrap();
+        };
+        press(&mut world, KeyCode::Space);
+        assert!(world.get::<Bloom>(camera).is_none());
+        assert!(world.get::<Text2d>(readout).unwrap().0.contains("Bloom off"));
+        press(&mut world, KeyCode::KeyO);
+        assert_eq!(world.get::<Tonemapping>(camera), Some(&Tonemapping::KhronosPbrNeutral));
+        press(&mut world, KeyCode::Space);
+        assert_eq!(world.get::<Bloom>(camera).unwrap().intensity, Bloom::default().intensity);
+        assert!(world.get::<Text2d>(readout).unwrap().0.contains("KhronosPbrNeutral"));
+        world.despawn(root);
+        assert!(world.get_entity(camera).is_err());
+        assert!(world.get_entity(readout).is_err());
+    }
 
     #[test]
     fn drawing_preserves_the_discs_alpha() {

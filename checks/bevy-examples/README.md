@@ -28,7 +28,7 @@ creations and updates; pose locks and revision checks still apply. Camera and HU
 are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
-retrieve starter operations: 91 build scenes from the existing components and 369 use
+retrieve starter operations: 90 build scenes from the existing components and 370 use
 the in-process examples below. The tool never runs arbitrary Rust code.
 The starter scenes represent selected behaviors, not verified reproductions. For
 example, `many_lights` and `many_materials` animate bounded grids in a separate view,
