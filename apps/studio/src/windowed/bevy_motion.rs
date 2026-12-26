@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use arcana_project::{bevy_motion::Motion, EntityId};
 use arcana_runtime::{
-    bevy_motion::{motion_for, sample},
+    bevy_motion::{motion_for, sample_since},
     scene::parse_transform,
 };
 use bevy::prelude::*;
@@ -15,6 +15,7 @@ pub(super) fn sync(
     session: Res<StudioSession>,
     time: Res<Time>,
     mut tracks: Local<HashMap<EntityId, (Transform, Motion)>>,
+    mut started: Local<HashMap<EntityId, f64>>,
     mut subjects: Query<(&LiveSubject, &mut Transform)>,
 ) {
     if session.is_changed() {
@@ -33,12 +34,16 @@ pub(super) fn sync(
                 .find_map(|c| parse_transform(&c.data))
                 .unwrap_or_default();
             if let Some(motion) = motion {
+                if previous.get(&entity.id).map(|(_, track)| &track.path) != Some(&motion.path) {
+                    started.insert(entity.id.clone(), time.elapsed_secs_f64());
+                }
                 tracks.insert(entity.id.clone(), (base, motion));
             } else {
                 // Undo/removal: restore the current authored pose, not a stale snapshot.
                 restore.insert(&entity.id, base);
             }
         }
+        started.retain(|id, _| tracks.contains_key(id));
         if !restore.is_empty() {
             for (subject, mut pose) in &mut subjects {
                 if let Some(base) = restore.get(&subject.0) {
@@ -52,7 +57,8 @@ pub(super) fn sync(
     }
     for (subject, mut pose) in &mut subjects {
         if let Some((base, motion)) = tracks.get(&subject.0) {
-            *pose = sample(*base, motion, time.elapsed_secs_f64());
+            let seconds = time.elapsed_secs_f64();
+            *pose = sample_since(*base, motion, seconds, seconds - started[&subject.0]);
         }
     }
 }

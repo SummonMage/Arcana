@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyMotion";
-pub const DESCRIBE: &str = r#"BevyMotion: any nonempty subset of {"orbit":{"center":[0,0,0],"axis":[0,1,0],"degrees_per_second":30},"spin":{"axis":[0,1,0],"degrees_per_second":90},"bob":{"axis":[0,1,0],"amplitude":0.2,"hz":1},"breathe":{"amplitude":0.1,"hz":0.5}}. Orbit and bob in world space, spin in local space; nonzero axes default to +Y. Signed nonzero speeds up to 3600 deg/s. Positive hz up to 20; positive amplitudes up to 10000 world units (bob) or 0.95 fractional scale (breathe)."#;
+pub const DESCRIBE: &str = r#"BevyMotion: any nonempty subset of {"orbit":{"center":[0,0,0],"axis":[0,1,0],"degrees_per_second":30},"spin":{"axis":[0,1,0],"degrees_per_second":90},"bob":{"axis":[0,1,0],"amplitude":0.2,"hz":1},"breathe":{"amplitude":0.1,"hz":0.5},"path":{"points":[[0,0,0],[2,1,0]],"seconds":2,"ease":"sine_in_out","playback":"ping_pong"}}. Path uses 2-128 world offsets from authored position; one-way 0.01-3600 seconds, playback once|loop|ping_pong, easing per segment linear|quad_in|quad_out|sine_in_out|cubic_in_out|smoothstep|bounce_out. Orbit and bob in world space, spin in local space; nonzero axes default to +Y. Signed nonzero speeds up to 3600 deg/s. Positive hz up to 20; positive amplitudes up to 10000 world units (bob) or 0.95 fractional scale (breathe)."#;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +13,40 @@ pub struct Motion {
     pub spin: Option<Spin>,
     pub bob: Option<Bob>,
     pub breathe: Option<Breathe>,
+    pub path: Option<MotionPath>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionPath {
+    pub points: Vec<[f32; 3]>,
+    pub seconds: f32,
+    #[serde(default)]
+    pub ease: Easing,
+    #[serde(default)]
+    pub playback: Playback,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Playback {
+    Once,
+    Loop,
+    #[default]
+    PingPong,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Easing {
+    #[default]
+    Linear,
+    SineInOut,
+    QuadIn,
+    QuadOut,
+    CubicInOut,
+    Smoothstep,
+    BounceOut,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +102,18 @@ impl Motion {
             return None;
         }
         let motion = Self::deserialize(data).ok()?;
+        if let Some(path) = &motion.path {
+            if !(2..=128).contains(&path.points.len())
+                || !(0.01..=3600.0).contains(&path.seconds)
+                || path
+                    .points
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.abs() > 1e5)
+            {
+                return None;
+            }
+        }
         if let Some(orbit) = &motion.orbit {
             if !orbit.center.iter().all(|v| v.abs() <= 1e6)
                 || !axis_valid(orbit.axis)

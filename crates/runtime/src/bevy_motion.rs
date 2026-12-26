@@ -52,7 +52,17 @@ fn rotation(seconds: f64, axis: [f32; 3], degrees_per_second: f32) -> Quat {
 }
 
 /// Sample from the authored pose, never the previous frame's transform.
-pub fn sample(mut pose: Transform, motion: &Motion, seconds: f64) -> Transform {
+pub fn sample(pose: Transform, motion: &Motion, seconds: f64) -> Transform {
+    sample_since(pose, motion, seconds, seconds)
+}
+
+pub fn sample_since(
+    mut pose: Transform,
+    motion: &Motion,
+    seconds: f64,
+    path_seconds: f64,
+) -> Transform {
+    use arcana_project::bevy_motion::{Easing, Playback};
     if let Some(orbit) = &motion.orbit {
         let center = Vec3::from_array(orbit.center);
         let turn = rotation(seconds, orbit.axis, orbit.degrees_per_second);
@@ -65,6 +75,29 @@ pub fn sample(mut pose: Transform, motion: &Motion, seconds: f64) -> Transform {
         let offset = bob.amplitude * phase(seconds, bob.hz.into()).sin();
         pose.translation += Vec3::from_array(bob.axis).normalize() * offset;
     }
+    if let Some(path) = &motion.path {
+        let t = path_seconds / f64::from(path.seconds);
+        let progress = match path.playback {
+            Playback::Once => t.clamp(0., 1.),
+            Playback::Loop => t.rem_euclid(1.),
+            Playback::PingPong => 1. - (t.rem_euclid(2.) - 1.).abs(),
+        };
+        let segments = path.points.len() - 1;
+        let position = progress * segments as f64;
+        let i = (position as usize).min(segments - 1);
+        let u = (position - i as f64) as f32;
+        let curve = match path.ease {
+            Easing::Linear => None,
+            Easing::SineInOut => Some(EaseFunction::SineInOut),
+            Easing::QuadIn => Some(EaseFunction::QuadraticIn),
+            Easing::QuadOut => Some(EaseFunction::QuadraticOut),
+            Easing::CubicInOut => Some(EaseFunction::CubicInOut),
+            Easing::Smoothstep => Some(EaseFunction::SmoothStep),
+            Easing::BounceOut => Some(EaseFunction::BounceOut),
+        };
+        let u = curve.and_then(|f| f.sample(u)).unwrap_or(u);
+        pose.translation += Vec3::from(path.points[i]).lerp(Vec3::from(path.points[i + 1]), u);
+    }
     if let Some(breathe) = &motion.breathe {
         pose.scale *= 1.0 + breathe.amplitude * phase(seconds, breathe.hz.into()).sin();
     }
@@ -74,6 +107,33 @@ pub fn sample(mut pose: Transform, motion: &Motion, seconds: f64) -> Transform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_interpolates_offsets_and_respects_endpoints_without_drift() {
+        for (mode, expected) in [("once", 13.), ("loop", 10.), ("ping_pong", 13.)] {
+            let motion = Motion::from_data(&serde_json::json!({"path":{
+                "points":[[0,0,0],[1,0,0],[3,0,0]],"seconds":2,"playback":mode,"ease":"quad_in"
+            }}))
+            .unwrap();
+            let x = |t| {
+                sample(Transform::from_xyz(10., 0., 0.), &motion, t)
+                    .translation
+                    .x
+            };
+            assert_eq!(x(0.5), 10.25);
+            assert_eq!(x(1.), 11.);
+            assert_eq!(x(2.), expected);
+            if mode == "ping_pong" {
+                assert_eq!(x(3.5), x(0.5));
+            }
+        }
+        for points in [serde_json::json!([]), serde_json::json!([[0, 0, 0]])] {
+            assert!(
+                Motion::from_data(&serde_json::json!({"path":{"points":points,"seconds":2}}))
+                    .is_none()
+            );
+        }
+    }
     use serde_json::json;
     use std::time::Duration;
 
