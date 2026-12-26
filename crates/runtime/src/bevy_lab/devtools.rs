@@ -3,6 +3,7 @@ use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{visibility::RenderLayers, RenderTarget, ScalingMode},
+    diagnostic::DEFAULT_MAX_HISTORY_LENGTH,
     ecs::{
         archetype::Archetypes,
         entity::Entities,
@@ -14,10 +15,13 @@ use bevy::{
     text::LineBreak,
     ui::ColorStop,
 };
+use std::collections::VecDeque;
 
 const LAYER: RenderLayers = RenderLayers::layer(25);
 const NIGHT: Color = Color::srgb(0.025, 0.05, 0.11);
 const MINT: Color = Color::srgb(0.31, 0.94, 0.78);
+const GREEN: Color = Color::srgb(0., 1., 0.);
+const RED: Color = Color::srgb(1., 0., 0.);
 const GOLD: Color = Color::srgb(1., 0.65, 0.2);
 const BLUE: Color = Color::srgb(0.2, 0.43, 0.94);
 
@@ -28,6 +32,12 @@ struct Meter {
     frames: u32,
     longest: f32,
 }
+
+#[derive(Component)]
+struct AssetCounters;
+
+#[derive(Component, Default)]
+struct FrameGraph(VecDeque<f32>);
 
 #[derive(Component)]
 struct SchedulePanel;
@@ -74,6 +84,8 @@ pub(super) fn plugin(app: &mut App) {
         Update,
         (
             meters.run_if(any_with_component::<Meter>),
+            asset_counters.run_if(any_with_component::<AssetCounters>),
+            frame_graph.run_if(any_with_component::<FrameGraph>),
             edit.run_if(any_with_component::<Inspector>),
             pan.run_if(any_with_component::<Grid>),
             (
@@ -94,15 +106,7 @@ pub(super) fn plugin(app: &mut App) {
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     match id {
-        "fps_overlay" | "diagnostics_overlay" => {
-            commands.spawn((
-                panel(root),
-                Meter {
-                    detailed: id == "diagnostics_overlay",
-                    ..default()
-                },
-            ));
-        }
+        "fps_overlay" | "diagnostics_overlay" => overlay(commands, root, id == "diagnostics_overlay"),
         "schedule_data" => {
             commands.spawn((panel(root), SchedulePanel));
         }
@@ -204,23 +208,100 @@ fn panel(root: Entity) -> impl Bundle {
     )
 }
 
+fn overlay(commands: &mut Commands, root: Entity, detailed: bool) {
+    let stack = commands.spawn((
+        ChildOf(root),
+        ZIndex(10),
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(16),
+            left: percent(6),
+            width: percent(88),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Start,
+            ..default()
+        },
+    )).id();
+    let row = || (
+        ChildOf(stack),
+        Pickable::IGNORE,
+        Node { max_width: percent(100), padding: UiRect::all(px(8)), ..default() },
+        BackgroundColor(Color::srgba(0.015, 0.032, 0.075, 0.93)),
+    );
+    commands.spawn((
+        row(),
+        Meter { detailed, ..default() },
+        Text::new("FPS: —"),
+        TextColor(if detailed { MINT } else { GREEN }),
+        TextFont::from_font_size(if detailed { 17. } else { 42. }),
+    ));
+    if detailed {
+        commands.spawn((
+            row(),
+            AssetCounters,
+            Text::new("Assets: waiting for first frame"),
+            TextColor(MINT),
+            TextFont::from_font_size(17.),
+        ));
+    } else {
+        let graph = commands.spawn((
+            ChildOf(stack),
+            Pickable::IGNORE,
+            FrameGraph::default(),
+            Node {
+                width: px(240),
+                max_width: percent(100),
+                height: px(60),
+                align_items: AlignItems::End,
+                ..default()
+            },
+            BackgroundColor(NIGHT),
+        )).id();
+        for _ in 0..DEFAULT_MAX_HISTORY_LENGTH {
+            commands.spawn((
+                ChildOf(graph),
+                Pickable::IGNORE,
+                Node { height: px(0), ..default() },
+                BackgroundColor::default(),
+            ));
+        }
+    }
+}
+
+fn toggle(node: &mut Node) {
+    node.display = if node.display == Display::None { Display::Flex } else { Display::None };
+}
+
 fn meters(
     time: Res<Time<Real>>,
     keys: Res<ButtonInput<KeyCode>>,
     blocked: Option<Res<ControlsBlocked>>,
     entities: &Entities,
     archetypes: &Archetypes,
-    meshes: Option<Res<Assets<Mesh>>>,
-    images: Option<Res<Assets<Image>>>,
-    mut panels: Query<(&mut Meter, &mut Text, &mut Node)>,
+    mut panels: Query<(&mut Meter, &mut Text, &mut Node, &mut TextColor, &mut TextFont)>,
 ) {
-    for (mut meter, mut text, mut node) in &mut panels {
-        if !blocked.as_deref().is_some_and(|b| b.0) && keys.just_pressed(KeyCode::KeyF) {
-            node.display = if node.display == Display::None {
-                Display::Flex
+    for (mut meter, mut text, mut node, mut color, mut font) in &mut panels {
+        if !blocked.as_deref().is_some_and(|b| b.0) {
+            if meter.detailed {
+                if keys.just_pressed(KeyCode::KeyF) {
+                    toggle(&mut node);
+                }
             } else {
-                Display::None
-            };
+                if keys.just_pressed(KeyCode::Digit1) {
+                    color.0 = if color.0 == GREEN { RED } else { GREEN };
+                }
+                if let FontSize::Px(size) = font.font_size {
+                    let step = i8::from(keys.just_pressed(KeyCode::Digit3))
+                        - i8::from(keys.just_pressed(KeyCode::Digit2));
+                    if step != 0 {
+                        font.font_size = FontSize::Px((size + 2. * f32::from(step)).max(2.));
+                    }
+                }
+                if keys.just_pressed(KeyCode::Digit4) {
+                    toggle(&mut node);
+                }
+            }
         }
         let dt = time.delta_secs();
         if dt <= 0. {
@@ -229,25 +310,81 @@ fn meters(
         meter.frames += 1;
         meter.elapsed += dt;
         meter.longest = meter.longest.max(dt);
-        if meter.elapsed < 0.25 {
+        if meter.elapsed < 0.1 {
             continue;
         }
         let fps = meter.frames as f32 / meter.elapsed;
-        text.0 = format!("{fps:.1} FPS   /   {:.2} ms", 1000. / fps);
         if meter.detailed {
-            text.0.push_str(&format!(
-                "\nPeak frame   {:.2} ms\nEntities   {}     Archetypes   {}",
+            text.0 = format!(
+                "{fps:.1} FPS   /   {:.2} ms\nPeak frame   {:.2} ms\nEntities   {}     Archetypes   {}",
+                1000. / fps,
                 meter.longest * 1000.,
                 entities.count_spawned(),
                 archetypes.len()
-            ));
-            if let (Some(meshes), Some(images)) = (&meshes, &images) {
-                text.0.push_str(&format!("\nMeshes   {}     Images   {}", meshes.len(), images.len()));
-            }
+            );
+        } else {
+            text.0 = format!("FPS: {fps:.2}");
         }
         meter.frames = 0;
         meter.elapsed = 0.;
         meter.longest = 0.;
+    }
+}
+
+fn asset_counters(
+    time: Res<Time<Real>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    meshes: Option<Res<Assets<Mesh>>>,
+    materials: Option<Res<Assets<StandardMaterial>>>,
+    images: Option<Res<Assets<Image>>>,
+    mut rows: Query<(&mut Text, &mut Node), With<AssetCounters>>,
+) {
+    for (mut text, mut node) in &mut rows {
+        if !blocked.as_deref().is_some_and(|b| b.0) && keys.just_pressed(KeyCode::KeyM) {
+            toggle(&mut node);
+        }
+        if time.delta().is_zero() {
+            continue;
+        }
+        if let (Some(meshes), Some(materials), Some(images)) = (&meshes, &materials, &images) {
+            let counts = format!("Meshes   {}     Materials   {}     Images   {}",
+                meshes.len(), materials.len(), images.len());
+            if text.0 != counts {
+                text.0 = counts;
+            }
+        }
+    }
+}
+
+fn frame_graph(
+    time: Res<Time<Real>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut graphs: Query<(&mut FrameGraph, &mut Node, &Children)>,
+    mut bars: Query<(&mut Node, &mut BackgroundColor), Without<FrameGraph>>,
+) {
+    for (mut history, mut graph, children) in &mut graphs {
+        if !blocked.as_deref().is_some_and(|b| b.0) && keys.just_released(KeyCode::Digit5) {
+            toggle(&mut graph);
+        }
+        let dt = time.delta_secs();
+        if dt <= 0. {
+            continue;
+        }
+        if history.0.len() == DEFAULT_MAX_HISTORY_LENGTH {
+            history.0.pop_front();
+        }
+        history.0.push_back(dt);
+        // Match the example's 144 Hz target, 30 Hz floor and time-proportional widths.
+        let total = history.0.iter().sum::<f32>();
+        for (child, &sample) in children.iter().zip(&history.0) {
+            let Ok((mut node, mut color)) = bars.get_mut(child) else { continue };
+            let fraction = (sample * 30.).min(1.);
+            node.width = percent(100. * sample / total);
+            node.height = percent(100. * 0.5_f32.powf(1. / (144. * 1.2 * sample)));
+            color.0 = Color::linear_rgb(fraction, 1. - fraction, 0.);
+        }
     }
 }
 
@@ -700,6 +837,90 @@ mod tests {
         assert!(text.0.starts_with("8.0 FPS   /   125.00 ms"));
         assert!(text.0.contains("Archetypes"));
         assert_ne!(node.display, Display::None);
+    }
+
+    fn only<T: Component>(world: &mut World) -> Entity {
+        world.query_filtered::<Entity, With<T>>().single(world).unwrap()
+    }
+
+    fn press(app: &mut App, codes: &[KeyCode]) {
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            for &code in codes {
+                keys.press(code);
+            }
+        }
+        app.update();
+    }
+
+    #[test]
+    fn diagnostics_toggle_independently_and_track_real_assets() {
+        let (mut app, _) = setup("diagnostics_overlay");
+        let frames = only::<Meter>(app.world_mut());
+        let assets = only::<AssetCounters>(app.world_mut());
+        app.update();
+        assert!(app.world().get::<Text>(assets).unwrap().contains("waiting for first frame"));
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_millis(20));
+        let host = app.world_mut().spawn((Text::new("host"), Node::default())).id();
+        let _mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+        let _material = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+        app.insert_resource(ControlsBlocked(true));
+        press(&mut app, &[KeyCode::KeyM]);
+        assert_eq!(app.world().get::<Node>(assets).unwrap().display, Display::Flex);
+        assert!(app.world().get::<Text>(assets).unwrap().0.starts_with("Meshes   1     Materials   1"));
+        app.insert_resource(ControlsBlocked(false));
+        press(&mut app, &[KeyCode::KeyF]);
+        assert_eq!(app.world().get::<Node>(frames).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(assets).unwrap().display, Display::Flex);
+        press(&mut app, &[KeyCode::KeyM, KeyCode::KeyF]);
+        assert_eq!(app.world().get::<Node>(frames).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(assets).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(host).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Text>(host).unwrap().0, "host");
+    }
+
+    #[test]
+    fn fps_shortcuts_style_the_text_and_toggle_graph_on_release() {
+        use KeyCode::*;
+        let (mut app, _) = setup("fps_overlay");
+        let meter = only::<Meter>(app.world_mut());
+        let graph = only::<FrameGraph>(app.world_mut());
+        app.insert_resource(ControlsBlocked(true));
+        press(&mut app, &[Digit1, Digit2, Digit4, Digit5]);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(Digit5);
+        app.update();
+        assert_eq!(app.world().get::<TextColor>(meter).unwrap().0, GREEN);
+        assert_eq!(app.world().get::<Node>(meter).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<TextFont>(meter).unwrap().font_size, FontSize::Px(42.));
+        app.insert_resource(ControlsBlocked(false));
+        press(&mut app, &[Digit1, Digit2, Digit4, Digit5]);
+        assert_eq!(app.world().get::<TextColor>(meter).unwrap().0, RED);
+        assert_eq!(app.world().get::<TextFont>(meter).unwrap().font_size, FontSize::Px(40.));
+        assert_eq!(app.world().get::<Node>(meter).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(graph).unwrap().display, Display::Flex);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(Digit5);
+            keys.press(Digit3);
+            keys.release(Digit4);
+            keys.press(Digit4);
+        }
+        app.update();
+        assert_eq!(app.world().get::<TextFont>(meter).unwrap().font_size, FontSize::Px(42.));
+        assert_eq!(app.world().get::<Node>(meter).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(graph).unwrap().display, Display::None);
+        assert!(app.world().get::<FrameGraph>(graph).unwrap().0.is_empty());
+        assert_eq!(app.world().get::<Text>(meter).unwrap().0, "FPS: —");
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_millis(125));
+        press(&mut app, &[]);
+        assert_eq!(app.world().get::<Text>(meter).unwrap().0, "FPS: 8.00");
+        let bar = app.world().get::<Children>(graph).unwrap()[0];
+        assert_eq!(app.world().get::<Node>(bar).unwrap().width, percent(100));
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::ZERO);
+        app.update();
+        assert_eq!(app.world().get::<FrameGraph>(graph).unwrap().0.len(), 1);
     }
 
     #[test]

@@ -6,7 +6,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "feathers_counter" => "Use the Feathers buttons to subtract or add one.",
         "feathers_dock" => "Select a tab or drag it to the other pane header.",
         "feathers_number_input" => "Type a number, then use - or + to step by 1 or 0.01.",
-        "testbed_feathers" => "Compare normal, selected and disabled controls with Tab.",
+        "testbed_feathers" => "Space cycles buttons, checkboxes, radios, switches and sliders, including disabled states.",
         _ => return None,
     };
     Some(super::lab(id, caption))

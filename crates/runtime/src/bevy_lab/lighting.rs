@@ -1,13 +1,17 @@
 //! Self-contained lighting examples. The lab's UI owns the render target and
 //! cameras, so closing it never needs to undo changes to a Studio camera.
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{CameraOutputMode, RenderTarget, Viewport, visibility::RenderLayers},
-    light::{IrradianceVolume, LightProbe, Skybox},
+    light::{AmbientLight, GeneratedEnvironmentMapLight, IrradianceVolume, LightProbe, Skybox},
     pbr::Lightmap,
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    ui::FocusPolicy,
+    render::render_resource::{
+        Extent3d, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+        TextureViewDimension,
+    },
+    ui::{FocusPolicy, RelativeCursorPosition},
 };
 
 const STAGE: RenderLayers = RenderLayers::layer(35);
@@ -28,6 +32,35 @@ enum Demo {
 struct Screen;
 
 #[derive(Component)]
+struct Orbit(bool);
+
+#[derive(Component)]
+struct VolumeDemo {
+    screen: Entity,
+    probe: Entity,
+    volume: IrradianceVolume,
+    model: Entity,
+    sphere: Entity,
+    fox: Entity,
+    voxels: Entity,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReflectionMode {
+    Local,
+    Generated,
+    Baked,
+}
+
+#[derive(Component)]
+struct ReflectionDemo {
+    mode: ReflectionMode,
+    probes: [(Entity, EnvironmentMapLight); 2],
+    world: EnvironmentMapLight,
+    material: Handle<StandardMaterial>,
+}
+
+#[derive(Component)]
 struct Quadrant(u32);
 
 #[derive(Component)]
@@ -38,7 +71,10 @@ enum Motion {
 }
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (setup, resize, animate).chain());
+    app.add_systems(
+        Update,
+        (setup, resize, animate, orbit, volume_input, reflection_input).chain(),
+    );
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -118,7 +154,7 @@ fn setup(
     for (root, &demo) in &roots {
         let size = UVec2::new(960, 540);
         let screen = images.add(target(size));
-        commands.spawn((
+        let screen_node = commands.spawn((
             Screen,
             Node {
                 position_type: PositionType::Absolute,
@@ -130,7 +166,7 @@ fn setup(
             Pickable::IGNORE,
             FocusPolicy::Pass,
             ChildOf(root),
-        ));
+        )).id();
         let split = demo == Demo::Split;
         let eyes = [
             Vec3::new(0., 2.6, 6.),
@@ -138,8 +174,14 @@ fn setup(
             Vec3::new(-5., 1., -3.),
             Vec3::new(0., 6., -0.1),
         ];
+        let main_view = commands.spawn_empty().id();
         for i in 0..if split { 4 } else { 1 } {
-            let mut view = commands.spawn((
+            let mut view = if i == 0 {
+                commands.entity(main_view)
+            } else {
+                commands.spawn_empty()
+            };
+            view.insert((
                 Camera3d::default(),
                 Camera {
                     order: -10 + i as isize,
@@ -186,7 +228,7 @@ fn setup(
             } else {
                 0.
             },
-            perceptual_roughness: 0.21,
+            perceptual_roughness: if demo == Demo::Probes { 0.2 } else { 0.21 },
             ..default()
         });
         let object = |x| {
@@ -205,28 +247,62 @@ fn setup(
             Demo::Probes => {
                 commands.spawn((object(0.), Motion::Sweep));
                 // Meet at x = 0 so the sphere crosses directly from warm to cool.
-                for x in [-1.5, 1.5] {
-                    commands.spawn((
+                let probes = [-1.5, 1.5].map(|x| {
+                    let map = environment(&mut images, x < 0.);
+                    let probe = commands.spawn((
                         LightProbe::default(),
-                        environment(&mut images, x < 0.),
+                        map.clone(),
                         Transform::from_xyz(x, 0., 0.).with_scale(Vec3::new(3., 4., 4.)),
                         STAGE,
                         ChildOf(root),
-                    ));
-                }
+                    )).id();
+                    (probe, map)
+                });
+                let world = reflection_map(&mut images);
+                commands.entity(main_view).insert((
+                    Orbit(false),
+                    world.clone(),
+                    ReflectionDemo {
+                        mode: ReflectionMode::Local,
+                        probes,
+                        world,
+                        material: white,
+                    },
+                ));
             }
             Demo::Volume => {
-                commands.spawn((object(0.), Motion::Sweep));
-                commands.spawn((
+                commands.entity(screen_node).insert(RelativeCursorPosition::default());
+                let model = commands.spawn((
+                    Transform::default(), Visibility::Inherited, Motion::Sweep, ChildOf(root),
+                )).id();
+                let sphere = commands.spawn((
+                    Mesh3d(sphere), MeshMaterial3d(white), STAGE, ChildOf(model),
+                )).id();
+                let fox = commands.spawn((
+                    Transform::from_xyz(0., -0.86, 0.),
+                    Visibility::Hidden,
+                    ChildOf(model),
+                )).id();
+                commands.queue(move |world: &mut World| {
+                    super::foxes::Fox::new(world).attach(world, fox, STAGE);
+                });
+                let volume = IrradianceVolume {
+                    voxels: images.add(irradiance()),
+                    intensity: 1800.,
+                    ..default()
+                };
+                let probe = commands.spawn((
                     LightProbe::default(),
-                    IrradianceVolume {
-                        voxels: images.add(irradiance()),
-                        intensity: 1800.,
-                        ..default()
-                    },
-                    Transform::from_scale(Vec3::new(6., 4., 5.)),
+                    volume.clone(),
+                    Transform::from_scale(VOLUME_SIZE),
                     STAGE,
                     ChildOf(root),
+                )).id();
+                let voxels = voxel_grid(&mut commands, root, &mut meshes, &mut materials);
+                commands.entity(main_view).insert((
+                    Orbit(true),
+                    AmbientLight { brightness: 0., ..default() },
+                    VolumeDemo { screen: screen_node, probe, volume, model, sphere, fox, voxels },
                 ));
             }
             Demo::Baked | Demo::Mixed => {
@@ -330,6 +406,192 @@ fn environment(images: &mut Assets<Image>, warm: bool) -> EnvironmentMapLight {
     .with_intensity(1700.)
 }
 
+// The 1×1 gradient maps used by the local probes have no mip chain to filter.
+// Give the generated mode a real power-of-two HDR source with bright windows.
+fn reflection_map(images: &mut Assets<Image>) -> EnvironmentMapLight {
+    const SIZE: u32 = 128;
+    let mut source = Image::new_fill(
+        Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 6 },
+        TextureDimension::D2,
+        &[0; 8],
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::default(),
+    );
+    source.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    source.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    for face in 0..6 {
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let light = match face {
+                    2 => 0.7,
+                    3 => 0.04,
+                    _ if (32..96).contains(&x) && (30..64).contains(&y) => 3.,
+                    _ => 0.14,
+                };
+                source.set_color_at_3d(x, y, face, Color::linear_rgb(light, light * 0.9, light * 0.7)).unwrap();
+            }
+        }
+    }
+    let mut map = environment(images, false);
+    map.specular_map = images.add(source);
+    map
+}
+
+const VOLUME_SIZE: Vec3 = Vec3::new(6., 4., 5.);
+
+fn voxel_grid(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> Entity {
+    let grid = commands.spawn((Transform::default(), Visibility::Hidden, ChildOf(root))).id();
+    let point = meshes.add(Sphere::new(0.055));
+    for x in 0..8 {
+        let t = x as f32 / 7.;
+        let material = materials.add(StandardMaterial {
+            base_color: Color::linear_rgb(1. - t, (32. + 92. * t) / 255., t),
+            unlit: true,
+            ..default()
+        });
+        for y in 0..4 {
+            for z in 0..4 {
+                let position = (Vec3::new(x as f32, y as f32, z as f32) + 0.5)
+                    / Vec3::new(8., 4., 4.) - 0.5;
+                commands.spawn((
+                    Mesh3d(point.clone()), MeshMaterial3d(material.clone()),
+                    Transform::from_translation(position * VOLUME_SIZE),
+                    STAGE, ChildOf(grid),
+                ));
+            }
+        }
+    }
+    grid
+}
+
+fn orbit(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    time: Option<Res<Time>>,
+    mut cameras: Query<(&mut Orbit, &mut Transform)>,
+) {
+    let toggle = !blocked.is_some_and(|b| b.0)
+        && keys.is_some_and(|k| k.just_pressed(KeyCode::Enter));
+    for (mut rotating, mut transform) in &mut cameras {
+        if toggle {
+            rotating.0 = !rotating.0;
+        }
+        if rotating.0 {
+            if let Some(time) = &time {
+                transform.rotate_around(Vec3::ZERO, Quat::from_rotation_y(0.2 * time.delta_secs()));
+            }
+        }
+    }
+}
+
+fn reflection_input(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut views: Query<(Entity, &mut ReflectionDemo)>,
+    materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    let Some(mut materials) = materials else { return };
+    let Some(keys) = keys.filter(|_| !blocked.is_some_and(|b| b.0)) else { return };
+    let delta = if keys.pressed(KeyCode::ArrowUp) {
+        0.01
+    } else if keys.pressed(KeyCode::ArrowDown) {
+        -0.01
+    } else {
+        0.
+    };
+    for (camera, mut demo) in &mut views {
+        if delta != 0. {
+            if let Some(mut material) = materials.get_mut(&demo.material) {
+                material.perceptual_roughness = (material.perceptual_roughness + delta).clamp(0., 1.);
+            }
+        }
+        if !keys.just_pressed(KeyCode::Space) {
+            continue;
+        }
+        demo.mode = match demo.mode {
+            ReflectionMode::Local => {
+                for (probe, _) in &demo.probes {
+                    commands.entity(*probe).remove::<EnvironmentMapLight>();
+                }
+                commands.entity(camera).remove::<EnvironmentMapLight>().insert(
+                    GeneratedEnvironmentMapLight {
+                        environment_map: demo.world.specular_map.clone(),
+                        intensity: demo.world.intensity,
+                        ..default()
+                    }
+                );
+                ReflectionMode::Generated
+            }
+            ReflectionMode::Generated => {
+                commands.entity(camera).remove::<GeneratedEnvironmentMapLight>().insert(demo.world.clone());
+                ReflectionMode::Baked
+            }
+            ReflectionMode::Baked => {
+                for (probe, map) in &demo.probes {
+                    commands.entity(*probe).insert(map.clone());
+                }
+                ReflectionMode::Local
+            }
+        };
+    }
+}
+
+fn volume_input(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut views: Query<(&VolumeDemo, &Camera, &GlobalTransform, &mut AmbientLight)>,
+    screens: Query<&RelativeCursorPosition, With<Screen>>,
+    volumes: Query<&IrradianceVolume>,
+    mut visibility: Query<&mut Visibility>,
+    mut transforms: Query<&mut Transform>,
+) {
+    if blocked.is_some_and(|b| b.0) {
+        return;
+    }
+    let pressed = |key| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
+    for (demo, camera, global, mut ambient) in &mut views {
+        if pressed(KeyCode::Space) {
+            if volumes.contains(demo.probe) {
+                commands.entity(demo.probe).remove::<IrradianceVolume>();
+                ambient.brightness = 0.06 * demo.volume.intensity;
+            } else {
+                commands.entity(demo.probe).insert(demo.volume.clone());
+                ambient.brightness = 0.;
+            }
+        }
+        if pressed(KeyCode::Tab) {
+            for entity in [demo.sphere, demo.fox] {
+                visibility.get_mut(entity).unwrap().toggle_inherited_hidden();
+            }
+        }
+        if pressed(KeyCode::Backspace) {
+            visibility.get_mut(demo.voxels).unwrap().toggle_inherited_hidden();
+        }
+        if !buttons.as_ref().is_some_and(|buttons| buttons.pressed(MouseButton::Left)) {
+            continue;
+        }
+        let Ok(screen) = screens.get(demo.screen) else { continue };
+        let Some(position) = screen.normalized.filter(|_| screen.cursor_over()) else { continue };
+        let Some(size) = camera.logical_viewport_size() else { continue };
+        let Ok(ray) = camera.viewport_to_world(global, (position + 0.5) * size) else { continue };
+        let Some(distance) = ray.intersect_plane(Vec3::NEG_Y * 0.86, InfinitePlane3d::new(Vec3::Y)) else { continue };
+        let point = ray.get_point(distance);
+        transforms.get_mut(demo.model).unwrap().translation = Vec3::new(point.x, 0., point.z);
+        commands.entity(demo.model).remove::<Motion>();
+    }
+}
+
 // Bevy packs six ambient cube faces into a 1×2×3 grid of voxel blocks.
 fn irradiance() -> Image {
     let mut pixels = Vec::new();
@@ -424,6 +686,9 @@ mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.init_resource::<Assets<Image>>();
             world.init_resource::<Assets<StandardMaterial>>();
+            world.init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>();
+            world.init_resource::<Assets<AnimationClip>>();
+            world.init_resource::<Assets<AnimationGraph>>();
             let scene = world.spawn(Camera3d::default()).id();
             let root = world
                 .spawn((Node::default(), Transform::default(), UiTargetCamera(scene)))

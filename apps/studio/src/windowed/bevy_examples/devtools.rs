@@ -1,7 +1,7 @@
 pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     let caption = match id {
-        "fps_overlay" => "Frame rate and frame time • F toggles overlay",
-        "diagnostics_overlay" => "Live timing, ECS and asset counters • F toggles overlay",
+        "fps_overlay" => "1 color • 2 smaller • 3 larger • 4 FPS text • 5 frame time graph",
+        "diagnostics_overlay" => "F toggles timing and ECS • M toggles mesh, material and image counts",
         "schedule_data" => "Update schedule • in-memory dependencies • Space refreshes",
         "infinite_grid" => "Perspective grid • arrows pan • P toggles lines",
         "infinite_grid_2d" => "Orthographic grid • arrows pan • +/- zoom • P toggles lines",

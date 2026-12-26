@@ -5,7 +5,7 @@ use bevy::{
         containers::{pane, pane_body, pane_header},
         controls::{
             ButtonVariant, FeathersButton, FeathersCheckbox, FeathersNumberInput, FeathersSlider,
-            FeathersToggleSwitch, NumberInputPrecision, NumberInputStep, NumberInputValue,
+            FeathersRadio, FeathersToggleSwitch, NumberInputPrecision, NumberInputStep, NumberInputValue,
         },
         dark_theme::create_dark_theme,
         display::{caption, label},
@@ -17,11 +17,12 @@ use bevy::{
     prelude::*,
     text::FontSource,
     ui::{Checked, InteractionDisabled},
-    ui_widgets::{Activate, SliderValue, ValueChange, checkbox_self_update, slider_self_update},
+    ui_widgets::{Activate, RadioGroup, SliderValue, ValueChange, checkbox_self_update, radio_self_update, slider_self_update},
 };
 
 pub(super) fn plugin(app: &mut App) {
     // widgets::plugin already installs tab navigation.
+    app.add_systems(Update, cycle_testbed);
     if !app.is_plugin_added::<FeathersCorePlugin>() {
         if !app.world().contains_resource::<UiTheme>() {
             app.insert_resource(UiTheme(create_dark_theme()));
@@ -155,6 +156,39 @@ fn numbers(commands: &mut Commands, panel: Entity) {
 }
 
 #[test]
+fn cycling_testbed_replaces_controls_and_respects_blocked_input() {
+    use crate::bevy_controls::ControlsBlocked;
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::scene::ScenePlugin))
+        .init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<bevy::feathers::controls::UnitsRegistry>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_asset::<Font>()
+        .init_asset::<Image>()
+        .insert_resource(ControlsBlocked(true))
+        .add_systems(Update, cycle_testbed);
+    app.insert_resource(UiTheme(create_dark_theme()));
+    let panel = app.world_mut().spawn(Node::default()).id();
+    testbed(&mut app.world_mut().commands(), panel);
+    app.world_mut().flush();
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+    app.update();
+    assert_eq!(app.world().get::<TestPage>(panel).unwrap().0, 0);
+    app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+    for page in [1, 2, 3, 4, 0] {
+        let old = app.world().get::<Children>(panel).unwrap()[1];
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Space);
+        app.update();
+        assert!(app.world().get_entity(old).is_err());
+        assert_eq!(app.world().get::<TestPage>(panel).unwrap().0, page);
+        let row = app.world().get::<Children>(panel).unwrap()[1];
+        assert_eq!(app.world().get::<Children>(row).unwrap().len(), 3);
+    }
+}
+
+#[test]
 fn number_buttons_step_from_the_edited_value() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::scene::ScenePlugin))
@@ -219,7 +253,71 @@ fn gallery(commands: &mut Commands, panel: Entity) {
         .observe(slider_self_update);
 }
 
+#[derive(Component)]
+struct TestPage(usize);
+
 fn testbed(commands: &mut Commands, panel: Entity) {
+    commands.entity(panel).insert(TestPage(0));
+    draw_page(commands, panel, 0);
+}
+
+fn cycle_testbed(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    mut focus: Option<ResMut<bevy::input_focus::InputFocus>>,
+    parents: Query<&ChildOf>,
+    mut pages: Query<(Entity, &mut TestPage)>,
+) {
+    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::Space)) {
+        return;
+    }
+    for (panel, mut page) in &mut pages {
+        if let Some(focus) = focus.as_deref_mut() {
+            if focus.get().is_some_and(|id| parents.iter_ancestors(id).any(|e| e == panel)) {
+                focus.clear();
+            }
+        }
+        commands.entity(panel).despawn_related::<Children>();
+        page.0 = (page.0 + 1) % 5;
+        draw_page(&mut commands, panel, page.0);
+    }
+}
+
+fn draw_page(commands: &mut Commands, panel: Entity, page: usize) {
+    let title = ["Buttons", "Checkboxes", "Radio buttons", "Toggle switches", "Sliders"][page];
+    commands.spawn_scene(label(title)).insert(ChildOf(panel));
+    if page != 0 {
+        let controls = row(commands, panel);
+        if page == 2 {
+            commands.entity(controls).insert(RadioGroup).observe(radio_self_update);
+        }
+        for (index, name) in ["First", "Second", "Disabled"].into_iter().enumerate() {
+            let id = match page {
+                1 => commands.spawn_scene(bsn! {
+                    @FeathersCheckbox { @caption: bsn! { @caption(name) } }
+                }).observe(checkbox_self_update).id(),
+                2 => commands.spawn_scene(bsn! {
+                    @FeathersRadio { @caption: bsn! { @caption(name) } }
+                }).id(),
+                3 => commands.spawn_scene(bsn! { @FeathersToggleSwitch })
+                    .observe(checkbox_self_update).id(),
+                _ => commands.spawn_scene(bsn! {
+                    @FeathersSlider
+                    SliderValue(0.25)
+                    Node { width: px(80) }
+                }).observe(slider_self_update).id(),
+            };
+            commands.entity(id).insert(ChildOf(controls));
+            if index == 1 && page != 4 {
+                commands.entity(id).insert(Checked);
+            }
+            if index == 2 {
+                commands.entity(id).insert(InteractionDisabled);
+            }
+        }
+        return;
+    }
     let buttons = row(commands, panel);
     let checks = row(commands, panel);
     for (title, selected) in [("Normal", false), ("Primary", true), ("Disabled", false)] {
