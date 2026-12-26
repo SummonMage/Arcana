@@ -5,6 +5,32 @@
 not run Bevy, submit Studio prompts, validate the hand-written criteria against the source,
 or establish that Arcana supports the behavior.
 
+## First Studio smoke tests
+
+Start in a blank scene, choose **Build** rather than **Plan**, and use the active scene chat
+outside the modeling workspace. Try these one at a time:
+
+| Ask Studio | Check in the viewport |
+| --- | --- |
+| Create a copper BevyMesh torus named `ring` at the origin. | One selectable ring, no placeholder box. Frame the selection. |
+| Add BevyMotion to `ring`: spin 45 degrees per second and bob gently. | Motion continues between edits without changing the saved pose. |
+| Create a warm BevyLight point light two units above the ring. | The material responds to the light. The lamp has no cube. |
+| Use BevyCamera to set a 45 degree field of view and subtle bloom. | The view narrows. Undo restores the lens. |
+| Add a top-left BevyHud panel saying “Charge” with a 60% bar. | Text and bar remain fixed as the camera moves. |
+
+Save and reopen, then change the ring's material, undo and redo. Try deleting it and check
+that Studio requests review before removal. The automatic path is for validated, native-only
+creations and updates; pose locks and revision checks still apply. Camera and HUD settings
+are scene-wide, with one of each per scene. Lights are capped at eight. These previews do
+not establish support in an exported game.
+
+The headless checks exercise structured replies, not the language model or rendered pixels:
+
+```sh
+cargo test --locked -p arcana-studio --bin arcana-studio native_chat_batch
+cargo test --locked -p arcana-project native_visual_limits
+```
+
 ## Verify or refresh
 
 From the Arcana repository root, with Python 3, Cargo and a local Bevy checkout:
