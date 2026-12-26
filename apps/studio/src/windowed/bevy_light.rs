@@ -1,8 +1,8 @@
 //! Mirror only authored lights. The sky and model-preview rigs have their own lifetimes.
 
 use super::{LiveSubject, StudioSession};
-use arcana_project::bevy_light::{Light, KIND, MAX_LIGHTS};
-use arcana_runtime::scene::parse_transform;
+use arcana_project::bevy_light::{Light, MAX_LIGHTS};
+use arcana_runtime::{bevy_light, scene::parse_transform};
 use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::system::EntityCommands;
 use bevy::prelude::*;
@@ -17,8 +17,7 @@ pub(super) struct AuthoredLight {
 
 impl AuthoredLight {
     fn read(entity: &arcana_project::Entity) -> Option<Self> {
-        let component = entity.components.iter().find(|c| c.kind == KIND)?;
-        let light = Light::from_data(&component.data)?;
+        let light = bevy_light::read(entity)?;
         let pose = entity
             .components
             .iter()
@@ -30,51 +29,8 @@ impl AuthoredLight {
     }
 }
 
-fn srgb([r, g, b]: [f64; 3]) -> Color {
-    Color::srgb(r as f32, g as f32, b as f32)
-}
-
 fn insert_light(target: &mut EntityCommands, light: Light) {
-    match light {
-        Light::Point {
-            color,
-            intensity,
-            range,
-        } => {
-            target.insert(PointLight {
-                color: srgb(color),
-                intensity: intensity as f32,
-                range: range as f32,
-                shadow_maps_enabled: false,
-                ..default()
-            });
-        }
-        Light::Spot {
-            color,
-            intensity,
-            range,
-            inner_degrees,
-            outer_degrees,
-        } => {
-            target.insert(SpotLight {
-                color: srgb(color),
-                intensity: intensity as f32,
-                range: range as f32,
-                inner_angle: (inner_degrees as f32).to_radians(),
-                outer_angle: (outer_degrees as f32).to_radians(),
-                shadow_maps_enabled: false,
-                ..default()
-            });
-        }
-        Light::Directional { color, illuminance } => {
-            target.insert(DirectionalLight {
-                color: srgb(color),
-                illuminance: illuminance as f32,
-                shadow_maps_enabled: false,
-                ..default()
-            });
-        }
-    }
+    target.queue(move |mut entity: EntityWorldMut| bevy_light::insert(&mut entity, light));
 }
 
 pub(super) fn sync(
@@ -129,6 +85,7 @@ pub(super) fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcana_project::bevy_light::KIND;
     use arcana_project::{Component, EntityId, Scene};
     use serde_json::{json, Value};
 
