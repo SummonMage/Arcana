@@ -28,7 +28,7 @@ are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
 retrieve starter operations where available. The tool never runs example Rust code.
-The 59 starter scenes represent selected behaviors, not verified reproductions. For
+The 60 starter scenes represent selected behaviors, not verified reproductions. For
 example, `many_lights` demonstrates the eight-light budget, not the upstream stress test.
 The player uses the shared runtime components. A packaged headless test verifies both
 independent and Cosmos bundles; check visual equivalence separately in windowed mode.

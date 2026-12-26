@@ -1570,7 +1570,7 @@ mod tests {
             assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             count += 1;
         }
-        assert!(count >= 59, "only {count} executable examples");
+        assert!(count >= 60, "only {count} executable examples");
         eprintln!("Applied and undid {count} native example starters");
     }
 
