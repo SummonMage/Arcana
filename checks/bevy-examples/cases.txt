@@ -1,0 +1,462 @@
+# ID  observation[,capability...]  acceptance criterion and chat instruction
+context_menu visual Right-click a target to open its menu at the pointer; clicking outside dismisses it.
+hello_world runtime Print "Hello, World!" once on startup and exit without opening a window.
+bloom_2d visual,hdr Toggle bloom with Space; bright 2D shapes gain soft halos without changing position.
+move_sprite visual Move a sprite horizontally and reverse its direction at both ends of the path.
+2d_viewport_to_world visual Keep a world-space marker under the pointer while the camera pans and zooms inside a viewport.
+rotate_to_cursor visual Rotate a ship in place so its nose tracks the mouse on all sides.
+rotation visual Steer a ship with the keyboard while enemies turn to face it.
+mesh2d visual Draw a filled purple square mesh centered against a contrasting background.
+mesh2d_arcs visual Show arc meshes of different spans with clean curved edges and open gaps.
+mesh2d_manual visual Construct a colored star from triangles; all points join at the center without seams.
+mesh2d_vertex_color_texture visual Tint a textured 2D mesh by interpolating distinct vertex colors across the image.
+2d_shapes visual Arrange different colored flat primitives in rows; each silhouette is distinct.
+cpu_draw visual Update image pixels on the CPU every frame so the changing pattern appears on a sprite.
+sprite visual Display a single centered image with its transparent edges intact.
+sprite_animation visual Trigger left and right character animations independently with the corresponding arrow keys.
+sprite_scale visual Compare stretched and aspect-preserving images inside differently shaped rectangles.
+sprite_flipping visual Mirror a sprite horizontally so asymmetric features swap sides.
+sprite_sheet visual Loop a character animation by cycling through adjacent sprite sheet cells without showing neighboring frames.
+sprite_tile visual Repeat an image across a larger sprite, clipping partial tiles at the boundary instead of stretching them.
+sprite_slice visual Resize nine-sliced sprites; corners stay the same size as the centers expand.
+text2d visual Show world-space text at different anchors and animate its transform without moving the camera.
+multi_window_text visual,multi-window Display readable text in separate native windows; resizing one does not move the other's text.
+ime_support visual,ime Start composing text with an IME; show preedit text and replace it with the committed characters.
+inline_image visual Lay out an image between text runs so it stays inline when the text wraps.
+text_input visual Focus a text field, type characters and use Backspace; the caret and displayed value update together.
+editable_text_filter visual Type a mix of permitted and forbidden characters; only permitted characters enter the filtered field.
+multiline_text_input visual Enter two lines of text and move the caret between them without losing either line.
+multiple_text_inputs visual Switch between fields and type; only the focused field changes and each retains its own value.
+texture_atlas visual Pack separate images into an atlas and show individual cells without bleeding across their borders.
+tilemap_chunk visual Draw a grid of distinct tiles and update selected cells without disturbing neighboring tiles.
+tilemap_chunk_orientation visual Show arrow tiles in several rotated and flipped orientations on the same grid.
+transparency_2d visual Overlap translucent sprites; the image behind remains visible through the overlap.
+mesh2d_alpha_mode visual Compare opaque, masked and blended copies of a textured mesh against the same background.
+mesh2d_repeated_texture visual Tile a texture over a large mesh using UVs outside the unit square; no edge smearing.
+pixel_grid_snap visual Move low-resolution sprites on a snapped grid; pixels remain sharp as the window scales.
+bounding_2d visual Draw bounding circles and boxes around shapes and highlight intersections as the shapes move.
+wireframe_2d visual,wireframe Display triangle edges over flat 2D shapes and distinguish outlines from interior edges.
+3d_scene visual Render a cube resting on a circular base with a light casting a shadow onto the base.
+rect_light visual Illuminate a surface with a rectangular emitter; changing the emitter size alters the reflected highlight.
+3d_shapes visual Arrange rotating solid primitives in rows so their distinct silhouettes and shading are visible.
+3d_viewport_to_world visual Project the cursor onto a 3D ground plane; the marker tracks the hit point as the camera moves.
+animated_material visual Animate a surface material over time so its appearance changes independently of the mesh transform.
+generate_custom_mesh visual Build a textured cube manually and switch UVs with Space; the texture changes but geometry does not.
+anti_aliasing visual,gpu Switch antialiasing modes on the same scene and compare the stair steps along thin diagonal edges.
+atmospheric_fog visual Toggle atmospheric fog with Space; distant geometry fades toward the sky more than nearby geometry.
+atmosphere visual,gpu Render a sky with a visible horizon gradient that changes as the sun moves.
+fog visual Adjust distance fog so distant objects progressively disappear while nearby surfaces stay visible.
+auto_exposure visual,hdr Move from a dark part of the scene into bright light; exposure adapts over time instead of clipping indefinitely.
+blend_modes visual Overlap colored surfaces and vary alpha; additive and ordinary alpha blending give visibly different overlaps.
+contact_shadows visual,gpu Toggle contact shadows and compare darkening at the bases of objects against the ground.
+lighting visual Illuminate textured objects with several light types and switch lights to compare color and shadow direction.
+lines visual Draw connected and disconnected 3D line segments; gaps between independent lines stay empty.
+ssao visual,gpu Compare ambient occlusion on and off; corners and creases darken more than exposed surfaces.
+spotlight visual Aim a cone of light across geometry; the bright patch and its shadow follow the cone.
+bloom_3d visual,hdr Toggle bloom with Space; emissive objects gain a soft glow while their outlines remain identifiable.
+billboard visual Orbit a billboard; the image keeps facing the camera instead of becoming edge-on.
+decal visual Project an image onto a mesh so the mark follows the surface rather than floating in front.
+deferred_rendering visual,gpu Show lit solids using a deferred pass; moving a light updates shading and preserves silhouettes.
+motion_blur visual,gpu Toggle motion blur; fast moving objects streak along their motion while stationary details stay sharp.
+order_independent_transparency visual,gpu Orbit intersecting translucent surfaces; both layers remain visible without abrupt sorting changes.
+tonemapping visual,hdr Switch tone mapping operators on a high-contrast scene and compare highlights and shadow detail.
+orthographic visual Render near and far copies of equal-sized geometry with the same apparent size and parallel edges.
+parenting visual Rotate a parent mesh; its offset child orbits it while retaining the local offset.
+pbr visual Show a grid of spheres varying metallic and roughness along different axes; highlights spread and reflections change.
+parallax_mapping visual,shader View a textured plane obliquely; apparent grooves shift with viewpoint while its silhouette stays flat.
+render_to_texture visual,render-target Show a live secondary camera view on a mesh; changes in the offscreen scene appear on the mesh.
+shadow_biases visual Adjust shadow bias and compare surface speckling with shadows detaching from their casters.
+shadow_caster_receiver visual Disable casting and receiving separately; a mesh can cast a shadow without displaying one on itself.
+skybox visual,cubemap Surround the camera with a cubemap that rotates with the view without translating with camera motion.
+solari visual,ray-tracing Show ray-traced indirect light responding to moving geometry, including shadowed regions lit by bounced light.
+solari_reflections visual,ray-tracing Change a reflective surface from mirror-like to rough; the reflected scene becomes less distinct.
+spherical_area_lights visual Compare equal-colored point lights of different radii; their reflected highlights have different widths.
+split_screen visual Divide the window into camera views of the same scene; resizing preserves the separate views.
+texture visual Map an image onto a lit 3D mesh so the image follows the surface as the view changes.
+transparency_3d visual Place translucent solids in front of opaque geometry; the background shows through their tinted surfaces.
+transmission visual,gpu Refract a patterned background through a glass-like object; the pattern bends at the object's edges.
+two_passes visual,render-passes Overlay a second 3D pass without clearing the first; both layers remain visible.
+blur visual,gpu Apply a blur pass to a sharp scene; fine details soften without shifting the underlying image.
+vertex_colors visual Interpolate different vertex colors across a 3D mesh with smooth transitions inside triangles.
+wireframe visual,wireframe Toggle wireframe display on solid meshes; triangle edges become visible without changing their shape.
+irradiance_volumes visual,gpu Move a model through a baked lighting volume and show its indirect tint changing with position.
+meshlet visual,mesh-shaders Render a dense mesh from clusters and change viewing distance; detail adapts without holes at cluster edges.
+mesh_ray_cast visual Cast a ray against triangle meshes and draw the hit and reflected direction at the surface.
+lightmaps visual,baked-lighting Display a lightmapped environment with fixed pools of illumination and baked shadows as the camera moves.
+animation_events visual Trigger text changes from animation events and fade each message between cues.
+animated_mesh visual,gltf Loop a skeletal animation on a loaded character with bones deforming the mesh continuously.
+animated_mesh_control visual,gltf Pause and resume a skinned character with Space and adjust playback speed with the arrows.
+animated_mesh_events visual,gltf Emit a visible particle burst at the animal's feet in sync with each footstep.
+blend_graph visual,gltf Blend two character motions; changing weights produces intermediate poses rather than an abrupt cut.
+morph_targets visual,gltf Vary morph weights so a mesh smoothly changes shape without swapping models.
+animated_transform visual Animate translation, rotation and scale together and return smoothly to the starting pose.
+color_animation visual Cycle an object's color through keyframes with smooth transitions between successive colors.
+eased_motion visual Move a 3D object between endpoints with visible acceleration and deceleration rather than constant speed.
+easing_functions visual Compare objects moving through equal distances using different easing curves; intermediate positions differ.
+custom_skinned_mesh visual Deform a procedurally built mesh with joint transforms and smoothly blend vertices across the joint.
+animated_ui visual Animate a text label's style over time while the surrounding UI remains stable.
+custom_loop runtime,stdin Feed two lines to a custom app runner; each line reaches the ECS and is echoed once in order.
+drag_and_drop runtime,desktop-files Drag a file over the window and drop it; log the hover and drop with the correct path.
+empty runtime Start an empty app, run its default update and return cleanly without creating a window.
+empty_defaults visual,desktop-window Start a blank default window with no scene objects; the window still resizes and closes.
+headless runtime,headless Run a windowless schedule and print a steadily increasing counter after startup.
+logs runtime Emit messages at different severity levels and verify filtering preserves the severity on each printed message.
+log_layers runtime Add a custom log layer and print the level, target and event name for each captured event.
+log_layers_ecs visual Forward log events into the ECS and display new messages as on-screen text.
+plugin runtime Register a plugin with a timed system that repeatedly prints hello at its configured interval.
+plugin_group runtime Register two plugins as a group; observe both hello and world messages in the log.
+return_after_run runtime,desktop-window Close the app window and print a confirmation from the caller after control returns.
+thread_pool_resources runtime,threads Give task pools a four-thread budget and report the pool sizes at startup to verify allocation.
+no_renderer runtime,desktop-window Open an empty window with the renderer disabled; confirm the update loop runs without initializing a render device.
+externally_driven_headless_renderer runtime,headless,gpu Drive rendering manually without a window; retrieve a completed frame only after pumping the app.
+render_recovery visual,gpu-device-loss Simulate device loss and restore the rendered scene without restarting the app.
+headless_renderer runtime,headless,gpu,file-write Render a lit 3D scene offscreen and save a nonblank image without opening a window.
+without_winit runtime,headless Run one scene update without a native event loop and exit without creating a window.
+alter_mesh visual Change the vertex positions of a live mesh; its silhouette updates without replacing the entity.
+alter_sprite visual Press Space to switch a sprite image handle and Enter to modify the shared image; compare which sprites update.
+asset_loading visual Load a scene from disk and show multiple textured objects using shared asset handles.
+asset_saving visual,file-write Change the displayed sprite, save its asset with F5 and verify the changed image survives a reload.
+asset_saving_with_subassets visual,file-write Save a compound sprite asset, reload it and verify that the labeled images still resolve independently.
+asset_settings visual Show the same pixel art using different sampler settings; magnification produces sharp and filtered versions.
+asset_decompression visual,compression Load a gzip-compressed PNG and show the decompressed image as a sprite.
+compressed_image_saver visual,file-write,compression,network Save an image in compressed form with mipmaps and show the reloaded texture on a mesh.
+custom_asset visual Parse a custom data file and display its contents in a text label when loading finishes.
+custom_asset_loader runtime Register a loader for a custom file extension and print the decoded fields after loading completes.
+custom_asset_reader visual,asset-io Use a custom reader for an image path; log the read request and show the decoded sprite.
+embedded_asset visual,embedded-assets Load an embedded image with no external file lookup and show the decoded image.
+extra_asset_source visual,asset-io Load an image from a named nondefault source and show it without changing the default asset root.
+generated_assets visual Generate meshes in memory and render the resulting shapes as asynchronous generation finishes.
+web_asset visual,network Fetch a permitted remote image asynchronously and show it after the download completes.
+hot_asset_reloading visual,file-watch Edit a loaded asset on disk; its on-screen appearance changes without restarting.
+asset_processing runtime,asset-processor Process a source file, change its contents and verify that the regenerated output reflects the change.
+repeated_texture visual Repeat an image across a surface using a wrapping sampler; borders meet without stretched edges.
+multi_asset_sync visual Wait for several independent asset loads; the completed scene appears only when all required assets are ready.
+async_compute visual,threads Start parallel jobs that place cubes in a grid; cubes appear as jobs complete without freezing the view.
+async_channel_pattern visual,threads Send cube positions from worker tasks over a channel; the main thread progressively fills the grid.
+external_source_external_thread visual,threads Stream values from a separate thread and update on-screen entities as new messages arrive.
+audio runtime,audio Play a short test audio file and confirm playback reaches the output device.
+audio_control visual,audio Pause and resume playback with Space, mute with M and adjust volume; compare the display with audible output.
+decodable runtime,audio Generate a sine wave through a custom decoder and verify a steady audible tone.
+soundtrack runtime,audio Change game states and hear the prior audio track fade out as the next fades in.
+spatial_audio_2d visual,audio Move the listener left and right around a visible sound emitter; the stereo balance changes sides.
+spatial_audio_3d visual,audio Move the listener through a 3D scene; the audible direction and level follow the emitter's relative position.
+pitch runtime,audio Use Up and Down to change frequency and Space to play a tone; the logged frequency matches the pitch change.
+play_sound_effect runtime,audio Trigger a short sound with Space; each separate press starts a new effect.
+log_diagnostics runtime Log frame time and frame rate periodically and confirm both update as the app runs.
+custom_diagnostic runtime Publish a custom measurement every update and check that the diagnostics log includes changing values.
+enabling_disabling_diagnostic runtime Disable a diagnostic and then reenable it; new samples stop and resume without stopping the app.
+ecs_guide runtime Simulate players earning points over rounds and print scores until the winning condition is met.
+change_detection runtime Change a component and resource, then leave them untouched; only the changes produce new notifications.
+callbacks runtime Store ordinary and exclusive callbacks on entities and invoke each; log their distinct messages and counts.
+component_hooks runtime Add and remove an indexed component; print the index after each hook to confirm it tracks membership.
+custom_executor runtime Schedule counter updates through a custom executor and report the final count after all systems run.
+custom_schedule runtime Print startup and update stages with a custom stage inserted between two existing stages in the correct order.
+extraction runtime Copy selected components into a second world on demand; print both worlds before and after extraction.
+custom_query_param runtime Query named component fields through a custom filter and print only matching entities with their values.
+dynamic runtime,stdin Register component types at runtime, spawn an entity and query its supplied values by component name.
+message runtime Send damage messages to independent readers and log health changes and resulting effects in sequence.
+entity_disabling visual Click an entity to disable it; the normal query display excludes it until Space reenables it.
+fixed_timestep runtime Print fixed update timestamps alongside frame timestamps; fixed steps remain equally spaced as frame time varies.
+generic_system runtime Run the same generic system for different component types and log which entities each invocation processes.
+hierarchy visual Rotate a parent with a child sprite and verify that removing the parent also removes its descendants.
+immutable_components runtime Replace an immutable name component; lookups by the old name fail and the new name resolves correctly.
+iter_combinations visual Apply pairwise gravitational forces to orbiting bodies and watch their trajectories curve toward each other.
+one_shot_systems runtime Press A and B separately; each logs only its corresponding one-shot system once per press.
+parallel_query visual,threads Update a field of moving sprites in parallel; sprites bounce back at the window edges.
+relationships runtime Retarget an entity and print the updated relationship graph; the old target no longer lists it.
+removal_detection visual Remove a marker from a red square; the removal handler changes the surviving square to blue.
+run_conditions runtime Press Space immediately and again after two seconds; only the later input increments the logged counter.
+fallible_params visual Press A twice to add ships and R to remove one; tracking runs only while exactly one enemy exists.
+error_handling runtime Cause a fallible system to return an error; log the captured error without silently treating it as success.
+startup_system runtime Log startup and several updates; startup appears exactly once before the first update.
+delayed_commands visual Schedule staggered changes across a grid; a ripple spreads cell by cell rather than changing all cells at once.
+states visual Activate Play to leave a menu, then move a sprite using the arrows; the menu is no longer present.
+sub_states visual Enter gameplay, pause with Space and resume; the pause overlay and movement lock exist only while paused.
+computed_states visual Enter the tutorial, pause and resume; instructions follow the derived playing state rather than remaining visible while paused.
+custom_transitions visual Reenter the current state and show the custom exit and enter handlers firing even though the state name is unchanged.
+system_piping runtime Pipe a numeric string and an invalid one through parser systems; log the parsed value and a handled error respectively.
+state_scoped visual Leave and reenter a state; its UI is removed on exit and recreated exactly once on entry.
+system_closure runtime Capture a value in a system closure and print it during updates alongside changing ECS data.
+system_param runtime Group query and resource access in a custom system parameter and print the player count.
+system_stepping runtime,debug-stepping Pause a schedule and step through systems; each step advances just one logged system before waiting.
+time runtime Log real, virtual and fixed time side by side; only fixed time advances in discrete equal intervals.
+virtual_time visual Pause and change virtual time speed; simulated movement stops and resumes at the selected rate.
+timers runtime Run a one-shot and a repeating timer; the first reports once while the other keeps firing.
+alien_cake_addict visual Move an alien across a tiled board to collect cake; collection increases the score and relocates the cake.
+breakout visual Move a paddle to bounce a ball into a brick wall; a hit removes a brick and changes the score.
+contributors visual Show moving contributor icons; selecting an icon identifies the corresponding contributor.
+desk_toy visual,transparent-window Animate a desktop toy on a transparent window so the desktop remains visible around it.
+game_menu visual Navigate from the main menu to settings, change an option and return to the menu with the choice retained.
+loading_screen visual Press 1 or 2 to load different levels; a loading screen appears before the chosen scene replaces it.
+mines visual Reveal safe cells and flag suspected mines; a mine hit ends the round and restart clears the board.
+char_input_events runtime,keyboard Enter mixed-case text and punctuation; the log shows the actual characters rather than physical key names.
+gamepad_input runtime,gamepad Hold a gamepad button and move an analog stick; report held state and changing axis values.
+gamepad_input_events runtime,gamepad Connect a controller and tap a button; log connection, press and release in order.
+gamepad_rumble runtime,gamepad,haptics Press the north face button on a rumble-capable controller; feel a bounded vibration matching the logged request.
+keyboard_input runtime,keyboard Hold A and release it; report press and release once each and held state during the interval.
+keyboard_modifiers runtime,keyboard Press A alone and then Ctrl+Shift+A; log the shortcut only when both modifiers are held.
+keyboard_input_events runtime,keyboard Tap two different keys; log each key's physical and logical identity and both state transitions.
+mouse_input runtime,mouse Hold and release the left mouse button; distinguish first press, held state and release in the log.
+mouse_input_events runtime,mouse Move the pointer, scroll and click; report distinct motion, wheel and button events.
+mouse_grab runtime,desktop-window Lock the cursor to a window and press Escape; the cursor becomes free to leave the window again.
+touch_input runtime,touch Hold two fingers on the display and lift one; report only the remaining active finger and its location.
+touch_input_events runtime,touch Drag a finger across the screen and release; log start, movement and end under one touch ID.
+reflection runtime Change a struct field by reflected name and verify the typed value changes to match.
+serialization runtime Serialize a reflected struct and deserialize through the registry; print the recovered fields with their original values.
+custom_attributes runtime Read field validation attributes from type metadata and verify that the declared range and required flag are present.
+annotations runtime Print annotated type and field names with their tooltip text from the type registry.
+dynamic_types runtime Clone a reflected value into a dynamic representation and reconstruct the original typed value with the same fields.
+function_reflection runtime Invoke a function through reflection with typed arguments and verify its return value matches a direct call.
+generic_reflection runtime Register concrete instances of a generic type and verify separate lookups resolve their distinct type arguments.
+reflection_types runtime Inspect nested reflected structs and lists, update a list element and verify the changed typed value.
+type_data runtime Look up a registered operation for a reflected entity and verify its health changes by the configured multiplier.
+mutation_by_reflection visual Modify a sprite through reflected fields and show the change taking effect on the existing entity.
+auto_register_static runtime,reflection-registry Discover a reflected struct on startup and verify its registration and type metadata without manual registration.
+world_serialization visual,file-io Load serialized world data, modify a saved transform and reload; the corresponding mesh moves without duplication.
+bsn visual Construct a dialog from declarative scene data; clicking OK or Cancel prints the corresponding action.
+shader_defs visual,shader Render two cubes with the same shader but different compile-time flags; the optional color effect appears on only one.
+pipeline_constants visual,shader Show three copies of a posterized image; distinct pipeline constants give each a different number of color bands.
+shader_material visual,shader Apply a custom material to a cube; its texture and uniform tint both appear on the visible faces.
+shader_material_2d visual,shader Draw a rectangle using a custom fragment material; its tint and image combine inside the bounds only.
+extended_material visual,shader Modify standard lighting on a sphere with a shader extension; shading becomes visibly stepped instead of smooth.
+sprite_material visual,shader Trigger a sprite dissolve effect; pixels disappear progressively instead of the entire sprite vanishing at once.
+shader_prepass visual,shader,render-passes Visualize prepass depth and normals; the depth view changes with distance and the normal view with face orientation.
+shader_material_screenspace_texture visual,shader Project a screen-space texture across a cube and ground; the pattern stays aligned across the silhouette.
+automatic_instancing visual,gpu-profiler Render a field of cubes sharing a mesh and material; verify batched draw calls with a frame capture.
+animate_shader visual,shader Use elapsed time in a shader to animate a cube's surface while its geometry remains fixed.
+compute_shader_game_of_life visual,compute Advance a cellular grid on the GPU; isolated live cells die while a row of three oscillates.
+gpu_readback runtime,compute,gpu-readback Read a GPU storage buffer and texture back to the CPU and log both sets of computed values.
+compute_mesh visual,compute Fill an initially empty mesh buffer on the GPU; computed geometry appears without a CPU mesh upload.
+deferred_raymarch visual,shader,render-passes Render a raymarched solid alongside mesh geometry; both respond to the same deferred lighting and depth test.
+array_texture visual,shader Assign texture array layers per object; adjacent meshes show different images without texture bleeding.
+storage_buffer visual,shader Update a shared GPU color buffer; the corresponding cubes change color without moving.
+custom_vertex_attribute visual,shader Give mesh vertices a custom attribute and map it to color; varying the attribute changes the surface gradient.
+custom_post_processing visual,shader Apply chromatic aberration to a scene; high-contrast edges split into colored fringes in the final pass.
+custom_shader_instancing visual,shader Render a grid of instances in one draw; per-instance offsets and colors distinguish the copies.
+custom_render_phase visual,render-passes Route selected meshes through a separate render phase; only tagged meshes receive its effect.
+manual_material visual,shader Draw a cube with manually bound material data; changing the color uniform changes only that cube.
+texture_binding_array visual,bindless Select different images from a texture binding array in one shader; each region shows its assigned texture.
+specialized_mesh_pipeline visual,render-passes Render different meshes through specialized pipeline variants; all expected primitives appear with the intended vertex colors.
+fullscreen_material visual,shader Cover the full viewport with a shader effect; it extends to all four corners after resizing.
+mesh_shader_intro visual,mesh-shaders Generate triangle geometry directly on the GPU and render distinct interpolated vertex colors.
+bevymark visual,stress Spawn batches of bouncing sprites; report the increasing object count and frame time while they remain in bounds.
+bevymark_3d visual,stress Spawn growing batches of moving cubes and display the object count and frame timing as load increases.
+many_animated_sprites visual,stress Populate a dense grid with animated sprites; verify frame changes across the grid and record frame time.
+many_buttons visual,stress Fill a panel with buttons; hover and click distant cells and confirm only targeted buttons react.
+many_gradients visual,stress Show a dense set of gradient-filled UI nodes; retain smooth color transitions and report frame time.
+many_cameras_lights visual,stress Render multiple camera views with many lights; each view keeps its own projection and lighting.
+many_components runtime,stress Create a configurable number of components and systems; print counts and measured update duration for two workloads.
+many_cubes visual,stress Render a large field of cubes and report frame timing as the camera changes the visible count.
+many_gizmos visual,stress Increase and decrease the number of debug lines with the arrow keys; visual density and the reported count follow.
+many_foxes visual,stress,gltf Show a crowd of animated foxes; their skeletons keep animating while the frame rate is measured.
+many_morph_targets visual,stress Animate multiple morph weights across a dense mesh and record timing while its shape changes.
+many_glyphs visual,stress Fill a viewport with glyphs and record frame time; inspect the first and last rows for missing characters.
+many_lights visual,stress Light a curved surface with many colored lights; distinct light pools remain visible as the view changes.
+many_sprites visual,stress Fill the view with many textured sprites and measure frame timing as their positions change.
+many_text2d visual,stress Render a dense field of world-space labels and verify they stay attached to their positions as the camera moves.
+many_text visual,stress Render long UI text blocks and measure layout time when resizing forces line wrapping.
+many_meshlet_materials visual,stress,mesh-shaders Render clusters with many distinct materials; verify material boundaries remain stable as the camera moves.
+many_materials visual,stress Display many copies of a shared mesh with unique materials and verify their colors stay distinct.
+transform_hierarchy runtime,stress Build deep and wide entity trees, move the root and report propagation time and a leaf's final world position.
+text_pipeline visual,stress Exercise repeated text layout with different fonts; report timing and confirm glyphs remain readable after updates.
+scene_viewer visual,gltf,cli Load a user-selected glTF path, frame the model and navigate around the scene without losing its materials.
+gamepad_viewer visual,gamepad Show a controller diagram where pressing buttons highlights them and moving sticks shifts the axis markers.
+nondeterministic_system_order runtime Run unordered systems accessing the same data and log their execution order; flag reliance on either ordering.
+observers visual Trigger a mine explosion near other mines and watch observer events propagate to nearby targets only.
+observer_propagation runtime Send damage to a child equipment entity; log absorption there and any remaining damage bubbling to its parent.
+3d_rotation visual Rotate a solid continuously around an axis; orientation changes while its center stays fixed.
+align visual Align an object's local axes with target directions and draw axes to confirm the alignment.
+scale visual Grow and shrink a solid over time while keeping its center anchored in place.
+transform visual Combine translation, rotation and scale so a moving object visibly spins and changes size.
+translation visual Translate a 3D object along a path without changing its orientation or size.
+anchor_layout visual Pin labels to the center and edges of a panel; resizing keeps each label aligned with its own anchor.
+borders visual Show adjacent panels with contrasting borders of different widths; each border encloses its content.
+box_shadow visual Draw raised cards with offset shadows; changing blur softens the shadow without blurring the card.
+button visual Hover, press and release a button; the label or fill distinguishes idle, hovered and pressed states.
+ui_drag_and_drop visual Drag a UI item between containers and drop it; the item moves once and leaves its former slot empty.
+font_query visual Select a font by family and style; the displayed sample uses the matching face.
+display_and_visibility visual Hide one item and remove another from layout; only the removed item's neighbors close the gap.
+font_weights visual Render identical text at increasing weights; strokes grow heavier without changing the words.
+font_variations visual,variable-fonts Adjust a variable font axis and show the same sample changing continuously.
+fuzzy_search visual Enter a partial noncontiguous query in a search box; matching entries rank above unrelated entries.
+window_fallthrough visual,desktop-window Toggle pointer passthrough with P; clicks alternate between this window and the one beneath it.
+vertical_slider visual Drag horizontal and vertical sliders; handles snap to increments and labels show the snapped values.
+font_atlas_debug visual Show the font atlas alongside typed text; new glyphs populate the atlas and repeated characters reuse entries.
+overflow visual Place oversized children in adjacent panels; compare a clipped child with one that extends beyond the edge.
+overflow_clip_margin visual Increase the clip margin; content becomes visible beyond the inner edge but stops at the new boundary.
+overflow_debug visual Show clipping bounds around nested panels and highlight exactly where overflowing content is cut off.
+overflow_transform visual Rotate and scale nested clipped panels; their children remain clipped to transformed bounds.
+render_ui_to_texture visual,render-target Render live UI onto a 3D surface; label changes appear in perspective on the mesh.
+size_constraints visual Resize the window through a panel's minimum and maximum width; the panel stops shrinking and growing at those limits.
+strikethrough_and_underline visual Render normal, crossed-out and underlined spans on one line with decorations limited to their spans.
+generic_font_families visual Show serif, sans serif and monospace samples; only the monospace sample aligns characters in equal columns.
+text visual Display a label with a changing numeric span; the value updates without replacing adjacent text.
+text_background_colors visual Assign different backgrounds to neighboring text spans; colors remain behind only their own glyph runs.
+text_debug visual Outline layout boxes and baselines around text; resizing updates the guides to match wrapped lines.
+flex_layout visual Compare rows with different main-axis spacing and cross-axis alignment inside equal-sized panels.
+fixed_node visual Nest a fixed node inside a moving parent; the node remains anchored to the viewport.
+text_wrap_debug visual Narrow text columns using different wrap rules and compare whole-word breaks with character breaks.
+letter_spacing visual Show identical strings with negative, normal and positive tracking; their total widths differ.
+ghost_nodes visual Insert a layout-transparent grouping node; grandchildren line up as direct siblings in the outer flex row.
+grid visual Lay out a header, sidebar and content in a grid; the header spans both columns after resizing.
+named_grid visual Place panels by named grid areas and lines; the header spans the named content and sidebar tracks.
+gradients visual Draw linear, radial and angular color gradients side by side with visibly different color directions.
+stacked_gradients visual Layer several translucent gradients on one panel; underlying colors show through transparent stops.
+scroll visual Scroll nested containers; clipped items enter and leave the viewport while outer labels stay fixed.
+transparency_ui visual Overlap translucent UI panels over a background and verify all layers show through the intersection.
+z_index visual Overlap three colored nodes and change their stacking order; the highest index wins at the intersection.
+virtual_keyboard visual Tap on-screen character keys and Backspace; the text field updates without a physical keyboard.
+ui_scaling visual Use Up and Down to scale the entire interface; text and controls resize together and remain aligned.
+ui_texture_atlas visual Display selected atlas cells on UI controls and switch indices without exposing neighboring images.
+ui_texture_slice visual Resize a nine-sliced panel; the center stretches while the corners keep their dimensions.
+ui_texture_slice_flip_and_tile visual Flip a nine-sliced frame and tile its center; edge details reverse and the center pattern repeats.
+ui_texture_atlas_slice visual Select a nine-sliced frame from an atlas and resize it without sampling adjacent frames.
+ui_transform visual Translate, rotate and scale a child UI node while its siblings keep their original layout positions.
+ui_target_camera visual Route UI panels to different cameras; each label appears only in its assigned view.
+viewport_node visual,render-target Embed a live 3D viewport in a panel; pointer picking selects objects inside the viewport but not outside.
+image_node visual Display an image as a UI child aligned within a panel rather than as a world sprite.
+image_node_resizing visual Resize the parent panel and compare how image fit modes preserve aspect ratio or crop the image.
+clear_color visual Fill the window with one uniform nondefault clear color that reaches all four corners after resizing.
+custom_cursor_image visual,desktop-window Replace the system pointer with an animated image; frames advance while its hotspot follows the mouse.
+framepace runtime,desktop-window Set a frame pacing target and log frame intervals to compare the measured cadence with the target.
+low_power runtime,desktop-window Leave a window idle and then interact; updates slow while idle and resume promptly on input.
+multiple_windows visual,multi-window Open separate windows with distinct camera views; moving one window leaves the other view intact.
+scale_factor_override visual,desktop-window Override display scale and compare the logical window size with its reported physical pixel dimensions.
+screenshot visual,file-write Capture the current rendered frame to disk and compare the saved image with the visible scene.
+transparent_window visual,transparent-window Create an undecorated window with an opaque foreground and the desktop visible through clear areas.
+window_settings visual,desktop-window Customize a window title and size at startup and toggle vertical sync with V without losing the scene.
+window_drag_move visual,desktop-window Drag the interior of a borderless window to move it and drag an edge to resize it.
+window_resizing visual,desktop-window Resize the window manually and via controls; the displayed dimensions match the new size in both cases.
+fallback_image runtime,gpu Bind fallback images of every supported texture dimension; the window stays clear and no binding validation error occurs.
+reflection_probes visual,cubemap Move a glossy model through a local reflection volume; reflected surroundings change at the volume boundary.
+drag_to_scroll visual Drag a long list at two UI scales; scrolling tracks the pointer without jumping on drag start.
+ui_material visual,shader Apply a procedural material to a UI rectangle and resize it; the shader output stays inside its layout bounds.
+cubic_splines visual Compare cubic spline modes over the same control points and show differences in curvature.
+render_primitives visual Draw both a solid mesh and its matching wire outline for each primitive; corresponding contours coincide.
+custom_primitives visual Define a new geometric primitive and render both its filled surface and matching debug outline.
+random_sampling visual Scatter points sampled from shapes; interior samples stay inside while boundary samples trace the perimeter.
+smooth_follow visual Move a target abruptly and watch a second object smoothly close the gap without teleporting.
+2d_gizmos visual Draw colored 2D debug arcs and lines that update each frame without leaving stale trails.
+3d_gizmos visual Draw wire spheres, arrows and boxes in world space; orbit to verify their depth and alignment.
+transform_gizmo visual Select a mesh and drag axis handles to translate, rotate and scale it along the chosen axis.
+axes visual Attach three differently colored axis arrows to an object and rotate it; arrows follow its local basis.
+light_gizmos visual Draw outlines around point and spot lights; moving or aiming a light updates its debug volume.
+2d_text_gizmos visual Place debug labels at 2D world coordinates; the labels track their anchors when the view moves.
+anchored_text_gizmos visual Draw labels around reference points with different anchors; each corner or center aligns to its marker.
+3d_text_gizmos visual Position debug text by 3D objects and move the camera; labels remain at their world positions.
+text_gizmos_font visual Render the debug font's character set in a grid and inspect punctuation, digits and letters for missing glyphs.
+debug_frustum_culling visual Show a camera frustum from another view; objects crossing its boundary change visibility in the camera view.
+custom_gltf_vertex_attribute visual,gltf,shader Load a custom glTF vertex channel into a 2D shader and use its values to color the mesh.
+edit_material_on_gltf visual,gltf After a glTF scene spawns, recolor a selected material while leaving other surfaces unchanged.
+gltf_skinned_mesh visual,gltf Rotate a loaded skeleton joint; weighted vertices bend with it rather than moving the whole model rigidly.
+load_gltf visual,gltf Load a glTF scene and show its meshes with their original hierarchy, textures and relative positions.
+load_gltf_extras visual,gltf Load objects with glTF extras and report each custom value beside the corresponding scene node.
+gltf_extension_blend_graph visual,gltf Build an animation blend graph from extension data and transition the model smoothly between its clips.
+gltf_extension_mesh_2d visual,gltf Convert tagged glTF geometry and materials to a 2D scene; the resulting shapes appear under a 2D camera.
+query_gltf_primitives runtime,gltf Load a glTF file and log each named mesh with its indexed primitives and owning nodes.
+update_gltf_scene visual,gltf Move a loaded scene root, then edit a child separately; the first change moves all children and the second only one.
+fps_overlay visual Display a live frame-rate overlay over the scene; the value refreshes without moving the scene.
+diagnostics_overlay visual Display changing frame timing and performance counters above the scene and verify values refresh during motion.
+schedule_data runtime,file-write Export system schedules to a file and verify named systems and their ordering dependencies are represented.
+infinite_grid visual Move a perspective camera across a ground grid; grid lines continue past the initial view and recede toward the horizon.
+infinite_grid_2d visual Pan and zoom across a 2D grid; lines keep extending and stay anchored to world coordinates.
+custom_inspector_panel visual,inspector Add a custom panel to an inspector and display a changing application value inside it.
+local_inspector visual,inspector Open the local entity tree and select an entity; the details panel lists its actual components.
+remote_inspector visual,inspector,remote-protocol Connect an inspector to a second local app; spawning an entity there updates the remote tree.
+2d_top_down_camera visual Steer a player around a top-down scene; the camera follows smoothly instead of snapping to each change.
+custom_projection visual Show a scene with a custom camera projection and compare its skewed geometry against an ordinary projection.
+first_person_view_model visual Change the world camera's field of view; the foreground view model retains its original apparent size.
+free_camera_controller visual Use the keyboard to fly through a 3D scene while mouse movement independently steers the view.
+projection_zoom visual Zoom the same scene in perspective and orthographic modes; apparent size changes without shifting the target.
+camera_orbit visual Orbit a stationary model using pitch and yaw and roll the view; the model stays centered.
+2d_screen_shake visual Trigger a short screen shake; the camera jitters and settles back at its original position.
+2d_on_ui visual Move a sprite over an opaque UI panel; the sprite remains visible above the panel.
+visibility_range visual Move toward a model with distance-based visibility; it appears only between the configured near and far limits.
+ssr visual,gpu Reflect nearby geometry in rippling water; switching off screen-space reflections removes the mirrored detail.
+camera_sub_view visual Display a cropped portion of a camera view; the enlarged region matches the same part of the full frame.
+color_grading visual Adjust exposure, contrast and saturation and compare the same scene before and after grading.
+clearcoat visual Compare coated and uncoated versions of a material; a second glossy reflection appears on the coated surface.
+depth_of_field visual,gpu Move the focus distance from foreground to background; the sharp and blurred objects trade places.
+volumetric_fog visual,gpu Shine light through fog and an occluder; visible light shafts follow the moving shadows.
+client runtime,remote-protocol Connect a command-line client to a local test server, list entities and read back a component change.
+server visual,remote-protocol Expose a local scene through the remote protocol; a client transform edit moves the corresponding visible object.
+app_under_test visual,remote-protocol Show a button that periodically moves; clicking it then activating it from the keyboard completes the interaction.
+integration_test runtime,remote-protocol Discover a moving button in a running test app, send a click and keyboard activation and verify completion.
+anisotropy visual Render a brushed surface with directional highlights; rotating the anisotropy direction rotates the highlight.
+custom_phase_item visual,render-passes Queue a custom draw command and show its colored geometry in the selected camera pass.
+fog_volumes visual,gpu Place localized fog in part of a scene; objects inside look hazy while neighboring objects remain clear.
+scrolling_fog visual,gpu Animate fog density horizontally; mist visibly drifts while the camera and scenery stay still.
+physics_in_fixed_timestep visual Simulate motion at fixed physics intervals and interpolate rendering; changing frame rate leaves travel distance stable.
+post_processing visual,gpu Enable postprocessing effects individually and compare their visible impact on the same unmodified scene.
+rotate_environment_map visual,cubemap Rotate the skybox and environment lighting together; bright reflections stay aligned with the sky.
+mesh_picking visual Hover over overlapping meshes; highlight the nearest surface and clear the highlight when the pointer leaves.
+custom_hit_data visual Hover over a mesh and outline precisely the intersected triangle using the hit's vertex data.
+simple_picking visual Click the UI button to spawn a cube and drag the cube to rotate it independently.
+sprite_picking visual Click opaque and transparent portions of overlapping sprites; transparent pixels let the pointer reach the sprite below.
+debug_picking visual Show a picking overlay with the current pointer and hit entity; moving between targets updates the overlay.
+dragdrop_picking visual Drag an item over two targets and release on the second; only the second receives the drop.
+draggable_slider visual Drag a slider beyond its track; pointer capture continues updating the clamped handle until release.
+animation_masks visual,gltf Blend two motions on different bone groups; upper-body movement changes without interrupting the legs.
+pcss visual,gpu Compare contact and distant shadow edges; penumbra width increases away from the caster.
+mixed_lighting visual,baked-lighting Move a dynamic light through a baked scene; its contribution moves while baked shadows remain fixed.
+shader_material_bindless visual,bindless Display several meshes with distinct textures from a shared bindless table and confirm none sample the wrong image.
+specular_tint visual Compare surfaces with different specular tint maps; reflected highlights change color independently of the base color.
+testbed_2d visual Cycle through sprite and shape scenes with Space; objects from the previous scene disappear on each switch.
+testbed_3d visual Switch among 3D test scenes with Space; the new scene is lit and no previous camera view remains.
+testbed_ui visual Cycle through grid, border and gradient demos with Space; layouts reset cleanly between panels.
+testbed_text visual Cycle text samples with Space; inspect glyph coverage, wrapping and alignment on each screen.
+testbed_feathers visual,feathers Use Space to cycle widget demos; only controls on the current page receive input.
+directional_navigation visual Use arrow keys or a gamepad to move focus through a button grid and activate the highlighted control.
+directional_navigation_overrides visual Follow a custom directional link to skip a nearer button and confirm the focus indicator lands at the override target.
+tab_navigation visual Press Tab and Shift-Tab to traverse focusable widgets in forward and reverse order, skipping disabled controls.
+standard_widgets visual Toggle a checkbox, select a radio option and drag a slider; the displayed values follow the controls.
+standard_widgets_observers visual Observe control changes and update an external label exactly once for each button or slider action.
+headless_tree visual Expand a tree node and select a nested item; collapsing the branch hides its children.
+headless_split_pane visual Drag a pane divider; one side grows by the amount the other side shrinks.
+headless_tabs visual Select each tab and confirm only its associated content is visible and focusable.
+dock visual Dock a panel to a different edge and verify the surrounding panels resize to fit.
+scrollbars visual Drag the scrollbar thumb and then use the wheel; the content offset and thumb position stay synchronized.
+feathers_gallery visual,feathers Display themed buttons, toggles and sliders and compare their hover, focus and disabled states.
+feathers_system_fonts visual,feathers,system-fonts Render a themed control with a system font and compare its glyphs with the default face.
+feathers_fallback_fonts visual,feathers Render a mixed-script label with a fallback font; missing primary glyphs use the fallback without blank squares.
+feathers_counter visual,feathers Press the increment and decrement buttons; each activation changes the visible count by one.
+feathers_dock visual,feathers Open and reposition themed dock panels; their tabs remain usable after docking.
+feathers_number_input visual,feathers Type a number in the field and adjust it with the step controls; the displayed value follows each step.
+character_creation visual Change character attributes in the creation form and confirm the summary reflects the current selections.
+cooldown visual Activate an ability; its UI fills or drains during the cooldown and reactivation is blocked until completion.
+hotpatching_systems visual,hotpatch Edit the update system's text while the app runs; the label changes without resetting the scene.
+occlusion_culling visual,gpu-profiler Move a large occluder across a group of objects; hidden objects stop drawing and reappear when uncovered.
+clustered_decal_maps visual,gpu Show projected decals on several surfaces and switch between decal maps to compare the shading changes.
+clustered_decals visual,gpu Project many marks onto opaque geometry; marks remain attached to the surfaces as the camera moves.
+dynamic_mip_generation visual,gpu Generate mip levels after loading an image; fine texture detail shimmers less when viewed from far away.
+extended_material_bindless visual,bindless Show meshes using different extended materials from a bindless table; each retains its own added effect.
+shader_material_2d_bindless visual,bindless Draw multiple 2D quads with different image bindings in one material array and check their image order.
+render_depth_to_texture visual,render-target Display a camera depth texture alongside its view; overlapping near and far objects have distinct depth values.
+mirror visual,render-target Render a planar mirror using a reflected camera; moving a mesh updates its reversed reflection across the plane.
+light_textures visual Project a patterned light onto a wall; rotating the light rotates the pattern rather than the wall texture.
+light_probe_blending visual,cubemap Move a reflective object through overlapping probe volumes and verify smooth transitions between the reflected environments.
+pccm visual,cubemap Move inside a room with parallax-corrected reflections; reflected walls remain aligned with the room boundaries.
+no_std_library runtime,no-std Build a no_std library using Bevy ECS types and link it into a minimal host without std dependencies in the library.
+contiguous_query runtime Apply health decay in contiguous slices; compare with per-entity multiplication and log removals at the death threshold.
+monitor_info visual,desktop-window Enumerate attached monitors and display each screen's reported size and scale on the corresponding display.
+settings visual,persistence Press Space to increment a counter and Backspace to decrement it; restarting restores the last value.
+persisting_window_settings visual,persistence,desktop-window Move and resize a window, close it and reopen; its previous bounds are restored.
+pan_orbit_camera_minimal visual Orbit around a focal point, pan sideways and zoom; the camera continues orbiting around the shifted target.
+pan_orbit_camera_cad visual Pan and orbit a model with CAD-style controls and verify the chosen pivot stays fixed during rotation.
+pan_orbit_camera_ortho visual Orbit and pan an orthographic view; zoom changes scale without introducing perspective convergence.
+pan_camera_controller visual Drag to pan across a 2D scene and scroll to zoom; world objects retain their relative positions.
+gpu_component_array_buffer visual,shader Upload per-object data through an array buffer and show each mesh using the color at its own index.
+system_fonts visual,system-fonts Enumerate installed fonts and render a sample with a selected local family without bundling a font file.
+clipboard visual,clipboard Select text, copy it, cut it and paste into another field; the pasted string matches the original selection.
+# Standalone workspace packages not already listed as [[example]] targets
+bevy_city visual,stress Generate a dense city of varied buildings and navigate its streets; report frame timing as blocks enter view.
+bistro visual,stress,external-assets,gltf Load the locally supplied Bistro scene and inspect the textured interior and many lights while measuring frame time.
+caldera_hotel visual,stress,external-assets,gltf Navigate the supplied hotel scene and measure visible instance counts as large sections pass out of view.
+mipmap_generator runtime,library Generate mip levels for a test texture and verify each level halves the dimensions down to a single pixel.
+zero_day visual,ray-tracing,external-assets Load the supplied corridor scene and switch between its path-traced flythrough and free camera with C.
+bevy_mobile_example visual,mobile,touch,audio Run a 3D scene on a touch device, interact with its button and confirm audio playback.
+bevy_mobile_example:bin visual,ios Launch the mobile scene through its iOS entry point; confirm the first frame appears and touch input reaches the app.
+auto_register_static:main runtime,reflection-registry Launch through a static registration wrapper and verify the library's struct resolves before the demo exits.
+mipmap_generator:load_gltf visual,gltf Load a textured flight helmet with runtime mip generation; inspect how fine details filter as the view recedes.
+mipmap_generator:test_compression visual,compression Display compressed mip chains from synthetic images on tilted planes; color channels remain intact from near to far.
+mipmap_generator:test_image visual Display an in-memory pattern on a receding plane; generated mip levels smooth the distant pattern without blurring nearby detail.
