@@ -3,7 +3,7 @@
 use bevy::{
     asset::{RenderAssetUsages, uuid::Uuid},
     camera::{RenderTarget, visibility::RenderLayers},
-    core_pipeline::prepass::{DepthPrepass, NormalPrepass},
+    core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass, NormalPrepass},
     ecs::{query::QueryItem, system::lifetimeless::Read},
     mesh::{MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRef},
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPipeline, MaterialPipelineKey},
@@ -167,8 +167,9 @@ impl GpuComponentArrayBuffer for Cell {
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
 struct Monitor {
+    // 0 keeps the initial split view; Space cycles depth, normals, motion, transparent.
     #[uniform(0)]
-    depth_only: Vec4,
+    view: u32,
 }
 
 impl Material for Monitor {
@@ -318,6 +319,47 @@ struct Flow(Handle<ShaderBuffer>);
 #[derive(Component)]
 struct ShaderView;
 
+#[derive(Component)]
+struct CyclePrepass;
+
+#[derive(Component)]
+struct Dissolve {
+    hiding: bool,
+}
+
+fn shader_controls(
+    time: Res<Time>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    views: Query<&MeshMaterial3d<Monitor>, With<CyclePrepass>>,
+    mut monitors: ResMut<Assets<Monitor>>,
+    mut sprites: Query<(&SpriteMaterial<Scanlines>, &mut Dissolve)>,
+    mut filters: ResMut<Assets<Scanlines>>,
+) {
+    let toggle = !blocked.is_some_and(|blocked| blocked.0)
+        && keys.is_some_and(|keys| keys.just_pressed(KeyCode::Space));
+    if toggle {
+        for handle in &views {
+            if let Some(mut monitor) = monitors.get_mut(&handle.0) {
+                monitor.view = monitor.view % 4 + 1;
+            }
+        }
+    }
+    for (handle, mut dissolve) in &mut sprites {
+        if toggle {
+            dissolve.hiding = !dissolve.hiding;
+        }
+        if let Some(mut filter) = filters.get_mut(&handle.0) {
+            let step = time.delta_secs();
+            let amount = (filter.settings.z + if dissolve.hiding { step } else { -step })
+                .clamp(0., 1.);
+            if amount != filter.settings.z {
+                filter.settings.z = amount;
+            }
+        }
+    }
+}
+
 fn animate(
     time: Res<Time>,
     mut spins: Query<&mut Transform, With<Spin>>,
@@ -381,7 +423,7 @@ pub(super) fn plugin(app: &mut App) {
         SpriteMaterialPlugin::<Scanlines>::default(),
         GpuComponentArrayBufferPlugin::<Cell>::default(),
     ))
-    .add_systems(Update, animate.run_if(any_with_component::<ShaderView>));
+    .add_systems(Update, (animate, shader_controls).run_if(any_with_component::<ShaderView>));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -477,6 +519,9 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
             if matches!(demo, Demo::Prepass | Demo::Depth) {
                 camera.insert((DepthPrepass, NormalPrepass));
             }
+            if demo == Demo::Prepass {
+                camera.insert(MotionVectorPrepass);
+            }
             spatial(world, root, demo);
         }
     });
@@ -538,7 +583,7 @@ fn flat(world: &mut World, root: Entity, demo: Demo) {
                 ChildOf(root),
             ));
             if x > 0. {
-                sprite.insert(SpriteMaterial(filter.clone()));
+                sprite.insert((SpriteMaterial(filter.clone()), Dissolve { hiding: false }));
             }
         }
         return;
@@ -696,10 +741,11 @@ fn spatial(world: &mut World, root: Entity, demo: Demo) {
             }
             if matches!(demo, Demo::Prepass | Demo::Depth) {
                 let quad = add(world, Mesh::from(Rectangle::new(3., 2.)));
-                let material = add(world, Monitor {
-                    depth_only: Vec4::splat(if demo == Demo::Depth { 1. } else { 0. }),
-                });
-                object(world, root, &quad, material, Transform::from_xyz(0., 0., 7.));
+                let material = add(world, Monitor { view: u32::from(demo == Demo::Depth) });
+                let id = object(world, root, &quad, material, Transform::from_xyz(0., 0., 7.));
+                if demo == Demo::Prepass {
+                    world.entity_mut(id).insert(CyclePrepass);
+                }
             }
         }
         _ => {
@@ -726,5 +772,85 @@ fn spatial(world: &mut World, root: Entity, demo: Demo) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bevy_controls::ControlsBlocked;
+
+    fn app() -> App {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(250));
+        app.insert_resource(time)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Monitor>>()
+            .init_resource::<Assets<Scanlines>>()
+            .add_systems(Update, shader_controls);
+        app
+    }
+
+    fn space(app: &mut App, blocked: bool) {
+        app.insert_resource(ControlsBlocked(blocked));
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Space);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+    }
+
+    #[test]
+    fn space_cycles_prepass_without_changing_depth_monitor() {
+        let mut app = app();
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        spatial(world, root, Demo::Prepass);
+        spatial(world, root, Demo::Depth);
+        let mut views = world.query::<(&MeshMaterial3d<Monitor>, Has<CyclePrepass>)>();
+        let mut view = |world: &World, interactive| {
+            let (handle, _) = views.iter(world).find(|(_, cycle)| *cycle == interactive).unwrap();
+            world.resource::<Assets<Monitor>>().get(&handle.0).unwrap().view
+        };
+        space(&mut app, true);
+        assert_eq!(view(app.world(), true), 0);
+        for expected in [1, 2, 3, 4, 1] {
+            space(&mut app, false);
+            app.update(); // Holding Space must not advance the view again.
+            assert_eq!(view(app.world(), true), expected);
+            assert_eq!(view(app.world(), false), 1);
+        }
+    }
+
+    #[test]
+    fn space_reverses_sprite_dissolve_and_blocking_only_gates_input() {
+        let mut app = app();
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        flat(world, root, Demo::Sprite);
+        let handle = world.query::<&SpriteMaterial<Scanlines>>().single(world).unwrap().0.clone();
+        let amount = |app: &App| {
+            app.world().resource::<Assets<Scanlines>>().get(&handle).unwrap().settings.z
+        };
+        space(&mut app, true);
+        assert_eq!(amount(&app), 0.);
+        space(&mut app, false);
+        assert_eq!(amount(&app), 0.25);
+        space(&mut app, true);
+        assert_eq!(amount(&app), 0.5);
+        space(&mut app, false);
+        assert_eq!(amount(&app), 0.25);
+        app.update();
+        app.update();
+        assert_eq!(amount(&app), 0.);
+        space(&mut app, false);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(amount(&app), 1.);
     }
 }

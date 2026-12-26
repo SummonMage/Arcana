@@ -105,16 +105,24 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
 
 const PREPASS: &str = r#"
 import bevy_pbr::render::forward_io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::globals;
 import bevy_pbr::prepass::utils::{prepass_normal, prepass_depth};
-@group(3) @binding(0) var<uniform> settings: vec4<f32>;
+@group(3) @binding(0) var<uniform> mode: u32;
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     @if(DEPTH_PREPASS && NORMAL_PREPASS) {
+        if mode == 4u { return vec4(0.0); }
         let depth = prepass_depth(input.position, 0u);
         if depth > 0.0 {
+            @if(MOTION_VECTOR_PREPASS) {
+                if mode == 3u {
+                    let motion = bevy_pbr::prepass::utils::prepass_motion_vector(input.position, 0u);
+                    return vec4(motion / max(globals.delta_time, 0.00001), 0.0, 1.0);
+                }
+            }
             let shade = clamp((depth - 0.009) * 94.0, 0.0, 1.0);
             let normal = prepass_normal(input.position, 0u) * 0.5 + 0.5;
-            let show_depth = settings.x > 0.5 || input.uv.x > 0.5;
+            let show_depth = mode == 1u || (mode == 0u && input.uv.x > 0.5);
             return vec4(select(normal, vec3(shade), show_depth), 1.0);
         }
     }
@@ -152,6 +160,12 @@ import bevy_sprite_render::sprite_mesh::functions::sample_final_color;
 fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = sample_final_color(input.uv, input.instance_index);
     let gain = settings.y + 0.34 * sin(input.position.y * 6.283185 / settings.x);
+    if settings.z > 0.0 {
+        let cell = floor(input.uv * 80.0);
+        let noise = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
+        if noise < settings.z { discard; }
+        if noise < settings.z + 0.05 { return vec4(1.0, 0.45, 0.08, color.a); }
+    }
     return vec4(color.gbr * gain, color.a);
 }
 "#;
