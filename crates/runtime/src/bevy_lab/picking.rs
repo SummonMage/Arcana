@@ -1,6 +1,7 @@
 //! Pointer backends scoped to a lab, without enabling picking on every scene mesh.
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{
-    camera::{RenderTarget, visibility::RenderLayers},
+    camera::{CameraUpdateSystems, RenderTarget, visibility::RenderLayers},
     picking::{
         PickingSystems,
         backend::{HitData, PointerHits, ray::RayMap},
@@ -34,6 +35,14 @@ struct Surface {
 #[derive(Component)]
 struct Readout;
 
+// Keep diagnostics on the lab, never on the host's global picking plugin.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+enum Diagnostics {
+    Normal,
+    Noisy,
+    Disabled,
+}
+
 #[derive(Debug)]
 struct Triangle {
     vertices: Option<[Vec3; 3]>,
@@ -61,16 +70,26 @@ pub(super) fn plugin(app: &mut App) {
     .add_systems(
         Update,
         (
+            cycle_diagnostics
+                .run_if(any_with_component::<Diagnostics>)
+                .before(show_hits),
             show_hits
                 .run_if(any_with_component::<Demo>)
                 .run_if(resource_exists::<GizmoConfigStore>)
                 .run_if(resource_exists::<Assets<Mesh>>)
                 .run_if(resource_exists::<RayMap>),
-            project_2d.run_if(any_with_component::<ProjectionView>),
+            control_2d.run_if(any_with_component::<ProjectionView>),
             preview_drop
                 .run_if(any_with_component::<DragSource>)
                 .run_if(resource_exists::<PointerState>),
         ),
+    )
+    .add_systems(
+        PostUpdate,
+        project_2d
+            .after(CameraUpdateSystems)
+            .after(TransformSystems::Propagate)
+            .run_if(any_with_component::<ProjectionView>),
     );
 }
 
@@ -143,6 +162,19 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         _ => return false,
     };
     commands.entity(root).insert(demo);
+    if demo == Demo::Debug {
+        commands.entity(root).insert(Diagnostics::Normal)
+            .observe(|click: On<PointerClick>, modes: Query<&Diagnostics>| {
+                if matches!(modes.get(click.entity), Ok(Diagnostics::Normal | Diagnostics::Noisy)) {
+                    debug!("Picking click: {:?}", *click);
+                }
+            })
+            .observe(|motion: On<PointerMove>, modes: Query<&Diagnostics>| {
+                if matches!(modes.get(motion.entity), Ok(Diagnostics::Noisy)) {
+                    trace!("Picking move: {:?}", *motion);
+                }
+            });
+    }
     if demo == Demo::Simple {
         let button = commands.spawn((
             panel(35., 17., 30., 10.), BackgroundColor(BLUE), ChildOf(root),
@@ -241,6 +273,23 @@ fn select(click: On<PointerClick>, demos: Query<&Demo>, mut surfaces: Query<(&Ch
     }
 }
 
+fn cycle_diagnostics(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut modes: Query<&mut Diagnostics>,
+) {
+    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::F3)) {
+        return;
+    }
+    for mut mode in &mut modes {
+        *mode = match *mode {
+            Diagnostics::Normal => Diagnostics::Noisy,
+            Diagnostics::Noisy => Diagnostics::Disabled,
+            Diagnostics::Disabled => Diagnostics::Normal,
+        };
+    }
+}
+
 fn rotate(drag: On<PointerDrag>, mut shapes: Query<&mut Transform, With<Surface>>) {
     if let Ok(mut transform) = shapes.get_mut(drag.entity) {
         transform.rotate_y(drag.delta.x * 0.018);
@@ -277,7 +326,7 @@ fn mesh_hits(
 }
 
 fn show_hits(
-    roots: Query<(Entity, &Demo, &UiTargetCamera)>,
+    roots: Query<(Entity, &Demo, &UiTargetCamera, Option<&Diagnostics>)>,
     surfaces: Query<(&ChildOf, &Surface)>,
     mut labels: Query<(&ChildOf, &mut Text), With<Readout>>,
     pointers: Query<&PointerInteraction>,
@@ -286,8 +335,12 @@ fn show_hits(
     mut gizmos: Gizmos,
     time: Option<Res<Time>>,
 ) {
-    for (root, demo, target) in &roots {
+    for (root, demo, target, mode) in &roots {
         let Some((_, mut text)) = labels.iter_mut().find(|(p, _)| p.parent() == root) else { continue };
+        if mode == Some(&Diagnostics::Disabled) {
+            if !text.0.is_empty() { text.0.clear(); }
+            continue;
+        }
         let mut info = String::new();
         if *demo == Demo::Mirrors {
             let filter = |e| surfaces.get(e).is_ok_and(|(p, _)| p.parent() == root);
@@ -325,6 +378,9 @@ fn show_hits(
                 let (Some(point), Some(normal)) = (hit.position, hit.normal) else { continue };
                 gizmos.arrow(point, point + normal * 0.65, Color::WHITE);
                 info = format!("{}   depth {:.2}    hit ({:.2}, {:.2}, {:.2})", skin.name, hit.depth, point.x, point.y, point.z);
+                if mode == Some(&Diagnostics::Noisy) {
+                    info.push_str(&format!("    normal ({:.2}, {:.2}, {:.2})", normal.x, normal.y, normal.z));
+                }
                 if let Some(tri) = hit.extra_as::<Triangle>() {
                     if let Some([a,b,c]) = tri.vertices {
                         gizmos.linestrip([a,b,c,a], Color::WHITE);
@@ -333,6 +389,9 @@ fn show_hits(
                     info = format!("Triangle {}   barycentric ({:.2}, {:.2}, {:.2})", tri.index.unwrap_or_default(), w.x, w.y, w.z);
                 }
             }
+        }
+        if let Some(mode) = mode {
+            info = format!("F3: {mode:?}    {info}");
         }
         if text.0 != info { text.0 = info; }
     }
@@ -527,7 +586,10 @@ fn view_2d(world: &mut World, root: Entity, sprites: bool) {
         ];
         for entity in rings { commands.entity(entity).observe(drag_ring); }
     } else {
+        // A fixed world-space reference makes camera motion visible even with a stationary pointer.
+        let origin = spawn_ring(Vec3::ZERO, 120., TEAL);
         let marker = spawn_ring(Vec3::ZERO, 24., GOLD);
+        commands.entity(origin).insert(Pickable::IGNORE);
         commands.entity(marker).insert(Pickable::IGNORE);
         let info = label(&mut commands, root, "Move inside the viewport");
         commands.entity(info).insert(panel(5., 84., 90., 9.));
@@ -538,6 +600,59 @@ fn view_2d(world: &mut World, root: Entity, sprites: bool) {
 fn drag_ring(event: On<PointerDrag>, mut rings: Query<&mut Transform, With<Sprite>>) {
     if let Ok(mut transform) = rings.get_mut(event.entity) {
         transform.translation += Vec3::new(event.delta.x, -event.delta.y, 0.);
+    }
+}
+
+fn control_2d(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    time: Res<Time>,
+    mut views: Query<(&ProjectionView, &ChildOf, &mut Node)>,
+    panels: Query<&ComputedNode>,
+    mut cameras: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+) {
+    use KeyCode::*;
+    let Some(keys) = keys else { return };
+    if blocked.is_some_and(|b| b.0) { return; }
+    let dt = time.delta_secs();
+    let axis = |positive, negative| {
+        (i32::from(keys.pressed(positive)) - i32::from(keys.pressed(negative))) as f32
+    };
+    let pan = Vec2::new(axis(ArrowRight, ArrowLeft), axis(ArrowUp, ArrowDown));
+    let zoom = i32::from(keys.any_pressed([Minus, Comma]))
+        - i32::from(keys.any_pressed([Equal, Period]));
+    let movement = Vec2::new(axis(KeyD, KeyA), axis(KeyS, KeyW));
+    let resize = Vec2::new(axis(KeyL, KeyJ), axis(KeyK, KeyI));
+    let speed = 600. * dt;
+    for (view, parent, mut node) in &mut views {
+        let Ok((mut transform, mut projection)) = cameras.get_mut(view.camera) else { continue };
+        if pan != Vec2::ZERO {
+            transform.translation += (pan * speed).extend(0.);
+        }
+        if zoom != 0 {
+            if let Projection::Orthographic(ortho) = &mut *projection {
+                ortho.scale = (ortho.scale * 4_f32.powf(zoom as f32 * dt)).clamp(0.01, 100.);
+            }
+        }
+        if movement == Vec2::ZERO && resize == Vec2::ZERO { continue; }
+        let Ok(panel) = panels.get(parent.parent()) else { continue };
+        let bounds = panel.size();
+        if bounds.min_element() <= 0. { continue; }
+        // The widget replaces the upstream window viewport. Keep percentage layout
+        // responsive to Studio resizes, and leave room for the header and readout.
+        let (Val::Percent(x), Val::Percent(y), Val::Percent(w), Val::Percent(h)) =
+            (node.left, node.top, node.width, node.height) else { continue };
+        let min = Vec2::new(0., 18.);
+        let max = Vec2::new(100., 84.);
+        let step = 100. * speed / bounds;
+        let size = Vec2::new(w, h);
+        let pos = (Vec2::new(x, y) + movement * step).clamp(min, max - size);
+        let remaining = max - pos;
+        let size = (size + resize * step).clamp((2000. / bounds).min(remaining), remaining);
+        node.left = percent(pos.x);
+        node.top = percent(pos.y);
+        node.width = percent(size.x);
+        node.height = percent(size.y);
     }
 }
 
@@ -695,6 +810,106 @@ mod tests {
         let pixels = ring_image().data.unwrap();
         let alpha = |x: usize| pixels[4 * (64 * 128 + x) + 3];
         assert_eq!((alpha(0), alpha(16), alpha(64)), (0, 255, 0));
+    }
+
+    #[test]
+    fn f3_cycles_only_debug_picking_and_resets_on_reopen() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>().add_systems(Update, cycle_diagnostics);
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        let other = world.spawn_empty().id();
+        spawn("debug_picking", root, &mut world.commands());
+        spawn("mesh_picking", other, &mut world.commands());
+        world.flush();
+        world.insert_resource(ControlsBlocked(true));
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F3);
+        app.update();
+        assert_eq!(app.world().get::<Diagnostics>(root), Some(&Diagnostics::Normal));
+        app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+        for expected in [Diagnostics::Noisy, Diagnostics::Disabled, Diagnostics::Normal, Diagnostics::Noisy] {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::F3);
+            app.update();
+            assert_eq!(app.world().get::<Diagnostics>(root), Some(&expected));
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+            app.update();
+            assert_eq!(app.world().get::<Diagnostics>(root), Some(&expected));
+        }
+        let world = app.world_mut();
+        assert!(world.get::<Diagnostics>(other).is_none());
+        world.despawn(root);
+        let reopened = world.spawn_empty().id();
+        spawn("debug_picking", reopened, &mut world.commands());
+        world.flush();
+        assert_eq!(world.get::<Diagnostics>(reopened), Some(&Diagnostics::Normal));
+    }
+
+    #[test]
+    fn viewport_controls_are_local_blockable_and_bounded() {
+        use KeyCode::*;
+        use bevy::prelude::App;
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_millis(100));
+        app.insert_resource(time)
+            .init_resource::<bevy::picking::pointer::PointerMap>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(ControlsBlocked(true))
+            .add_systems(Update, control_2d);
+        let world = app.world_mut();
+        let root = world.spawn((
+            Node::default(),
+            ComputedNode { size: Vec2::splat(1000.), ..default() },
+        )).id();
+        let other = world.spawn(Camera2d).id();
+        spawn("2d_viewport_to_world", root, &mut world.commands());
+        world.flush();
+        let (viewport, view) = world.query::<(Entity, &ProjectionView)>().single(world).unwrap();
+        let camera = view.camera;
+        let state = |app: &App, entity| {
+            let world = app.world();
+            let Projection::Orthographic(ortho) = world.get::<Projection>(entity).unwrap() else { panic!() };
+            (world.get::<Transform>(entity).unwrap().translation, ortho.scale)
+        };
+        let step = |app: &mut App, pressed: &[KeyCode]| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            for key in pressed { keys.press(*key); }
+            app.update();
+        };
+        let input = [ArrowRight, ArrowUp, Equal, KeyD, KeyJ];
+        step(&mut app, &input);
+        assert_eq!(state(&app, camera), (Vec3::ZERO, 1.));
+        assert_eq!(app.world().get::<Node>(viewport).unwrap().left, percent(8.));
+        app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+        step(&mut app, &input);
+        let (position, scale) = state(&app, camera);
+        assert_eq!(position, Vec3::new(60., 60., 0.));
+        assert!((scale - 0.25_f32.powf(0.1)).abs() < 1e-6);
+        let node = app.world().get::<Node>(viewport).unwrap();
+        assert_eq!(node.left, percent(14.));
+        assert_eq!(node.width, percent(78.));
+        step(&mut app, &[ArrowLeft, ArrowDown, Minus, KeyW, KeyA, KeyL, KeyK]);
+        let (position, scale) = state(&app, camera);
+        assert_eq!(position, Vec3::ZERO);
+        assert!((scale - 1.).abs() < 1e-6);
+        let node = app.world().get::<Node>(viewport).unwrap();
+        // Reset returns to the original projection viewport, not the 3D one.
+        assert_eq!(node.left, percent(8.));
+        assert_eq!(node.width, percent(84.));
+        assert_eq!(node.top, percent(18.));
+        assert_eq!(node.height, percent(66.));
+        step(&mut app, &[Comma]);
+        assert!(state(&app, camera).1 > 1.);
+        step(&mut app, &[Period]);
+        assert!((state(&app, camera).1 - 1.).abs() < 1e-6);
+        app.world_mut().despawn(root);
+        step(&mut app, &input);
+        assert!(app.world().get_entity(camera).is_err());
+        assert_eq!(state(&app, other), (Vec3::ZERO, 1.));
     }
 
     #[test]
