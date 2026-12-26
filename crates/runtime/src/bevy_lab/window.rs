@@ -6,8 +6,9 @@ use bevy::{
     prelude::*,
     render::view::screenshot::{CapturedScreenshots, Screenshot, ScreenshotCaptured},
     window::{
-        Monitor, MonitorSelection, PresentMode, PrimaryWindow, RawHandleWrapper,
-        WindowCloseRequested, WindowRef,
+        CursorGrabMode, CursorIcon, CursorOptions, Monitor, MonitorSelection, PresentMode,
+        PrimaryWindow, RawHandleWrapper, SystemCursorIcon, WindowCloseRequested, WindowLevel,
+        WindowRef, WindowResized, WindowTheme,
     },
 };
 
@@ -30,10 +31,19 @@ struct Pending(Demo);
 #[derive(Component)]
 struct Readout(Entity);
 
+#[derive(Component, Default)]
+struct LastResize(Option<Vec2>);
+
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(
         Update,
-        (open_windows, keyboard, drag, close_windows, readouts),
+        (
+            open_windows,
+            keyboard,
+            mouse,
+            close_windows,
+            readouts.after(keyboard).after(mouse),
+        ),
     );
 }
 
@@ -113,9 +123,10 @@ fn open_windows(
                     label = "Drag inside to move\nDrag edges to resize • Esc closes".into();
                 }
                 Demo::Settings => {
-                    window.title = "Arcana • Present mode".into();
+                    window.title = "Arcana • Window settings".into();
                     window.resolution = (720, 450).into();
                     window.present_mode = PresentMode::AutoVsync;
+                    window.window_theme = Some(WindowTheme::Dark);
                 }
                 Demo::Resize => window.title = "Resize • 1 / 2 / 3".into(),
                 Demo::Scale => {
@@ -155,6 +166,11 @@ fn open_windows(
                     ChildOf(root),
                 ))
                 .id();
+            if demo == Demo::Settings {
+                commands.entity(sample).insert(CursorIcon::default());
+            } else if demo == Demo::Resize {
+                commands.entity(sample).insert(LastResize::default());
+            }
             let layers = RenderLayers::none().with(32 + index);
             let angle = if index == 1 && demo == Demo::Views {
                 0.75
@@ -211,15 +227,59 @@ fn open_windows(
 }
 
 fn readouts(
-    windows: Query<(&Demo, &Window), Changed<Window>>,
+    events: Option<MessageReader<WindowResized>>,
+    mut sizes: Query<&mut LastResize>,
+    mut windows: Query<
+        (
+            &Demo,
+            Ref<Window>,
+            &mut CursorOptions,
+            Option<Ref<CursorIcon>>,
+        ),
+        Without<PrimaryWindow>,
+    >,
     mut labels: Query<(&Readout, &mut Text2d)>,
 ) {
+    if let Some(mut events) = events {
+        for event in events.read() {
+            if let Ok(mut last) = sizes.get_mut(event.window) {
+                last.0 = Some(Vec2::new(event.width, event.height));
+            }
+        }
+    }
     for (owner, mut label) in &mut labels {
-        let Ok((demo, window)) = windows.get(owner.0) else {
+        let Ok((demo, window, mut cursor, icon)) = windows.get_mut(owner.0) else {
             continue;
         };
+        let last = sizes.get_mut(owner.0).ok();
+        if !window.is_changed()
+            && !cursor.is_changed()
+            && !icon.as_ref().is_some_and(|icon| icon.is_changed())
+            && !last.as_ref().is_some_and(|last| last.is_changed())
+        {
+            continue;
+        }
         let message = match demo {
-            Demo::Settings => format!("V • {:?}", window.present_mode),
+            Demo::Settings => {
+                if !window.focused && cursor.grab_mode != CursorGrabMode::None {
+                    cursor.grab_mode = CursorGrabMode::None;
+                    cursor.visible = true;
+                }
+                let buttons = &window.enabled_buttons;
+                format!(
+                    "V • {:?}   F • {:?}   T • {:?}\n\
+                     1 minimize: {}   2 maximize: {}   3 close: {}\n\
+                     Space • cursor {:?}   Left/right click • {:?}\nEsc • close sample",
+                    window.present_mode,
+                    window.window_theme.unwrap_or(WindowTheme::Dark),
+                    window.window_level,
+                    buttons.minimize,
+                    buttons.maximize,
+                    buttons.close,
+                    cursor.grab_mode,
+                    icon.as_deref().unwrap_or(&CursorIcon::default()),
+                )
+            }
             Demo::Resize | Demo::Scale => format!(
                 "{:.1} × {:.1} logical\n{} × {} px • {:.2}× {}",
                 window.width(),
@@ -235,16 +295,57 @@ fn readouts(
             ),
             _ => continue,
         };
+        let message = if let Some(size) = last.and_then(|last| last.0) {
+            format!("{message}\nWindowResized • {:.1} × {:.1}", size.x, size.y)
+        } else {
+            message
+        };
         if label.0 != message {
             label.0 = message;
         }
     }
 }
 
+fn setting(key: KeyCode, window: &mut Window, cursor: &mut CursorOptions) {
+    match key {
+        KeyCode::KeyV => {
+            window.present_mode = match window.present_mode {
+                PresentMode::AutoVsync => PresentMode::AutoNoVsync,
+                _ => PresentMode::AutoVsync,
+            };
+        }
+        KeyCode::Space if window.focused => {
+            cursor.visible = cursor.grab_mode != CursorGrabMode::None;
+            cursor.grab_mode = if cursor.visible {
+                CursorGrabMode::None
+            } else {
+                CursorGrabMode::Locked
+            };
+        }
+        KeyCode::KeyT => {
+            window.window_level = match window.window_level {
+                WindowLevel::Normal => WindowLevel::AlwaysOnTop,
+                WindowLevel::AlwaysOnTop => WindowLevel::AlwaysOnBottom,
+                WindowLevel::AlwaysOnBottom => WindowLevel::Normal,
+            };
+        }
+        KeyCode::KeyF => {
+            window.window_theme = Some(match window.window_theme {
+                Some(WindowTheme::Dark) => WindowTheme::Light,
+                _ => WindowTheme::Dark,
+            });
+        }
+        KeyCode::Digit1 => window.enabled_buttons.minimize ^= true,
+        KeyCode::Digit2 => window.enabled_buttons.maximize ^= true,
+        KeyCode::Digit3 => window.enabled_buttons.close ^= true,
+        _ => {}
+    }
+}
+
 fn keyboard(
     mut commands: Commands,
     events: Option<MessageReader<KeyboardInput>>,
-    mut windows: Query<(&Demo, &mut Window, &ChildOf), Without<PrimaryWindow>>,
+    mut windows: Query<(&Demo, &mut Window, &ChildOf, &mut CursorOptions), Without<PrimaryWindow>>,
     mut cameras: Query<(&ChildOf, &mut Camera), With<Camera2d>>,
     captures: Option<Res<CapturedScreenshots>>,
 ) {
@@ -253,7 +354,7 @@ fn keyboard(
         .read()
         .filter(|key| key.state.is_pressed() && !key.repeat)
     {
-        let Ok((&demo, mut window, parent)) = windows.get_mut(key.window) else {
+        let Ok((&demo, mut window, parent, mut cursor)) = windows.get_mut(key.window) else {
             continue;
         };
         match (demo, key.key_code) {
@@ -273,15 +374,10 @@ fn keyboard(
                     }
                 }
             }
-            (Demo::Settings, KeyCode::KeyV) => {
-                window.present_mode = match window.present_mode {
-                    PresentMode::AutoVsync => PresentMode::AutoNoVsync,
-                    _ => PresentMode::AutoVsync,
-                };
-            }
+            (Demo::Settings, key) => setting(key, &mut window, &mut cursor),
             (Demo::Resize, KeyCode::Digit1) => window.resolution.set(640., 360.),
             (Demo::Resize, KeyCode::Digit2) => window.resolution.set(800., 600.),
-            (Demo::Resize, KeyCode::Digit3) => window.resolution.set(480., 480.),
+            (Demo::Resize, KeyCode::Digit3) => window.resolution.set(1920., 1080.),
             (Demo::Scale, key) => {
                 let current = window.resolution.scale_factor_override();
                 let scale = window.scale_factor();
@@ -354,19 +450,35 @@ fn captures_preserve_previous_files_and_encode_real_pixels() {
     std::fs::remove_dir(dir).unwrap();
 }
 
-fn drag(
+fn mouse(
     events: Option<MessageReader<MouseButtonInput>>,
-    mut windows: Query<(&Demo, &mut Window), Without<PrimaryWindow>>,
+    mut windows: Query<(&Demo, &mut Window, Option<&mut CursorIcon>), Without<PrimaryWindow>>,
 ) {
     use CompassOctant::*;
     let Some(mut events) = events else { return };
-    for click in events
-        .read()
-        .filter(|e| e.button == MouseButton::Left && e.state.is_pressed())
-    {
-        let Ok((&Demo::Drag, mut window)) = windows.get_mut(click.window) else {
+    for click in events.read().filter(|e| e.state.is_pressed()) {
+        let Ok((&demo, mut window, icon)) = windows.get_mut(click.window) else {
             continue;
         };
+        if demo == Demo::Settings {
+            let Some(mut icon) = icon else { continue };
+            use SystemCursorIcon::{Crosshair, Pointer, Text, Wait};
+            let icons = [SystemCursorIcon::Default, Pointer, Wait, Text, Crosshair];
+            let index = icons
+                .iter()
+                .position(|&i| *icon == CursorIcon::System(i))
+                .unwrap_or(0);
+            let next = match click.button {
+                MouseButton::Left => (index + 1) % icons.len(),
+                MouseButton::Right => (index + icons.len() - 1) % icons.len(),
+                _ => continue,
+            };
+            *icon = CursorIcon::System(icons[next]);
+            continue;
+        }
+        if demo != Demo::Drag || click.button != MouseButton::Left {
+            continue;
+        }
         let Some(p) = window.cursor_position() else {
             continue;
         };
@@ -415,5 +527,118 @@ fn close_windows(
                 commands.entity(event.window).try_despawn();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::input::{keyboard::Key, ButtonState};
+
+    fn press(app: &mut App, window: Entity, key_code: KeyCode) {
+        app.world_mut().write_message(KeyboardInput {
+            window,
+            key_code,
+            logical_key: Key::Space,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+        });
+    }
+
+    #[test]
+    fn settings_are_scoped_and_focus_loss_releases_the_cursor() {
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<MouseButtonInput>()
+            .add_systems(Update, (keyboard, mouse, readouts).chain());
+        let world = app.world_mut();
+        let host = world.spawn((PrimaryWindow, Window::default())).id();
+        let sample = world
+            .spawn((
+                Demo::Settings,
+                Window {
+                    focused: true,
+                    window_theme: Some(WindowTheme::Dark),
+                    ..default()
+                },
+                CursorIcon::default(),
+                ChildOf(host),
+            ))
+            .id();
+        world.spawn((Readout(sample), Text2d::default()));
+        press(&mut app, host, KeyCode::KeyT);
+        for key in [
+            KeyCode::Space,
+            KeyCode::KeyF,
+            KeyCode::KeyT,
+            KeyCode::Digit3,
+        ] {
+            press(&mut app, sample, key);
+        }
+        app.world_mut().write_message(MouseButtonInput {
+            window: sample,
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+        });
+        app.update();
+        let world = app.world();
+        let window = world.get::<Window>(sample).unwrap();
+        assert_eq!(window.window_theme, Some(WindowTheme::Light));
+        assert_eq!(window.window_level, WindowLevel::AlwaysOnTop);
+        assert!(!window.enabled_buttons.close);
+        assert_eq!(
+            world.get::<Window>(host).unwrap().window_level,
+            WindowLevel::Normal
+        );
+        assert_eq!(
+            world.get::<CursorIcon>(sample),
+            Some(&CursorIcon::System(SystemCursorIcon::Crosshair))
+        );
+        assert!(!world.get::<CursorOptions>(sample).unwrap().visible);
+        app.world_mut().get_mut::<Window>(sample).unwrap().focused = false;
+        app.update();
+        let cursor = app.world().get::<CursorOptions>(sample).unwrap();
+        assert!(cursor.visible);
+        assert_eq!(cursor.grab_mode, CursorGrabMode::None);
+    }
+
+    #[test]
+    fn resize_reports_the_last_logical_size_for_this_window() {
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<WindowResized>()
+            .add_systems(Update, (keyboard, readouts).chain());
+        let world = app.world_mut();
+        let host = world.spawn((PrimaryWindow, Window::default())).id();
+        let sample = world
+            .spawn((
+                Window::default(),
+                Demo::Resize,
+                LastResize::default(),
+                ChildOf(host),
+            ))
+            .id();
+        let label = world.spawn((Readout(sample), Text2d::default())).id();
+        press(&mut app, sample, KeyCode::Digit3);
+        app.update();
+        assert_eq!(
+            app.world().get::<Window>(sample).unwrap().size(),
+            Vec2::new(1920., 1080.)
+        );
+        for (window, width) in [(sample, 320.), (sample, 468.5), (host, 800.)] {
+            app.world_mut().write_message(WindowResized {
+                window,
+                width,
+                height: 240.,
+            });
+        }
+        app.update();
+        assert!(app
+            .world()
+            .get::<Text2d>(label)
+            .unwrap()
+            .0
+            .contains("468.5 × 240.0"));
     }
 }

@@ -9,7 +9,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "thread_pool_resources" => "Configure a private Bevy task pool and join scoped jobs.",
         "no_renderer" => "Update a headless Bevy app without installing a renderer.",
         "settings" => "Space adds one, Backspace subtracts one. Enter reloads an in-memory save.",
-        "persisting_window_settings" => "Arrows move the virtual window, +/- resize it. Enter reopens it from memory.",
+        "persisting_window_settings" => "O opens the sample from disk. Move/resize it, then C to save new & close, S to save & replace, or Esc to discard.",
         _ => return None,
     };
     Some(super::lab(id, caption))

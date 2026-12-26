@@ -2,7 +2,10 @@
 use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     app::TaskPoolOptions,
+    asset::uuid::Uuid,
+    camera::{visibility::RenderLayers, RenderTarget},
     diagnostic::{FrameCount, FrameCountPlugin},
+    input::keyboard::KeyboardInput,
     log::{
         tracing,
         tracing_subscriber::{self, filter::LevelFilter, layer::SubscriberExt, Layer},
@@ -10,14 +13,22 @@ use bevy::{
     prelude::*,
     render::RenderApp,
     tasks::TaskPoolBuilder,
-    window::{FileDragAndDrop, WindowCloseRequested, WindowPlugin, WindowPosition},
+    window::{
+        FileDragAndDrop, PrimaryWindow, WindowCloseRequested, WindowPlugin, WindowPosition,
+        WindowRef, WindowResolution,
+    },
 };
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc;
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 
 pub(super) fn plugin(app: &mut App) {
     app.add_message::<FileDragAndDrop>()
-        .add_systems(Update, (edit_settings, drag_and_drop));
+        .add_systems(Update, (edit_settings, window_settings, drag_and_drop));
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -28,7 +39,8 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         "return_after_run" => return_after_run(),
         "thread_pool_resources" => thread_pool(),
         "no_renderer" => no_renderer(),
-        "settings" | "persisting_window_settings" => String::new(),
+        "settings" => String::new(),
+        "persisting_window_settings" => "Press O to open the sample window.".into(),
         _ => return false,
     };
     let mut panel = commands.spawn((
@@ -48,17 +60,12 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     if id == "drag_and_drop" {
         panel.insert(DropPanel);
     }
-    if matches!(id, "settings" | "persisting_window_settings") {
+    if id == "persisting_window_settings" {
+        panel.insert(WindowPanel(config_home().map(|home| settings_path(&home))));
+    }
+    if id == "settings" {
         let mut world = World::new();
-        if id == "settings" {
-            world.init_resource::<Counter>();
-        } else {
-            world.spawn(Window {
-                position: WindowPosition::new(IVec2::new(80, 60)),
-                resolution: (800, 480).into(),
-                ..default()
-            });
-        }
+        world.init_resource::<Counter>();
         panel.insert(Sandbox {
             world,
             saved: String::new(),
@@ -92,7 +99,9 @@ fn drag_and_drop(
     use FileDragAndDrop::*;
     for event in events.read() {
         let window = match event {
-            HoveredFile { window, .. } | DroppedFile { window, .. } | HoveredFileCanceled { window } => *window,
+            HoveredFile { window, .. }
+            | DroppedFile { window, .. }
+            | HoveredFileCanceled { window } => *window,
         };
         if !primary.contains(window) {
             continue;
@@ -256,8 +265,7 @@ fn collect(mut reader: MessageReader<LogLine>, mut lines: ResMut<Lines>) {
     lines.0.extend(reader.read().map(|line| line.0.clone()));
 }
 
-// The child owns the virtual world, including its in-memory save. No Window
-// components or settings resources are ever inserted into the host world.
+// The counter example keeps its private world and its in-memory save.
 #[derive(Component)]
 struct Sandbox {
     world: World,
@@ -266,12 +274,6 @@ struct Sandbox {
 
 #[derive(Resource, Default, Serialize, Deserialize)]
 struct Counter(i32);
-
-#[derive(Serialize, Deserialize)]
-struct Bounds {
-    position: [i32; 2],
-    size: [u32; 2],
-}
 
 fn edit_settings(
     keys: Option<Res<ButtonInput<KeyCode>>>,
@@ -284,59 +286,298 @@ fn edit_settings(
     for (mut sandbox, mut text) in &mut panels {
         let Sandbox { world, saved } = &mut *sandbox;
         let reload = pressed(KeyCode::Enter) && !saved.is_empty();
-        if world.contains_resource::<Counter>() {
-            let delta = pressed(KeyCode::Space) as i32 - pressed(KeyCode::Backspace) as i32;
-            if reload {
-                *world = World::new();
-                world.insert_resource(serde_json::from_str::<Counter>(saved).unwrap());
-            } else if delta != 0 || saved.is_empty() {
-                let mut value = world.resource_mut::<Counter>();
-                value.0 += delta;
-                *saved = serde_json::to_string(&*value).unwrap();
-            } else {
-                continue;
-            }
-            text.0 = format!("Counter: {}", world.resource::<Counter>().0);
+        let delta = pressed(KeyCode::Space) as i32 - pressed(KeyCode::Backspace) as i32;
+        if reload {
+            *world = World::new();
+            world.insert_resource(serde_json::from_str::<Counter>(saved).unwrap());
+        } else if delta != 0 || saved.is_empty() {
+            let mut value = world.resource_mut::<Counter>();
+            value.0 += delta;
+            *saved = serde_json::to_string(&*value).unwrap();
         } else {
-            let dx = pressed(KeyCode::ArrowRight) as i32 - pressed(KeyCode::ArrowLeft) as i32;
-            let dy = pressed(KeyCode::ArrowDown) as i32 - pressed(KeyCode::ArrowUp) as i32;
-            let zoom = pressed(KeyCode::Equal) as i32 - pressed(KeyCode::Minus) as i32;
-            if reload {
-                *world = World::new();
-                let bounds: Bounds = serde_json::from_str(saved).unwrap();
-                world.spawn(Window {
-                    position: WindowPosition::new(bounds.position.into()),
-                    resolution: (bounds.size[0], bounds.size[1]).into(),
-                    ..default()
-                });
-            } else if dx != 0 || dy != 0 || zoom != 0 || saved.is_empty() {
-                let mut windows = world.query::<&mut Window>();
-                let mut window = windows.single_mut(world).unwrap();
-                let WindowPosition::At(mut pos) = window.position else {
-                    continue;
-                };
-                pos += IVec2::new(dx, dy) * 16;
-                window.position = WindowPosition::new(pos);
-                let size = (window.physical_size().as_ivec2() + IVec2::splat(zoom * 16))
-                    .max(IVec2::splat(100))
-                    .as_uvec2();
-                window.resolution.set_physical_resolution(size.x, size.y);
-                *saved = serde_json::to_string(&Bounds {
-                    position: pos.to_array(),
-                    size: window.physical_size().to_array(),
-                })
-                .unwrap();
-            } else {
-                continue;
-            }
-            let window = world.query::<&Window>().single(world).unwrap();
-            text.0 = format!(
-                "Window {:?}   •   {} px",
-                window.position,
-                window.physical_size()
-            );
+            continue;
         }
         let action = if reload { "Restored" } else { "Saved" };
-        text.0.push_str(&format!("\n{action} in memory: {saved}"));
+        text.0 = format!(
+            "Counter: {}\n{action} in memory: {saved}",
+            world.resource::<Counter>().0
+        );
     }
+}
+
+#[derive(Component)]
+struct WindowPanel(Option<PathBuf>);
+
+#[derive(Component)]
+struct SampleWindow;
+
+fn config_home() -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    #[cfg(windows)]
+    let home = absolute("LOCALAPPDATA");
+    #[cfg(target_os = "macos")]
+    let home = absolute("HOME").map(|path| path.join("Library/Application Support"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let home = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")));
+    home
+}
+
+fn settings_path(home: &Path) -> PathBuf {
+    home.join("arcana/bevy-examples/persisting_window_settings.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct Bounds {
+    position: [i32; 2],
+    size: [u32; 2],
+}
+
+fn load_bounds(path: &Path) -> io::Result<Bounds> {
+    let bounds: Bounds = serde_json::from_slice(&fs::read(path)?)?;
+    if bounds.size.iter().any(|n| !(1..=16384).contains(n)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid window size",
+        ));
+    }
+    Ok(bounds)
+}
+
+fn save_bounds(path: &Path, window: &Window, replace: bool) -> io::Result<()> {
+    let WindowPosition::At(position) = window.position else {
+        return Err(io::Error::other("Window position unavailable"));
+    };
+    let bytes = serde_json::to_vec_pretty(&Bounds {
+        position: position.to_array(),
+        size: window.physical_size().to_array(),
+    })?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    if !replace {
+        return fs::File::create_new(path)?.write_all(&bytes);
+    }
+    // Replace only on explicit Save. Never truncate through a link or lose a
+    // previous save if writing the replacement fails.
+    let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temp)?;
+    let result = file.write_all(&bytes);
+    drop(file);
+    result
+        .and_then(|_| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(temp);
+        })
+}
+
+const SAMPLE_KEYS: &str =
+    "Move or resize this window\nC: save new & close   S: save & replace   Esc: discard";
+
+fn open_sample(commands: &mut Commands, root: Entity, path: &Path, status: &mut Text) {
+    let bounds = match load_bounds(path) {
+        Ok(bounds) => {
+            status.0 = format!(
+                "Restored {} × {} px from {}",
+                bounds.size[0],
+                bounds.size[1],
+                path.display()
+            );
+            bounds
+        }
+        Err(error) => {
+            status.0 = if error.kind() == io::ErrorKind::NotFound {
+                format!("No save yet: {}", path.display())
+            } else {
+                format!(
+                    "Could not load {}: {error}. Using defaults.",
+                    path.display()
+                )
+            };
+            Bounds {
+                position: [80, 60],
+                size: [800, 480],
+            }
+        }
+    };
+    let sample = commands
+        .spawn((
+            SampleWindow,
+            ChildOf(root),
+            Transform::default(),
+            Visibility::default(),
+            Window {
+                title: "Arcana • Window settings".into(),
+                position: WindowPosition::At(bounds.position.into()),
+                // Without an override winit interprets the initial size as logical.
+                resolution: WindowResolution::new(bounds.size[0], bounds.size[1])
+                    .with_scale_factor_override(1.0),
+                ..default()
+            },
+        ))
+        .id();
+    let layer = RenderLayers::none().with(32);
+    commands.spawn((
+        Camera2d,
+        RenderTarget::Window(WindowRef::Entity(sample)),
+        layer.clone(),
+        ChildOf(sample),
+    ));
+    commands.spawn((
+        Text2d::new(SAMPLE_KEYS),
+        TextLayout::justify(Justify::Center),
+        TextFont::from_font_size(18.),
+        layer,
+        ChildOf(sample),
+    ));
+}
+
+fn window_settings(
+    mut commands: Commands,
+    keys: Option<MessageReader<KeyboardInput>>,
+    close: Option<MessageReader<WindowCloseRequested>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    primary: Query<(), With<PrimaryWindow>>,
+    samples: Query<(Entity, &Window), (With<SampleWindow>, Without<PrimaryWindow>)>,
+    mut panels: Query<(&WindowPanel, &ChildOf, &mut Text)>,
+) {
+    let Ok((panel, root, mut status)) = panels.single_mut() else {
+        return;
+    };
+    let sample = samples.single().ok();
+    if let (Some(mut close), Some((id, _))) = (close, sample) {
+        if close.read().any(|request| request.window == id) {
+            commands.entity(id).try_despawn();
+            status.0 = "Closed without saving. Press O to reopen.".into();
+            return;
+        }
+    }
+    let Some(mut keys) = keys else { return };
+    for key in keys
+        .read()
+        .filter(|key| key.state.is_pressed() && !key.repeat)
+    {
+        if blocked.as_ref().is_some_and(|b| b.0) {
+            continue;
+        }
+        let Some(path) = &panel.0 else {
+            status.0 = "No local configuration directory available.".into();
+            return;
+        };
+        let Some((id, window)) = sample else {
+            if key.key_code == KeyCode::KeyO && primary.contains(key.window) {
+                open_sample(&mut commands, root.parent(), path, &mut status);
+                return;
+            }
+            continue;
+        };
+        if key.window != id {
+            continue;
+        }
+        match key.key_code {
+            KeyCode::Escape => status.0 = "Closed without saving. Press O to reopen.".into(),
+            KeyCode::KeyC | KeyCode::KeyS => {
+                match save_bounds(path, window, key.key_code == KeyCode::KeyS) {
+                    Ok(()) => status.0 = format!("Saved {}. Press O to reopen.", path.display()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        status.0 =
+                            "Save already exists. Press S in the sample to replace it.".into();
+                        return;
+                    }
+                    Err(error) => {
+                        status.0 = format!("Could not save {}: {error}", path.display());
+                        return;
+                    }
+                }
+            }
+            _ => continue,
+        }
+        commands.entity(id).try_despawn();
+        return;
+    }
+}
+
+#[test]
+fn sample_window_persists_only_on_explicit_actions() {
+    use bevy::input::{keyboard::Key, ButtonState};
+
+    fn press(app: &mut App, window: Entity, key_code: KeyCode) {
+        app.world_mut().write_message(KeyboardInput {
+            window,
+            key_code,
+            logical_key: Key::Space,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+        });
+        app.update();
+    }
+
+    fn open(app: &mut App, host: Entity) -> Entity {
+        press(app, host, KeyCode::KeyO);
+        let world = app.world_mut();
+        world
+            .query_filtered::<Entity, With<SampleWindow>>()
+            .single(world)
+            .unwrap()
+    }
+
+    let home = std::env::temp_dir().join(format!("arcana-window-{}", Uuid::new_v4()));
+    let mut dir = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+    }
+    dir.create(&home).unwrap();
+    let path = settings_path(&home);
+    let (mut app, host) = window_app();
+    app.add_message::<KeyboardInput>();
+    plugin(&mut app);
+    let root = app.world_mut().spawn_empty().id();
+    app.world_mut().spawn((
+        WindowPanel(Some(path.clone())),
+        ChildOf(root),
+        Text::default(),
+    ));
+    let host_window = app.world().get::<Window>(host).unwrap();
+    let original = (host_window.position, host_window.physical_size());
+
+    let sample = open(&mut app, host);
+    app.world_mut()
+        .write_message(WindowCloseRequested { window: sample });
+    app.update();
+    assert!(!path.parent().unwrap().exists());
+
+    let sample = open(&mut app, host);
+    let position = WindowPosition::At(IVec2::new(-300, 120));
+    {
+        let mut window = app.world_mut().get_mut::<Window>(sample).unwrap();
+        window.position = position;
+        window.resolution = WindowResolution::new(1024, 768).with_scale_factor_override(2.);
+    }
+    press(&mut app, host, KeyCode::KeyS);
+    assert!(!path.exists());
+    press(&mut app, sample, KeyCode::KeyC);
+    assert!(app.world().get::<Window>(sample).is_none());
+    let first = fs::read(&path).unwrap();
+
+    let sample = open(&mut app, host);
+    {
+        let mut window = app.world_mut().get_mut::<Window>(sample).unwrap();
+        assert_eq!(window.position, position);
+        assert_eq!(window.physical_size(), UVec2::new(1024, 768));
+        window.resolution.set_physical_resolution(900, 600);
+    }
+    press(&mut app, sample, KeyCode::KeyC);
+    assert_eq!(fs::read(&path).unwrap(), first);
+    press(&mut app, sample, KeyCode::KeyS);
+    assert_eq!(load_bounds(&path).unwrap().size, [900, 600]);
+    let host_window = app.world().get::<Window>(host).unwrap();
+    assert_eq!(
+        (host_window.position, host_window.physical_size()),
+        original
+    );
+    fs::remove_dir_all(home).unwrap();
 }
