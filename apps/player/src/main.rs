@@ -29,7 +29,10 @@ use arcana_player::revalidate_package;
 use arcana_project::SkyEnvironment;
 use arcana_runtime::sky::{self, ActiveSky};
 use arcana_runtime::terrain::TerrainGround;
-use bevy::prelude::{App, DefaultPlugins, PostUpdate};
+use bevy::prelude::{
+    App, Camera3d, Commands, DefaultPlugins, Entity, IntoScheduleConfigs, PostStartup, PostUpdate,
+    PreStartup, Query, Res, Update, With,
+};
 
 /// Default number of fixed simulation steps for a headless run.
 const DEFAULT_TICKS: usize = 300;
@@ -162,6 +165,23 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
     let active_sun_shafts =
         sun_shafts::ActiveSunShafts(arcana_project::SunShafts::from_scene(&loaded.scene));
     let active_fog = fog::ActiveFog(arcana_project::Fog::from_scene(&loaded.scene));
+    arcana_runtime::bevy_camera::install_player(&mut app);
+    arcana_runtime::bevy_hud::install_player(&mut app);
+    app.add_plugins((
+        arcana_runtime::bevy_gizmo::BevyGizmoPlugin,
+        arcana_runtime::bevy_sprite::plugin,
+    ))
+    .init_resource::<arcana_runtime::bevy_controls::ControlsBlocked>()
+    .add_systems(PreStartup, arcana_runtime::bevy_mesh::materialize)
+    .add_systems(
+        Update,
+        (
+            arcana_runtime::bevy_motion::animate,
+            arcana_runtime::bevy_controls::update,
+        )
+            .chain(),
+    )
+    .add_systems(PostStartup, spawn_sprites);
     app.insert_resource(active_sky)
         .insert_resource(active_materials)
         .insert_resource(active_sun_shafts)
@@ -202,6 +222,16 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
     }
     app.run();
     ExitCode::SUCCESS
+}
+
+fn spawn_sprites(
+    mut commands: Commands,
+    cameras: Query<Entity, With<Camera3d>>,
+    project: Res<arcana_project::LoadedProject>,
+) {
+    if let Ok(camera) = cameras.single() {
+        arcana_runtime::bevy_sprite::spawn(&mut commands, camera, &project.scene);
+    }
 }
 
 fn print_usage() {
