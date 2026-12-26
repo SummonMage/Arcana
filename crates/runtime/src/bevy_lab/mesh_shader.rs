@@ -31,8 +31,11 @@ pub(super) fn plugin(app: &mut App) {
 
 // Inspect the negotiated device, not the adapter. Never change startup requirements.
 fn native(device: &RenderDevice) -> bool {
-    let limits = device.limits();
-    device.features().contains(WgpuFeatures::EXPERIMENTAL_MESH_SHADER)
+    supports_rosette(device.features(), &device.limits())
+}
+
+fn supports_rosette(features: WgpuFeatures, limits: &WgpuLimits) -> bool {
+    features.contains(WgpuFeatures::EXPERIMENTAL_MESH_SHADER)
         && limits.max_mesh_workgroup_total_count >= KITES
         && limits.max_mesh_workgroups_per_dimension >= KITES
         && limits.max_mesh_invocations_per_workgroup >= 4
@@ -169,22 +172,146 @@ fn draw(
         let Some(image) = images.get(&canvas.0) else {
             continue;
         };
-        let mut pass = context.command_encoder().begin_render_pass(&RenderPassDescriptor {
-            label: Some("Procedural rosette"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: &image.texture_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: default(),
-            })],
+        render_rosette(context.command_encoder(), &image.texture_view, pipeline, &group, mesh);
+    }
+}
+
+fn render_rosette(
+    encoder: &mut CommandEncoder,
+    view: &TextureView,
+    pipeline: &RenderPipeline,
+    group: &BindGroup,
+    mesh: bool,
+) {
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("Procedural rosette"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: default(),
+        })],
+        ..default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &**group, &[]);
+    if mesh {
+        pass.draw_mesh_tasks(KITES, 1, 1);
+    } else {
+        pass.draw(0..KITES * 6, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::{
+        renderer::{RenderQueue, initialize_renderer},
+        settings::{Backends, WgpuSettings},
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn rosette_requires_enabled_mesh_feature_and_all_dispatch_and_output_limits() {
+        let feature = WgpuFeatures::EXPERIMENTAL_MESH_SHADER;
+        let limits = WgpuLimits {
+            max_mesh_workgroup_total_count: KITES,
+            max_mesh_workgroups_per_dimension: KITES,
+            max_mesh_invocations_per_workgroup: 4,
+            max_mesh_invocations_per_dimension: 4,
+            max_mesh_output_vertices: 4,
+            max_mesh_output_primitives: 2,
             ..default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &*group, &[]);
-        if mesh {
-            pass.draw_mesh_tasks(KITES, 1, 1);
-        } else {
-            pass.draw(0..KITES * 6, 0..1);
+        };
+        assert!(supports_rosette(feature, &limits));
+        assert!(!supports_rosette(WgpuFeatures::empty(), &limits));
+        let fields: [fn(&mut WgpuLimits) -> &mut u32; 6] = [
+            |l| &mut l.max_mesh_workgroup_total_count,
+            |l| &mut l.max_mesh_workgroups_per_dimension,
+            |l| &mut l.max_mesh_invocations_per_workgroup,
+            |l| &mut l.max_mesh_invocations_per_dimension,
+            |l| &mut l.max_mesh_output_vertices,
+            |l| &mut l.max_mesh_output_primitives,
+        ];
+        for field in fields {
+            let mut constrained = limits.clone();
+            *field(&mut constrained) -= 1;
+            assert!(!supports_rosette(feature, &constrained));
         }
+    }
+
+    fn pixels(device: &RenderDevice, queue: &RenderQueue, mesh: bool, seconds: f32) -> Vec<u8> {
+        // Preserve the canvas aspect ratio and keep rows aligned for texture copies.
+        let size = Extent3d { width: 256, height: 160, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("Rosette test"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let staging = device.create_buffer(&BufferDescriptor {
+            label: Some("Rosette readback"),
+            size: u64::from(size.width * size.height * 4),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pipeline = pipeline(device, mesh);
+        let mut clock = UniformBuffer::from(seconds);
+        clock.write_buffer(device, queue);
+        let group = device.create_bind_group(
+            "Rosette clock",
+            &pipeline.get_bind_group_layout(0).into(),
+            &BindGroupEntries::single(clock.binding().unwrap()),
+        );
+        let mut encoder = device.create_command_encoder(&default());
+        render_rosette(&mut encoder, &texture.create_view(&default()), &pipeline, &group, mesh);
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: TexelCopyBufferLayout { bytes_per_row: Some(size.width * 4), ..default() },
+            },
+            size,
+        );
+        let index = queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        let slice = staging.slice(..);
+        slice.map_async(MapMode::Read, move |result| tx.send(result).unwrap());
+        device
+            .poll(PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(Duration::from_secs(30)),
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap().to_vec();
+        staging.unmap();
+        pixels
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device with native mesh shaders"]
+    fn native_rosette_matches_vertex_fallback() {
+        let resources = bevy::tasks::block_on(initialize_renderer(Backends::VULKAN, None, &WgpuSettings::default()));
+        let (device, queue) = (&resources.0, &resources.1);
+        assert!(native(device), "mesh shader unavailable on {}", resources.2.name);
+        let mesh = pixels(device, queue, true, 0.);
+        let fallback = pixels(device, queue, false, 0.);
+        let animated = pixels(device, queue, true, 1.);
+        let lit = mesh.chunks_exact(4).filter(|pixel| pixel[3] != 0).count();
+        assert!((1000..10000).contains(&lit), "{lit} covered pixels");
+        let different = |other: &[u8]| {
+            mesh.chunks_exact(4)
+                .zip(other.chunks_exact(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 2))
+                .count()
+        };
+        // Allow small interpolation differences at triangle edges, but not a missing kite.
+        assert!(different(&fallback) < lit / 100);
+        assert!(different(&animated) > lit / 2);
     }
 }

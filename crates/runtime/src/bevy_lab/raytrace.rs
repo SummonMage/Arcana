@@ -237,6 +237,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_solari_labs_render_and_respond_to_controls_without_a_gpu() {
+        for (id, key) in [
+            ("solari", KeyCode::KeyB),
+            ("solari_reflections", KeyCode::ArrowRight),
+        ] {
+            let mut app = App::new();
+            app.init_resource::<Assets<Image>>()
+                .init_resource::<ButtonInput<KeyCode>>();
+            plugin(&mut app);
+            let root = app.world_mut().spawn_empty().id();
+            assert!(spawn(id, root, &mut app.world_mut().commands()));
+            app.world_mut().flush();
+            let (screen, node) = app
+                .world_mut()
+                .query_filtered::<(Entity, &ImageNode), With<Trace>>()
+                .single(app.world())
+                .unwrap();
+            let canvas = node.image.clone();
+            let pixels = |app: &App| {
+                let image = app.world().resource::<Assets<Image>>().get(&canvas).unwrap();
+                image.data.clone().unwrap()
+            };
+            app.update();
+            let before = pixels(&app);
+            assert_eq!(before.len(), (WIDTH * HEIGHT * 4) as usize);
+            assert!(before.chunks_exact(4).any(|p| p[0] != 0 && p[3] == 255));
+
+            // No Time resource: any change must be from the control, not motion.
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            let view = app.world().get::<Trace>(screen).unwrap();
+            assert_eq!(view.last_frame, Some(0.));
+            assert_eq!(view.roughness, (id == "solari_reflections").then_some(1));
+            assert_eq!(view.bounce, id != "solari");
+            assert!(pixels(&app) != before, "{id} did not redraw after {key:?}");
+        }
+    }
+
+    #[test]
     fn moving_ball_blocks_lamp_but_not_diffuse_wall_bounce() {
         let scene = Scene::new(0.);
         let floor = scene.cast(Vec3::new(0.95, 1., 0.4), Vec3::NEG_Y).unwrap();

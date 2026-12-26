@@ -344,4 +344,57 @@ mod tests {
         assert_eq!(detail(Vec3::new(0., 0., -11.), near), 2);
         assert_eq!(detail(Vec3::ZERO, eye(7.).translation), 2);
     }
+
+    #[test]
+    fn cpu_lod_swaps_real_patch_meshes_without_reassigning_materials() {
+        use bevy::ecs::system::RunSystemOnce;
+        use std::{collections::HashSet, time::Duration};
+
+        for (id, expected_materials) in [("meshlet", 1), ("many_meshlet_materials", SIDE * SIDE)] {
+            let mut world = World::new();
+            world.init_resource::<Assets<Image>>();
+            world.init_resource::<Assets<Mesh>>();
+            world.init_resource::<Assets<StandardMaterial>>();
+            world.init_resource::<Time>();
+            let root = world.spawn_empty().id();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            world.run_system_once(setup).unwrap();
+
+            let mut patches = world.query::<(
+                Entity,
+                &Cluster,
+                &Mesh3d,
+                &MeshMaterial3d<StandardMaterial>,
+            )>();
+            let initial: Vec<_> = patches
+                .iter(&world)
+                .map(|(entity, cluster, mesh, material)| {
+                    let level = detail(cluster.center, eye(0.).translation);
+                    assert_eq!(mesh.0, cluster.levels[level]);
+                    (entity, mesh.0.id(), material.0.id())
+                })
+                .collect();
+            assert_eq!(initial.len(), SIDE * SIDE);
+            let materials: HashSet<_> = initial.iter().map(|entry| entry.2).collect();
+            assert_eq!(materials.len(), expected_materials);
+
+            world.resource_mut::<Time>().advance_by(Duration::from_secs(7));
+            world.run_system_once(orbit).unwrap();
+            let meshes = world.resource::<Assets<Mesh>>();
+            let mut simplified = 0;
+            for (entity, previous, material_id) in initial {
+                let (_, cluster, mesh, material) = patches.get(&world, entity).unwrap();
+                let level = detail(cluster.center, eye(7.).translation);
+                assert_eq!(mesh.0, cluster.levels[level]);
+                assert_eq!(material.0.id(), material_id);
+                let old = meshes.get(previous).unwrap();
+                let current = meshes.get(&mesh.0).unwrap();
+                if current.count_vertices() < old.count_vertices() {
+                    simplified += 1;
+                }
+            }
+            assert!(simplified > 0, "{id} never switched to a simpler mesh");
+        }
+    }
 }
