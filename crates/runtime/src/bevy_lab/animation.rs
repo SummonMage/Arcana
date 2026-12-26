@@ -1,10 +1,12 @@
 //! Procedural counterparts to Bevy's animation examples. No scene loader is
 //! needed: the vertices, bind poses, clips and animation targets are built here.
-use std::{f32::consts::TAU, time::Duration};
+use std::f32::consts::TAU;
+
+use super::foxes::{self, Fox, Gait, Playback};
 
 use bevy::{
     animation::{
-        AnimatedBy, AnimationEvent, AnimationTargetId, animated_field,
+        AnimatedBy, AnimationEvent, AnimationTargetId,
         gltf_curves::WideLinearKeyframeCurve,
     },
     camera::{RenderTarget, visibility::{DynamicSkinnedMeshBounds, RenderLayers}},
@@ -34,11 +36,11 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         "animated_material" => |w, r| stage(w, r, cubes),
         "morph_targets" => |w, r| stage(w, r, morph),
         "custom_skinned_mesh" => |w, r| stage(w, r, columns),
-        "animated_mesh" => |w, r| stage(w, r, |w, s| robot(w, s, Demo::Walk)),
-        "animated_mesh_control" => |w, r| stage(w, r, |w, s| robot(w, s, Demo::Control)),
-        "animated_mesh_events" => |w, r| stage(w, r, |w, s| robot(w, s, Demo::Footsteps)),
-        "blend_graph" => |w, r| stage(w, r, |w, s| robot(w, s, Demo::Blend)),
-        "animation_masks" => |w, r| stage(w, r, |w, s| robot(w, s, Demo::Masks)),
+        "animated_mesh" => |w, r| stage(w, r, |w, s| fox(w, s, Demo::Walk)),
+        "animated_mesh_control" => |w, r| stage(w, r, |w, s| fox(w, s, Demo::Control)),
+        "animated_mesh_events" => |w, r| stage(w, r, |w, s| fox(w, s, Demo::Footsteps)),
+        "blend_graph" => |w, r| stage(w, r, |w, s| fox(w, s, Demo::Blend)),
+        "animation_masks" => |w, r| stage(w, r, |w, s| fox(w, s, Demo::Masks)),
         _ => return false,
     };
     commands.queue(move |world: &mut World| {
@@ -364,122 +366,39 @@ enum Demo {
 struct Rig {
     demo: Demo,
     nodes: [AnimationNodeIndex; 3],
-    current: usize,
     weights: [f32; 3],
 }
 
-// Pivots in the bind pose. The arms and legs inherit the torso's movement.
-const PIVOTS: [Vec3; 5] = [
-    Vec3::ZERO,
-    Vec3::new(-0.61, 0.5, 0.),
-    Vec3::new(0.61, 0.5, 0.),
-    Vec3::new(-0.26, -0.35, 0.),
-    Vec3::new(0.26, -0.35, 0.),
-];
-
-fn robot_mesh() -> Mesh {
-    let mut mesh = Mesh::from(Cuboid::new(0.92, 1., 0.55)).translated_by(Vec3::Y * 0.15);
-    let mut joints = vec![[0_u16; 4]; mesh.count_vertices()];
-    for (i, &pivot) in PIVOTS.iter().enumerate().skip(1) {
-        let limb = Mesh::from(Cuboid::new(0.25, 0.94, 0.37))
-            .translated_by(pivot - Vec3::Y * 0.43);
-        mesh.merge(&limb).unwrap();
-        joints.resize(mesh.count_vertices(), [i as u16, 0, 0, 0]);
-    }
-    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(joints));
-    mesh.insert_attribute(
-        Mesh::ATTRIBUTE_JOINT_WEIGHT,
-        vec![[1., 0., 0., 0.]; mesh.count_vertices()],
-    );
-    mesh.with_generated_skinned_mesh_bounds().unwrap()
-}
-
-fn gait(targets: &[AnimationTargetId; 5], index: usize, events: bool) -> AnimationClip {
-    let mut clip = AnimationClip::default();
-    let duration = [2., 1.15, 0.7][index];
-    let amplitude = [0.07, 0.56, 1.05][index];
-    for (i, target) in targets.iter().enumerate() {
-        let samples = (0..=16).map(|frame| {
-            let t = frame as f32 / 16.;
-            let swing = (t * TAU).sin() * amplitude;
-            let rotation = match i {
-                0 => Quat::from_rotation_y(swing * 0.32),
-                1 | 4 => Quat::from_rotation_x(swing),
-                _ => Quat::from_rotation_x(-swing),
-            };
-            (t * duration, rotation)
-        });
-        clip.add_curve_to_target(
-            *target,
-            AnimatableCurve::new(
-                animated_field!(Transform::rotation),
-                UnevenSampleAutoCurve::new(samples).unwrap(),
-            ),
-        );
-    }
-    if events {
-        clip.add_event_to_target(targets[3], 0.01, Step);
-        clip.add_event_to_target(targets[4], duration * 0.5, Step);
-    }
-    clip
-}
-
-fn robot(world: &mut World, stage: Entity, demo: Demo) {
+fn fox(world: &mut World, stage: Entity, demo: Demo) {
     if !animation_assets(world) || !world.contains_resource::<Assets<SkinnedMeshInverseBindposes>>() {
         return;
     }
-    let player = world.spawn((Transform::default(), Visibility::default(), ChildOf(stage))).id();
-    let targets = ["Body", "Left arm", "Right arm", "Left hip", "Right hip"]
-        .map(|name| AnimationTargetId::from_name(&Name::new(name)));
-    let mut graph = AnimationGraph::new();
-    let mut joints = Vec::new();
-    for (i, target) in targets.iter().enumerate() {
-        let parent = if i == 0 { player } else { joints[0] };
-        let joint = world.spawn((
-            *target,
-            AnimatedBy(player),
-            Transform::from_translation(PIVOTS[i]),
-            Visibility::default(),
-            ChildOf(parent),
-        )).id();
-        joints.push(joint);
-        let group = match i { 1 | 2 => 0, 3 | 4 => 1, _ => 2 };
-        graph.add_target_to_mask_group(*target, group);
-    }
-    let material = surface(world, Color::srgb(0.08, 0.84, 0.86));
-    let head = asset(world, Mesh::from(Cuboid::new(0.85, 0.58, 0.62)));
-    shape(world, joints[0], head, material.clone(), Vec3::Y * 1.02);
-    let visor = asset(world, Mesh::from(Cuboid::new(0.68, 0.26, 0.09)));
+    let player = world.spawn((
+        Transform::from_xyz(0., -0.85, 0.).with_scale(Vec3::splat(1.35)),
+        Visibility::default(),
+        ChildOf(stage),
+    )).id();
+    Fox::new(world).attach(world, player, layer());
     let dark = surface(world, Color::srgb(0.035, 0.08, 0.18));
-    shape(world, joints[0], visor, dark.clone(), Vec3::new(0., 1.04, 0.31));
-    let pad = asset(world, Mesh::from(Cylinder::new(1.75, 0.12)));
-    shape(world, stage, pad, dark, Vec3::NEG_Y * 1.31);
-    let bead = asset(world, Mesh::from(Sphere::new(0.06)));
-    let amber = surface(world, Color::srgb(1., 0.62, 0.06));
-    for x in [-0.16, 0.16] {
-        shape(world, joints[0], bead.clone(), amber.clone(), Vec3::new(x, 1.05, 0.36));
-    }
-    if demo == Demo::Footsteps {
-        for &joint in &joints[3..] {
-            world.entity_mut(joint).insert(Foot {
-                stage,
-                bead: bead.clone(),
-                amber: amber.clone(),
-            });
-        }
-    }
-    let mesh = asset(world, robot_mesh());
-    let body = shape(world, stage, mesh, material, Vec3::ZERO);
-    let poses: Vec<_> = PIVOTS.iter().map(|&p| Mat4::from_translation(-p)).collect();
-    let inverse_bindposes = asset(world, SkinnedMeshInverseBindposes::from(poses));
-    world.entity_mut(body).insert((SkinnedMesh { inverse_bindposes, joints }, DynamicSkinnedMeshBounds));
+    let pad = asset(world, Mesh::from(Cylinder::new(2., 0.12)));
+    shape(world, stage, pad, dark, Vec3::NEG_Y * 0.91);
 
-    let nodes = [0, 1, 2].map(|i| {
-        let clip = gait(&targets, i, demo == Demo::Footsteps);
-        graph.add_clip(asset(world, clip), 1., graph.root)
-    });
+    if matches!(demo, Demo::Walk | Demo::Footsteps) {
+        let gait = if demo == Demo::Walk { Gait::Walk } else { Gait::Run };
+        let mut clip = gait.clip();
+        if demo == Demo::Footsteps {
+            for (paw, time) in foxes::footsteps() {
+                clip.add_event_to_target(paw, time, Step);
+            }
+            let bead = asset(world, Mesh::from(Sphere::new(0.04)));
+            let amber = surface(world, Color::srgb(1., 0.62, 0.06));
+            world.entity_mut(player).insert(Foot { stage, bead, amber });
+        }
+        play(world, player, clip);
+        return;
+    }
+    let (mut graph, nodes) = foxes::gait_graph(world);
     let mut controller = AnimationPlayer::default();
-    let mut transitions = AnimationTransitions::new();
     let weights = [0.25, 0.5, 0.25];
     match demo {
         Demo::Blend => {
@@ -488,67 +407,46 @@ fn robot(world: &mut World, stage: Entity, demo: Demo) {
             }
         }
         Demo::Masks => {
-            // Walk with the legs, run with the upper body. Each toggle swaps
-            // one body region between the two continuously playing clips.
-            graph.get_mut(nodes[1]).unwrap().mask = 0b101;
-            graph.get_mut(nodes[2]).unwrap().mask = 0b010;
+            foxes::mask_groups(&mut graph);
+            // Survey with the head and tail, walk with all four legs.
+            graph.get_mut(nodes[1]).unwrap().mask = 0b000011;
+            graph.get_mut(nodes[2]).unwrap().mask = 0b111100;
             controller.play(nodes[1]).repeat();
             controller.play(nodes[2]).repeat();
         }
-        _ => {
-            transitions.play(&mut controller, nodes[1], Duration::ZERO).repeat();
+        Demo::Control => {
+            let graph = asset(world, graph);
+            world.entity_mut(player).insert((Playback::start(nodes), AnimationGraphHandle(graph)));
+            return;
         }
+        Demo::Walk | Demo::Footsteps => unreachable!(),
     }
     let graph = asset(world, graph);
     world.entity_mut(player).insert((
         controller,
-        transitions,
         AnimationGraphHandle(graph),
-        Rig { demo, nodes, current: 1, weights },
+        Rig { demo, nodes, weights },
     ));
 }
 
 fn controls(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     graphs: Option<ResMut<Assets<AnimationGraph>>>,
-    mut rigs: Query<(&mut Rig, &mut AnimationPlayer, &mut AnimationTransitions, &AnimationGraphHandle)>,
+    mut rigs: Query<(&mut Rig, &mut AnimationPlayer, &AnimationGraphHandle)>,
 ) {
     let (Some(keys), Some(mut graphs)) = (keys, graphs) else { return };
-    for (mut rig, mut player, mut transitions, graph) in &mut rigs {
+    for (mut rig, mut player, graph) in &mut rigs {
         let nodes = rig.nodes;
-        if rig.demo == Demo::Control {
-            if keys.just_pressed(KeyCode::Space) {
-                if player.all_paused() {
-                    player.resume_all();
-                } else {
-                    player.pause_all();
-                }
-            }
-            if keys.just_pressed(KeyCode::Enter) {
-                rig.current = (rig.current + 1) % nodes.len();
-                transitions.play(&mut player, nodes[rig.current], Duration::from_millis(240)).repeat();
-            }
-            if let Some(anim) = player.animation_mut(nodes[rig.current]) {
-                if keys.just_pressed(KeyCode::ArrowUp) {
-                    anim.set_speed((anim.speed() * 1.25).min(5.));
-                }
-                if keys.just_pressed(KeyCode::ArrowDown) {
-                    anim.set_speed((anim.speed() * 0.8).max(0.1));
-                }
-                if keys.just_pressed(KeyCode::ArrowLeft) {
-                    anim.seek_to((anim.seek_time() - 0.1).max(0.));
-                }
-                if keys.just_pressed(KeyCode::ArrowRight) {
-                    anim.seek_to(anim.seek_time() + 0.1);
-                }
-            }
-        }
-        for (i, key) in [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3].into_iter().enumerate() {
+        let digits = [
+            KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3,
+            KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6,
+        ];
+        for (i, key) in digits.into_iter().enumerate() {
             if !keys.just_pressed(key) {
                 continue;
             }
             match rig.demo {
-                Demo::Blend => {
+                Demo::Blend if i < nodes.len() => {
                     rig.weights[i] = (rig.weights[i] + 0.25) % 1.25;
                     player.play(nodes[i]).set_weight(rig.weights[i]);
                 }
@@ -578,9 +476,15 @@ struct Foot {
 #[derive(Component)]
 struct Spark(Vec3);
 
-fn footstep(step: On<Step>, feet: Query<(&Foot, &GlobalTransform)>, mut commands: Commands) {
-    let Ok((foot, pose)) = feet.get(step.trigger().target) else { return };
-    let origin = pose.transform_point(Vec3::NEG_Y * 0.88);
+fn footstep(
+    step: On<Step>,
+    paws: Query<(&AnimatedBy, &GlobalTransform)>,
+    feet: Query<&Foot>,
+    mut commands: Commands,
+) {
+    let Ok((player, pose)) = paws.get(step.trigger().target) else { return };
+    let Ok(foot) = feet.get(player.0) else { return };
+    let origin = pose.translation();
     for i in 0..9 {
         let (x, z) = (i as f32 * TAU / 9.).sin_cos();
         commands.spawn((
@@ -609,6 +513,7 @@ fn sparks(time: Res<Time>, mut q: Query<(Entity, &mut Spark, &mut Transform)>, m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn mount(world: &mut World, id: &str) -> Entity {
         let root = world.spawn(Node::default()).id();
@@ -645,8 +550,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_animation_schedule_drives_the_mesh_weights_and_timed_text() {
+    fn animation_app() -> App {
         let mut app = App::new();
         app.add_plugins((
             crate::HeadlessPlugin {
@@ -658,8 +562,48 @@ mod tests {
         ))
         .init_asset::<Mesh>()
         .init_asset::<Image>()
+        .init_asset::<SkinnedMeshInverseBindposes>()
         .init_asset::<StandardMaterial>();
         plugin(&mut app);
+        foxes::plugin(&mut app);
+        app
+    }
+
+    #[test]
+    fn a_single_fox_handles_playback_without_the_crowd() {
+        let mut app = animation_app();
+        mount(app.world_mut(), "animated_mesh_control");
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Space);
+        keys.press(KeyCode::ArrowUp);
+        keys.press(KeyCode::Enter);
+        app.insert_resource(keys);
+        app.update();
+        let world = app.world_mut();
+        let player = world.query::<&AnimationPlayer>().single(world).unwrap();
+        assert!(player.all_paused());
+        assert_eq!(player.playing_animations().count(), 2);
+        assert!(player.playing_animations().all(|(_, clip)| clip.speed() > 1.));
+    }
+
+    #[test]
+    fn running_fox_emits_paw_sparks_only_in_the_events_demo() {
+        let mut app = animation_app();
+        for (id, expected) in [("animated_mesh", false), ("animated_mesh_events", true)] {
+            let root = mount(app.world_mut(), id);
+            for _ in 0..8 {
+                app.update();
+            }
+            let world = app.world_mut();
+            assert_eq!(world.query::<&Spark>().iter(world).next().is_some(), expected, "{id}");
+            world.despawn(root);
+            world.flush();
+        }
+    }
+
+    #[test]
+    fn native_animation_schedule_drives_the_mesh_weights_and_timed_text() {
+        let mut app = animation_app();
         let gel = mount(app.world_mut(), "morph_targets");
         let cues = mount(app.world_mut(), "animation_events");
         for _ in 0..14 {

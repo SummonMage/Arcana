@@ -1,4 +1,4 @@
-//! One procedural skin and trot clip, with independent skeletons and players.
+//! Procedural fox shared by the animation examples and the crowd stress test.
 use bevy::{
     animation::{AnimatedBy, AnimationTargetId, animated_field},
     asset::RenderAssetUsages,
@@ -10,10 +10,13 @@ use bevy::{
     prelude::*,
     render::render_resource::TextureFormat,
 };
-use std::f32::consts::{PI, TAU};
+use std::{f32::consts::{PI, TAU}, time::Duration};
 
 #[derive(Component)]
-struct Lane(f32);
+struct Lane {
+    speed: f32,
+    paused: bool,
+}
 
 #[derive(Component, Default)]
 struct Meter {
@@ -23,7 +26,7 @@ struct Meter {
 }
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, run.run_if(any_with_component::<Meter>));
+    app.add_systems(Update, run.run_if(any_with_component::<Playback>));
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -37,11 +40,26 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
 fn run(
     time: Res<Time>,
     real: Res<Time<Real>>,
-    mut lanes: Query<(&Lane, &mut Transform)>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut lanes: Query<(&mut Lane, &mut Transform)>,
+    mut players: Query<(&mut Playback, &mut AnimationPlayer, &mut AnimationTransitions)>,
     mut meters: Query<(&mut Meter, &mut Text)>,
 ) {
-    for (lane, mut transform) in &mut lanes {
-        transform.rotate_y(lane.0 * time.delta_secs());
+    for (mut lane, mut transform) in &mut lanes {
+        if let Some(keys) = keys.as_deref() {
+            if keys.just_pressed(KeyCode::Space) {
+                lane.paused = !lane.paused;
+            }
+            lane.speed *= speed_factor(keys);
+        }
+        if !lane.paused {
+            transform.rotate_y(lane.speed * time.delta_secs());
+        }
+    }
+    if let Some(keys) = keys.as_deref().filter(|keys| keys.get_just_pressed().next().is_some()) {
+        for (mut playback, mut player, mut transitions) in &mut players {
+            playback.control(keys, &mut player, &mut transitions);
+        }
     }
     for (mut meter, mut text) in &mut meters {
         meter.seconds += real.delta_secs();
@@ -100,13 +118,8 @@ fn setup(world: &mut World, root: Entity) {
     let grass = asset(world, StandardMaterial::from(Color::srgb(0.15, 0.36, 0.32)));
     world.spawn((Mesh3d(floor), MeshMaterial3d(grass), layer(), ChildOf(root)));
 
-    let skin = asset(world, fox_mesh());
-    let fur = asset(world, StandardMaterial { perceptual_roughness: 0.95, ..default() });
-    let bind: Vec<_> = BONES.iter().map(|(_, p, _)| Mat4::from_translation(-*p)).collect();
-    let inverse_bindposes = asset(world, SkinnedMeshInverseBindposes::from(bind));
-    let targets = BONES.map(|(name, _, _)| AnimationTargetId::from_name(&Name::new(name)));
-    let clip = asset(world, trot(&targets));
-    let (graph, node) = AnimationGraph::from_clip(clip);
+    let model = Fox::new(world);
+    let (graph, nodes) = gait_graph(world);
     let graph = asset(world, graph);
     let mut count = 0;
     for row in 0..11 {
@@ -115,44 +128,27 @@ fn setup(world: &mut World, root: Entity) {
         let speed = 1. + (row % 3) as f32 * 0.08;
         let direction = if row % 2 == 0 { 1. } else { -1. };
         let lane = world.spawn((
-            Lane(direction * 2.8 * speed / radius),
+            Lane { speed: direction * 2.8 * speed / radius, paused: false },
             Transform::default(),
             Visibility::default(),
             ChildOf(root),
         )).id();
         for i in 0..n {
             let angle = TAU * (i as f32 + row as f32 * 0.37) / n as f32;
-            let mut player = AnimationPlayer::default();
-            player.play(node).repeat().set_speed(speed).set_seek_time((i as f32 * 0.37).fract());
+            let (playback, mut player, transitions) = Playback::start(nodes);
+            player.animation_mut(nodes[0]).unwrap()
+                .set_speed(speed).set_seek_time((i as f32 * 0.37).fract());
             let fox = world.spawn((
+                playback,
                 player,
+                transitions,
                 AnimationGraphHandle(graph.clone()),
                 Transform::from_xyz(radius * angle.sin(), 0., radius * angle.cos())
                     .with_rotation(Quat::from_rotation_y(angle + if direction < 0. { PI } else { 0. })),
                 Visibility::default(),
                 ChildOf(lane),
             )).id();
-            let mut joints = Vec::with_capacity(BONES.len());
-            for (index, &(_, pivot, parent)) in BONES.iter().enumerate() {
-                let (ancestor, offset) = match parent {
-                    Some(p) => (joints[p], pivot - BONES[p].1),
-                    None => (fox, pivot),
-                };
-                joints.push(world.spawn((
-                    targets[index],
-                    AnimatedBy(fox),
-                    Transform::from_translation(offset),
-                    ChildOf(ancestor),
-                )).id());
-            }
-            world.spawn((
-                Mesh3d(skin.clone()),
-                MeshMaterial3d(fur.clone()),
-                SkinnedMesh { inverse_bindposes: inverse_bindposes.clone(), joints },
-                DynamicSkinnedMeshBounds,
-                layer(),
-                ChildOf(fox),
-            ));
+            model.attach(world, fox, layer());
             count += 1;
         }
     }
@@ -170,7 +166,7 @@ fn setup(world: &mut World, root: Entity) {
 }
 
 // Model-space rest pivots; the distal tail follows the proximal joint.
-const BONES: [(&str, Vec3, Option<usize>); 8] = [
+const BONES: [(&str, Vec3, Option<usize>); 12] = [
     ("body", Vec3::ZERO, None),
     ("head", Vec3::new(0.53, 0.84, 0.), Some(0)),
     ("tail", Vec3::new(-0.55, 0.77, 0.), Some(0)),
@@ -179,34 +175,194 @@ const BONES: [(&str, Vec3, Option<usize>); 8] = [
     ("front_r", Vec3::new(0.44, 0.65, 0.15), Some(0)),
     ("back_l", Vec3::new(-0.44, 0.65, -0.15), Some(0)),
     ("back_r", Vec3::new(-0.44, 0.65, 0.15), Some(0)),
+    ("front_l_paw", Vec3::new(0.44, 0., -0.15), Some(4)),
+    ("front_r_paw", Vec3::new(0.44, 0., 0.15), Some(5)),
+    ("back_l_paw", Vec3::new(-0.44, 0., -0.15), Some(6)),
+    ("back_r_paw", Vec3::new(-0.44, 0., 0.15), Some(7)),
 ];
 
-fn trot(targets: &[AnimationTargetId; 8]) -> AnimationClip {
-    let mut clip = AnimationClip::default();
-    let steps = (0..=16).map(|i| i as f32 / 16.);
-    let bounce = UnevenSampleAutoCurve::new(steps.clone().map(|t| {
-        (t, Vec3::Y * (0.04 - 0.04 * (4. * TAU * t).cos()))
-    })).unwrap();
-    clip.add_curve_to_target(targets[0], AnimatableCurve::new(
-        animated_field!(Transform::translation), bounce,
-    ));
-    for (i, &target) in targets.iter().enumerate().skip(1) {
-        let rotation = UnevenSampleAutoCurve::new(steps.clone().map(|t| {
-            let p = TAU * t;
-            let q = match i {
-                1 => Quat::from_rotation_z(0.09 * (4. * p).sin()),
-                2 => Quat::from_rotation_y(0.32 * p.sin()),
-                3 => Quat::from_rotation_y(0.45 * (p - 0.8).sin()),
-                4 | 7 => Quat::from_rotation_z(0.55 * (2. * p).cos()),
-                _ => Quat::from_rotation_z(-0.55 * (2. * p).cos()),
+pub(super) struct Fox {
+    skin: Handle<Mesh>,
+    fur: Handle<StandardMaterial>,
+    inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
+}
+
+impl Fox {
+    pub(super) fn new(world: &mut World) -> Self {
+        let bind: Vec<_> = BONES.iter().map(|(_, p, _)| Mat4::from_translation(-*p)).collect();
+        Self {
+            skin: asset(world, fox_mesh()),
+            fur: asset(world, StandardMaterial { perceptual_roughness: 0.95, ..default() }),
+            inverse_bindposes: asset(world, SkinnedMeshInverseBindposes::from(bind)),
+        }
+    }
+
+    pub(super) fn attach(&self, world: &mut World, fox: Entity, layers: RenderLayers) {
+        let mut joints = Vec::with_capacity(BONES.len());
+        for (i, &(name, pivot, parent)) in BONES.iter().enumerate() {
+            let (ancestor, offset) = match parent {
+                Some(p) => (joints[p], pivot - BONES[p].1),
+                None => (fox, pivot),
             };
-            (t, q)
-        })).unwrap();
-        clip.add_curve_to_target(target, AnimatableCurve::new(
-            animated_field!(Transform::rotation), rotation,
+            joints.push(world.spawn((
+                Name::new(name), target(i), AnimatedBy(fox),
+                Transform::from_translation(offset), ChildOf(ancestor),
+            )).id());
+        }
+        world.spawn((
+            Mesh3d(self.skin.clone()),
+            MeshMaterial3d(self.fur.clone()),
+            SkinnedMesh { inverse_bindposes: self.inverse_bindposes.clone(), joints },
+            DynamicSkinnedMeshBounds, layers, ChildOf(fox),
         ));
     }
-    clip
+}
+
+fn target(i: usize) -> AnimationTargetId {
+    AnimationTargetId::from_name(&Name::new(BONES[i].0))
+}
+
+const CONTACT: [f32; 4] = [0.625, 0.5, 0., 0.125];
+
+pub(super) fn footsteps() -> impl Iterator<Item = (AnimationTargetId, f32)> {
+    CONTACT.into_iter().enumerate().map(|(i, time)| (target(8 + i), time))
+}
+
+pub(super) fn mask_groups(graph: &mut AnimationGraph) {
+    // Head, tail, then each leg with its paw (front L/R, back L/R).
+    for (i, group) in [0, 0, 1, 1, 2, 3, 4, 5, 2, 3, 4, 5].into_iter().enumerate() {
+        graph.add_target_to_mask_group(target(i), group);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Gait {
+    Run,
+    Walk,
+    Survey,
+}
+
+pub(super) fn gait_graph(world: &mut World) -> (AnimationGraph, [AnimationNodeIndex; 3]) {
+    let mut graph = AnimationGraph::new();
+    let nodes = [Gait::Run, Gait::Walk, Gait::Survey].map(|gait| {
+        graph.add_clip(asset(world, gait.clip()), 1., graph.root)
+    });
+    (graph, nodes)
+}
+
+impl Gait {
+    pub(super) fn clip(self) -> AnimationClip {
+        let mut clip = AnimationClip::default();
+        let duration = match self {
+            Self::Run => 1.,
+            Self::Walk => 1.5,
+            Self::Survey => 3.,
+        };
+        for i in 1..BONES.len() {
+            let rotations = (0..=32).map(|frame| {
+                let t = frame as f32 / 32.;
+                let wave = (TAU * t).sin();
+                let rotation = match i {
+                    1 => match self {
+                        Self::Survey => Quat::from_rotation_y(wave * 0.85),
+                        Self::Walk => Quat::from_rotation_z(wave * 0.08),
+                        Self::Run => Quat::from_rotation_z(-0.18 + wave * 0.15),
+                    },
+                    2 | 3 => {
+                        let amplitude = match self {
+                            Self::Survey => 0.6,
+                            Self::Walk => 0.28,
+                            Self::Run => 0.12,
+                        };
+                        Quat::from_rotation_y((TAU * t - 0.5 * (i - 2) as f32).sin() * amplitude)
+                    }
+                    _ => {
+                        let leg = i % 4;
+                        let angle = match self {
+                            Self::Run => -(TAU * (t - CONTACT[leg])).sin() * 0.83,
+                            Self::Walk => wave * if leg == 0 || leg == 3 { 0.44 } else { -0.44 },
+                            Self::Survey => 0.,
+                        };
+                        // Counter-rotate the paws so the soles stay horizontal.
+                        Quat::from_rotation_z(if i < 8 { angle } else { -angle })
+                    }
+                };
+                (t * duration, rotation)
+            });
+            clip.add_curve_to_target(target(i), AnimatableCurve::new(
+                animated_field!(Transform::rotation),
+                UnevenSampleAutoCurve::new(rotations).unwrap(),
+            ));
+        }
+        clip
+    }
+}
+
+#[derive(Component)]
+pub(super) struct Playback {
+    nodes: [AnimationNodeIndex; 3],
+    current: usize,
+}
+
+fn speed_factor(keys: &ButtonInput<KeyCode>) -> f32 {
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        1.2
+    } else if keys.just_pressed(KeyCode::ArrowDown) {
+        1. / 1.2
+    } else {
+        1.
+    }
+}
+
+impl Playback {
+    pub(super) fn start(nodes: [AnimationNodeIndex; 3]) -> (Self, AnimationPlayer, AnimationTransitions) {
+        let mut player = AnimationPlayer::default();
+        let mut transitions = AnimationTransitions::new();
+        transitions.play(&mut player, nodes[0], Duration::ZERO).repeat();
+        (Self { nodes, current: 0 }, player, transitions)
+    }
+
+    fn control(
+        &mut self,
+        keys: &ButtonInput<KeyCode>,
+        player: &mut AnimationPlayer,
+        transitions: &mut AnimationTransitions,
+    ) {
+        if keys.just_pressed(KeyCode::Space) {
+            if player.all_paused() {
+                player.resume_all();
+            } else {
+                player.pause_all();
+            }
+        }
+        player.adjust_speeds(speed_factor(keys));
+        if keys.just_pressed(KeyCode::ArrowLeft) {
+            player.seek_all_by(-0.1);
+        }
+        if keys.just_pressed(KeyCode::ArrowRight) {
+            player.seek_all_by(0.1);
+        }
+        if keys.just_pressed(KeyCode::Enter) {
+            let paused = player.all_paused();
+            let speed = player.animation(self.nodes[self.current]).unwrap().speed();
+            player.resume_all();
+            self.current = (self.current + 1) % self.nodes.len();
+            transitions.play(player, self.nodes[self.current], Duration::from_millis(250))
+                .repeat().set_speed(speed);
+            if paused {
+                player.pause_all();
+            }
+        }
+        let active = player.animation_mut(self.nodes[self.current]).unwrap();
+        for (key, count) in [(KeyCode::Digit1, 1), (KeyCode::Digit2, 2), (KeyCode::Digit3, 3)] {
+            if keys.just_pressed(key) {
+                active.set_repeat(bevy::animation::RepeatAnimation::Count(count)).replay();
+            }
+        }
+        if keys.just_pressed(KeyCode::KeyL) {
+            active.repeat().replay();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -265,10 +421,14 @@ fn fox_mesh() -> Mesh {
     }
     skin.part(2, orange, BONES[2].1, BONES[3].1, r(0.12, 0.12), r(0.21, 0.18));
     skin.part(3, cream, BONES[3].1, v(-1.67, 0.63, 0.), r(0.21, 0.18), r(0.04, 0.04));
-    for (i, &(_, hip, _)) in BONES.iter().enumerate().skip(4) {
+    for i in 4..8 {
+        let hip = BONES[i].1;
+        let paw = BONES[i + 4].1;
         let ankle = hip - Vec3::Y * 0.38;
         skin.part(i, orange, hip, ankle, r(0.13, 0.088), r(0.07, 0.063));
-        skin.part(i, black, ankle, hip - Vec3::Y * 0.65, r(0.07, 0.063), r(0.085, 0.06));
+        skin.part(i, black, ankle, paw + Vec3::Y * 0.045, r(0.07, 0.063), r(0.085, 0.06));
+        skin.part(i + 4, black, paw + v(-0.07, 0.05, 0.), paw + v(0.14, 0.05, 0.),
+            r(0.05, 0.065), r(0.05, 0.065));
     }
     let weights = vec![[1_f32, 0., 0., 0.]; skin.vertices.len()];
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
