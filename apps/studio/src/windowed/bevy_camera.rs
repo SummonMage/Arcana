@@ -1,148 +1,24 @@
 //! Apply scene lens settings after navigation without owning camera pose or sky.
 
-use arcana_project::bevy_camera::{Settings, Tone, KIND};
+use arcana_runtime::bevy_camera::CameraSync;
 use arcana_studio::{input::camera::SceneCameraEntity, session::StudioSession};
-use bevy::{
-    camera::{Exposure, Hdr},
-    core_pipeline::tonemapping::Tonemapping,
-    post_process::bloom::Bloom,
-    prelude::*,
-};
+use bevy::prelude::*;
 
-fn tonemapping(tone: Tone) -> Tonemapping {
-    match tone {
-        Tone::Linear => Tonemapping::Linear,
-        Tone::Reinhard => Tonemapping::Reinhard,
-        Tone::ReinhardLuminance => Tonemapping::ReinhardLuminance,
-        Tone::AcesFitted => Tonemapping::AcesFitted,
-        Tone::Agx => Tonemapping::AgX,
-        Tone::TonyMcMapface => Tonemapping::TonyMcMapface,
-        Tone::BlenderFilmic => Tonemapping::BlenderFilmic,
-        Tone::KhronosPbrNeutral => Tonemapping::KhronosPbrNeutral,
-    }
-}
-
-#[derive(Default)]
-pub(super) struct CameraState {
-    entity: Option<Entity>,
-    applied: Settings,
-    fov: Option<f32>,
-    exposure: Option<Exposure>,
-    tone: Option<Tonemapping>,
-    bloom: Option<Bloom>,
-    hdr: bool,
-}
-
-pub(super) fn sync(
-    mut commands: Commands,
-    session: Res<StudioSession>,
-    mut state: Local<CameraState>,
-    mut cameras: Query<
-        (
-            Entity,
-            &mut Projection,
-            Option<&Exposure>,
-            Option<&Tonemapping>,
-            Option<&Bloom>,
-            Has<Hdr>,
-        ),
-        With<SceneCameraEntity>,
-    >,
-) {
-    let Ok((entity, mut projection, exposure, tone, bloom, hdr)) = cameras.single_mut() else {
-        return;
-    };
-    if state.entity != Some(entity) || session.is_changed() {
-        if state.entity != Some(entity) {
-            *state = CameraState::default();
-            state.entity = Some(entity);
-        }
-        let settings = session
-            .scene()
-            .into_iter()
-            .flat_map(|scene| &scene.entities)
-            .flat_map(|entity| &entity.components)
-            .find(|component| component.kind == KIND)
-            .and_then(|component| Settings::from_data(&component.data))
-            .unwrap_or_default();
-        let previous = state.applied;
-        state.applied = settings;
-        let mut camera = commands.entity(entity);
-
-        // Snapshot only fields we override, once, even across repeated edits.
-        if settings.exposure_ev100 != previous.exposure_ev100 {
-            if previous.exposure_ev100.is_none() {
-                state.exposure = exposure.copied();
-            }
-            if let Some(ev100) = settings.exposure_ev100 {
-                camera.insert(Exposure {
-                    ev100: ev100 as f32,
-                });
-            } else if let Some(original) = state.exposure.take() {
-                camera.insert(original);
-            } else {
-                camera.remove::<Exposure>();
-            }
-        }
-        if settings.tonemapping != previous.tonemapping {
-            if previous.tonemapping.is_none() {
-                state.tone = tone.copied();
-            }
-            if let Some(value) = settings.tonemapping {
-                camera.insert(tonemapping(value));
-            } else if let Some(original) = state.tone.take() {
-                camera.insert(original);
-            } else {
-                camera.remove::<Tonemapping>();
-            }
-        }
-        if settings.bloom_intensity != previous.bloom_intensity {
-            if previous.bloom_intensity.is_none() {
-                state.bloom = bloom.cloned();
-                state.hdr = hdr;
-            }
-            if let Some(intensity) = settings.bloom_intensity.filter(|v| *v > 0.0) {
-                camera.insert(Bloom {
-                    intensity: intensity as f32,
-                    ..state.bloom.clone().unwrap_or(Bloom::NATURAL)
-                });
-            } else {
-                if let (None, Some(original)) = (settings.bloom_intensity, &state.bloom) {
-                    camera.insert(original.clone());
-                } else {
-                    camera.remove::<Bloom>();
-                }
-                // Bloom requires Hdr, but removing it doesn't undo that insertion.
-                if !state.hdr && previous.bloom_intensity.is_some_and(|v| v > 0.0) {
-                    camera.remove::<Hdr>();
-                }
-            }
-        }
-    }
-
-    // Navigation can replace the projection without a scene edit. Never replace
-    // orthographic/custom projections, or reset aspect and clipping planes.
-    if let Projection::Perspective(lens) = &*projection {
-        let target = if let Some(degrees) = state.applied.fov_degrees {
-            state.fov.get_or_insert(lens.fov);
-            Some((degrees as f32).to_radians())
-        } else {
-            state.fov.take()
-        };
-        if let Some(fov) = target.filter(|fov| *fov != lens.fov) {
-            if let Projection::Perspective(lens) = &mut *projection {
-                lens.fov = fov;
-            }
-        }
-    }
+pub(super) fn sync(session: Res<StudioSession>, camera: CameraSync<SceneCameraEntity>) {
+    camera.sync(session.scene(), session.is_changed());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arcana_mage_bridge::{Change, ChangeProposal};
-    use arcana_project::{Entity as SceneEntity, EntityId};
+    use arcana_project::{bevy_camera::KIND, Entity as SceneEntity, EntityId};
     use arcana_studio::{edit_history::EditSource, proposals::component};
+    use bevy::{
+        camera::{Exposure, Hdr},
+        core_pipeline::tonemapping::Tonemapping,
+        post_process::bloom::Bloom,
+    };
     use serde_json::{json, Value};
 
     fn app(data: Value) -> App {

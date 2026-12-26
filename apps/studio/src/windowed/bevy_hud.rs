@@ -1,164 +1,29 @@
 //! Scene-authored HUD, rendered by the viewport camera rather than the editor UI camera.
 
 use super::Editor;
-use arcana_project::bevy_hud::{Align, Anchor, Hud, Item, KIND};
+#[cfg(test)]
+pub(super) use arcana_runtime::bevy_hud::HudRoot;
+use arcana_runtime::bevy_hud::HudSync;
 use arcana_studio::{input::camera::SceneCameraEntity, session::StudioSession};
-use bevy::{prelude::*, ui::FocusPolicy};
-
-#[derive(Component)]
-pub(super) struct HudRoot;
+use bevy::prelude::*;
 
 pub(super) fn sync(
-    mut commands: Commands,
     session: Res<StudioSession>,
     editor: Res<Editor>,
-    cameras: Query<Entity, With<SceneCameraEntity>>,
-    roots: Query<Entity, With<HudRoot>>,
-    mut shown: Local<Option<(Entity, u64)>>,
+    hud: HudSync<SceneCameraEntity>,
 ) {
     // replace_project advances the revision even if the two scenes had the same revision.
-    let key = cameras
-        .single()
-        .ok()
-        .filter(|_| !editor.modeling.open)
-        .map(|camera| (camera, session.revision()));
-    if *shown == key {
-        return;
-    }
-    *shown = key;
-    for root in &roots {
-        commands.entity(root).despawn();
-    }
-    let Some((camera, _)) = key else {
-        return;
-    };
-    let Some(hud) = session
-        .scene()
-        .into_iter()
-        .flat_map(|scene| &scene.entities)
-        .flat_map(|entity| &entity.components)
-        .find(|component| component.kind == KIND)
-        .and_then(|component| Hud::from_data(&component.data))
-    else {
-        return;
-    };
-
-    // Targeting the camera gives layout its actual viewport dimensions, including
-    // DPI and dock changes. Clip even deliberately off-screen item offsets.
-    commands
-        .spawn((
-            HudRoot,
-            UiTargetCamera(camera),
-            passive(Node {
-                width: percent(100),
-                height: percent(100),
-                overflow: Overflow::clip(),
-                ..default()
-            }),
-        ))
-        .with_children(|root| {
-            for item in hud.items {
-                spawn_item(root, item);
-            }
-        });
-}
-
-fn passive(node: Node) -> impl Bundle {
-    (node, Pickable::IGNORE, FocusPolicy::Pass)
-}
-
-fn rgba([r, g, b, a]: [f32; 4]) -> Color {
-    Color::srgba(r, g, b, a)
-}
-
-fn spawn_item(root: &mut ChildSpawnerCommands, item: Item) {
-    use Anchor::*;
-    let [x, y] = item.offset;
-    let (justify_content, x) = match item.anchor {
-        TopLeft | CenterLeft | BottomLeft => (JustifyContent::Start, x),
-        TopCenter | Center | BottomCenter => (JustifyContent::Center, x),
-        TopRight | CenterRight | BottomRight => (JustifyContent::End, -x),
-    };
-    let (align_items, y) = match item.anchor {
-        TopLeft | TopCenter | TopRight => (AlignItems::Start, y),
-        CenterLeft | Center | CenterRight => (AlignItems::Center, y),
-        BottomLeft | BottomCenter | BottomRight => (AlignItems::End, -y),
-    };
-    root.spawn(passive(Node {
-        position_type: PositionType::Absolute,
-        width: percent(100),
-        height: percent(100),
-        justify_content,
-        align_items,
-        ..default()
-    }))
-    .with_children(|anchor| {
-        anchor
-            .spawn((
-                passive(Node {
-                    width: px(item.width),
-                    max_width: percent(100),
-                    min_height: px(item.min_height),
-                    flex_direction: FlexDirection::Column,
-                    justify_content: JustifyContent::Center,
-                    padding: UiRect::all(px(item.padding)),
-                    row_gap: px(6),
-                    border_radius: BorderRadius::all(px(item.radius)),
-                    ..default()
-                }),
-                UiTransform::from_translation(Val2::px(x, y)),
-                BackgroundColor(rgba(item.background)),
-            ))
-            .with_children(|panel| {
-                if !item.text.is_empty() {
-                    let mut font = TextFont::from_font_size(item.font_size);
-                    if item.bold {
-                        font = font.with_font_weight(FontWeight::BOLD);
-                    }
-                    panel.spawn((
-                        passive(Node {
-                            width: percent(100),
-                            ..default()
-                        }),
-                        Text::new(item.text),
-                        font,
-                        TextColor(rgba(item.color)),
-                        TextLayout::justify(match item.align {
-                            Align::Left => Justify::Left,
-                            Align::Center => Justify::Center,
-                            Align::Right => Justify::Right,
-                        }),
-                    ));
-                }
-                if let Some(bar) = item.progress {
-                    panel
-                        .spawn((
-                            passive(Node {
-                                height: px(bar.height),
-                                width: percent(100),
-                                ..default()
-                            }),
-                            BackgroundColor(rgba(bar.track)),
-                        ))
-                        .with_child((
-                            passive(Node {
-                                width: percent(100.0 * bar.value),
-                                height: percent(100),
-                                ..default()
-                            }),
-                            BackgroundColor(rgba(bar.fill)),
-                        ));
-                }
-            });
-    });
+    let scene = session.scene().filter(|_| !editor.modeling.open);
+    hud.sync(scene, session.revision());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arcana_mage_bridge::{Change, ChangeProposal};
-    use arcana_project::EntityId;
+    use arcana_project::{bevy_hud::KIND, EntityId};
     use arcana_studio::{edit_history::EditSource, proposals::component};
+    use bevy::ui::FocusPolicy;
     use serde_json::json;
 
     fn project(label: &str) -> StudioSession {
