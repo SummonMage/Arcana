@@ -70,14 +70,17 @@ pub(super) fn sync(
             data(arcana_project::bevy_gizmo::KIND).and_then(arcana_project::bevy_gizmo::parse);
         if let Some(id) = meshes.get(&entity.id) {
             let mut subject = commands.entity(*id);
-            subject.remove::<(BevyControls, BevyGizmo)>();
             if let Some(controls) =
                 data(arcana_project::bevy_controls::KIND).and_then(BevyControls::from_data)
             {
                 subject.insert(controls);
+            } else {
+                subject.remove::<BevyControls>();
             }
             if let Some(spec) = gizmo {
                 subject.insert(BevyGizmo(spec));
+            } else {
+                subject.remove::<BevyGizmo>();
             }
         } else if let Some(spec) = gizmo {
             let pose = data("Transform")
@@ -90,5 +93,97 @@ pub(super) fn sync(
                 pose,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn live_input_and_drawing_follow_mesh_lifecycle_and_respect_text_entry() {
+        let scene = serde_json::from_value::<arcana_project::Scene>(json!({
+            "name":"demo","entities":[{"id":"demo","components":[
+                {"kind":"BevyMesh","data":{"shape":"sphere"}},
+                {"kind":"BevyGizmo","data":{"kind":"axes","length":1}},
+                {"kind":"BevyControls","data":{"bindings":[{"key":"Space","toggle_visibility":true}]}},
+                {"kind":"BevySprite","data":{"size":[32,32],"shape":"square"}}
+            ]}]
+        })).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<GizmoAsset>>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ControlsBlocked>()
+            .init_resource::<Editor>()
+            .init_resource::<SettingsView>()
+            .init_resource::<FileMenu>()
+            .insert_resource(StudioSession::from_scene(&scene).unwrap())
+            .add_plugins(arcana_runtime::bevy_gizmo::BevyGizmoPlugin)
+            .add_systems(
+                Update,
+                (
+                    super::super::bevy_mesh::sync,
+                    sync,
+                    arcana_runtime::bevy_controls::update,
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn(SceneCameraEntity);
+        app.update();
+        app.update();
+        let world = app.world_mut();
+        let mesh = world
+            .query_filtered::<Entity, (With<Mesh3d>, With<BevyControls>, With<Gizmo>)>()
+            .single(world)
+            .unwrap();
+        assert_eq!(
+            world
+                .query::<&bevy_sprite::SpriteRoot>()
+                .iter(world)
+                .count(),
+            1
+        );
+        world.resource_mut::<Editor>().chat_mut().chat_focus = true;
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Space);
+        app.update();
+        assert_ne!(
+            app.world().get::<Visibility>(mesh),
+            Some(&Visibility::Hidden)
+        );
+        app.world_mut()
+            .resource_mut::<Editor>()
+            .chat_mut()
+            .chat_focus = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Space);
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(mesh),
+            Some(&Visibility::Hidden)
+        );
+        let mut session = StudioSession::new();
+        session.set_scene("empty").unwrap();
+        app.insert_resource(session);
+        app.update();
+        assert!(app.world().get_entity(mesh).is_err());
+        let world = app.world_mut();
+        assert_eq!(
+            world
+                .query::<&bevy_sprite::SpriteRoot>()
+                .iter(world)
+                .count(),
+            0
+        );
     }
 }

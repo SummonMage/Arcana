@@ -6,6 +6,7 @@ use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 
 #[derive(Component)]
+#[require(Transform, Visibility)]
 pub struct BevyGizmo(pub GizmoSpec);
 
 pub struct BevyGizmoPlugin;
