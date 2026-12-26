@@ -11,13 +11,19 @@ use bevy::{
 #[derive(Resource, Default)]
 struct Frame(Option<Vec<u8>>);
 
+const LAMP: LinearRgba = LinearRgba::rgb(40000., 38000., 34000.);
+
 pub(super) struct Renderer {
     pub(super) owner: Entity,
     app: App,
     camera: Entity,
     ball: Entity,
     floor: Handle<StandardMaterial>,
-    roughness: Option<u8>,
+    lamp: Handle<StandardMaterial>,
+    sun: Option<Entity>,
+    reflections: bool,
+    paused: bool,
+    elapsed: f32,
     #[cfg(test)]
     frames: usize,
 }
@@ -94,11 +100,11 @@ impl Renderer {
             None => diffuse(Vec3::splat(0.68)),
         });
         let lamp = materials.add(StandardMaterial {
-            emissive: LinearRgba::rgb(40000., 38000., 34000.),
+            emissive: LAMP,
             ..default()
         });
         object(world, Plane3d::new(Vec3::Y, Vec2::splat(6.)), Vec3::ZERO, floor.clone());
-        object(world, Plane3d::new(Vec3::NEG_Y, Vec2::splat(0.65)), LIGHT, lamp);
+        object(world, Plane3d::new(Vec3::NEG_Y, Vec2::splat(0.65)), LIGHT, lamp.clone());
         for (normal, position, color) in [
             (Vec3::Z, Vec3::new(0., 2., -3.), Vec3::splat(0.65)),
             (Vec3::X, Vec3::new(-3., 2., 0.), Vec3::new(0.82, 0.07, 0.04)),
@@ -112,35 +118,83 @@ impl Renderer {
             object(world, Sphere::new(b.radius), b.center, material)
         });
         Some(Self {
-            owner, app, camera, ball, floor, roughness: view.roughness,
+            owner, app, camera, ball, floor, lamp,
+            sun: None,
+            reflections: view.roughness.is_some(),
+            paused: false,
+            elapsed: 0.,
             #[cfg(test)]
             frames: 0,
         })
     }
 
-    pub(super) fn draw(
+    pub(super) fn update_scene(
         &mut self,
-        x: f32,
-        view: &Trace,
-        images: &mut Assets<Image>,
-        canvas: &Handle<Image>,
-    ) -> bool {
+        keys: Option<&ButtonInput<KeyCode>>,
+        dt: f32,
+        bounce: bool,
+    ) {
+        let pressed = |key| keys.is_some_and(|keys| keys.just_pressed(key));
         let world = self.app.world_mut();
-        let changed = view.roughness != self.roughness;
-        if changed {
-            self.roughness = view.roughness;
-            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-            materials.get_mut(&self.floor).unwrap().perceptual_roughness =
-                f32::from(view.roughness.unwrap()) / 8.;
+        if pressed(KeyCode::Space) {
+            self.paused = !self.paused;
         }
-        world.get_mut::<Transform>(self.ball).unwrap().translation.x = x;
+        if !self.paused && dt > 0. {
+            self.elapsed += dt;
+            world.get_mut::<Transform>(self.ball).unwrap().translation.x = 1.55 * self.elapsed.sin();
+        }
+
+        let mut changed = false;
+        if self.reflections {
+            let preset = [
+                (KeyCode::Digit3, 0.),
+                (KeyCode::Digit4, 0.0314),
+                (KeyCode::Digit5, 0.12),
+                (KeyCode::Digit6, 0.24),
+                (KeyCode::Digit7, 1.),
+            ].into_iter().find_map(|(key, value)| pressed(key).then_some(value));
+            let step = i8::from(pressed(KeyCode::ArrowRight)) - i8::from(pressed(KeyCode::ArrowLeft));
+            let metal = pressed(KeyCode::Digit1);
+            if metal || preset.is_some() || step != 0 {
+                let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+                let mut floor = materials.get_mut(&self.floor).unwrap();
+                if metal {
+                    floor.metallic = 1. - floor.metallic;
+                }
+                floor.perceptual_roughness = preset.unwrap_or_else(|| {
+                    (floor.perceptual_roughness + f32::from(step) / 8.).clamp(0., 1.)
+                });
+                changed = true;
+            }
+        } else {
+            if pressed(KeyCode::Digit1) {
+                if let Some(sun) = self.sun.take() {
+                    world.despawn(sun);
+                } else {
+                    self.sun = Some(world.spawn((
+                        DirectionalLight { illuminance: 10000., ..default() },
+                        Transform::from_xyz(2., 4., 1.).looking_at(Vec3::ZERO, Vec3::Y),
+                    )).id());
+                }
+                changed = true;
+            }
+            if pressed(KeyCode::Digit2) {
+                let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+                let mut lamp = materials.get_mut(&self.lamp).unwrap();
+                lamp.emissive = if lamp.emissive == LAMP { LinearRgba::BLACK } else { LAMP };
+                changed = true;
+            }
+        }
         let mut lighting = world.get_mut::<SolariLighting>(self.camera).unwrap();
         // The first vertex samples direct lighting. Further vertices add indirect paths.
-        let bounces = if view.bounce { 3 } else { 1 };
+        let bounces = if bounce { 3 } else { 1 };
         if changed || lighting.max_bounces != bounces {
             lighting.max_bounces = bounces;
             lighting.reset = true;
         }
+    }
+
+    pub(super) fn draw(&mut self, images: &mut Assets<Image>, canvas: &Handle<Image>) -> bool {
         self.app.update();
         if self.app.should_exit().is_some() {
             return false;

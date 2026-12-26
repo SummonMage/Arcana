@@ -70,6 +70,36 @@ fn solari_native_readback() {
             before.iter().zip(&after).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
         eprintln!("{id}: readback difference {difference}");
         assert!(difference > u64::from(WIDTH * HEIGHT));
+
+        let ball_x = |app: &App| {
+            let native = renderer(app);
+            native.app.world().get::<Transform>(native.ball).unwrap().translation.x
+        };
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_millis(100));
+        app.insert_resource(time);
+        let x = ball_x(&app);
+        press(&mut app, KeyCode::Space);
+        assert_eq!(ball_x(&app), x);
+        press(&mut app, KeyCode::Digit1);
+        if id == "solari" {
+            let native = renderer(&app);
+            assert!(native.app.world().get::<DirectionalLight>(native.sun.unwrap()).is_some());
+            press(&mut app, KeyCode::Digit2);
+            let native = renderer(&app);
+            let materials = native.app.world().resource::<Assets<StandardMaterial>>();
+            assert_eq!(materials.get(&native.lamp).unwrap().emissive, LinearRgba::BLACK);
+        } else {
+            press(&mut app, KeyCode::Digit5);
+            let native = renderer(&app);
+            let materials = native.app.world().resource::<Assets<StandardMaterial>>();
+            let floor = materials.get(&native.floor).unwrap();
+            assert_eq!(floor.metallic, 0.);
+            assert_eq!(floor.perceptual_roughness, 0.12);
+        }
+        assert_eq!(ball_x(&app), x);
+        press(&mut app, KeyCode::Space);
+        assert_ne!(ball_x(&app), x);
         press(&mut app, KeyCode::KeyT);
         assert!(app.world().non_send::<Option<Renderer>>().is_none());
         assert!(pixels(&app, &canvas) != after);

@@ -107,11 +107,9 @@ fn draw(
         *native = None;
     }
     let Some(mut images) = images else { return };
-    let now = time.map_or(0., |time| time.elapsed_secs());
-    let pressed = |key| {
-        !blocked.as_ref().is_some_and(|b| b.0)
-            && keys.as_ref().is_some_and(|keys| keys.just_pressed(key))
-    };
+    let now = time.as_ref().map_or(0., |time| time.elapsed_secs());
+    let keys = keys.as_deref().filter(|_| !blocked.as_ref().is_some_and(|b| b.0));
+    let pressed = |key| keys.is_some_and(|keys| keys.just_pressed(key));
     for (entity, node, mut view) in &mut views {
         if pressed(KeyCode::KeyT) {
             *native = if native.is_some() {
@@ -121,31 +119,35 @@ fn draw(
             };
             view.last_frame = None;
         }
-        let renderer = native.as_mut().filter(|renderer| renderer.owner == entity);
+        let bounce_changed = view.roughness.is_none() && pressed(KeyCode::KeyB);
+        if bounce_changed {
+            view.bounce = !view.bounce;
+        }
+        if let Some(renderer) = native.as_mut().filter(|renderer| renderer.owner == entity) {
+            let dt = time.as_ref().map_or(0., |time| time.delta_secs());
+            renderer.update_scene(keys, dt, view.bounce);
+            if renderer.draw(&mut images, &node.image) {
+                continue;
+            }
+            *native = None;
+            view.last_frame = None;
+        }
         let x = if let Some(level) = view.roughness {
             let next = (level + u8::from(pressed(KeyCode::ArrowRight)))
                 .saturating_sub(u8::from(pressed(KeyCode::ArrowLeft)))
                 .min(8);
             // Hold the scene still for a like-for-like comparison of reflection sharpness.
-            if renderer.is_none() && view.last_frame.is_some() && next == level {
+            if view.last_frame.is_some() && next == level {
                 continue;
             }
             view.roughness = Some(next);
             0.45
         } else {
-            if pressed(KeyCode::KeyB) {
-                view.bounce = !view.bounce;
-            } else if renderer.is_none() && view.last_frame.is_some_and(|last| now - last < 0.1) {
+            if !bounce_changed && view.last_frame.is_some_and(|last| now - last < 0.1) {
                 continue;
             }
             1.55 * now.sin()
         };
-        if let Some(renderer) = renderer {
-            if renderer.draw(x, &view, &mut images, &node.image) {
-                continue;
-            }
-            *native = None;
-        }
         let Some(mut image) = images.get_mut(&node.image) else { continue };
         let Some(data) = image.data.as_deref_mut() else { continue };
         Scene::new(x).render(&view, data);
