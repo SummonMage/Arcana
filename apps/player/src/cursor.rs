@@ -4,6 +4,7 @@ use arcana_project::{
     LoadedProject,
 };
 use bevy::{
+    picking::cursor::{DefaultCursor, EntityCursor},
     prelude::*,
     window::{CursorIcon, CustomCursor, CustomCursorImage, PrimaryWindow},
 };
@@ -13,6 +14,7 @@ pub(super) struct Pending(Handle<Image>, CursorGrid);
 
 #[derive(Component)]
 pub(super) struct Playback {
+    image: CustomCursorImage,
     timer: Timer,
     cached: Option<TextureAtlas>,
     count: usize,
@@ -45,6 +47,7 @@ pub(super) fn prepare(
 
 pub(super) fn install(
     mut commands: Commands,
+    mut default_cursor: Option<ResMut<DefaultCursor>>,
     pending: Query<(Entity, &Pending)>,
     images: Res<Assets<Image>>,
     mut layouts: ResMut<Assets<TextureAtlasLayout>>,
@@ -70,9 +73,16 @@ pub(super) fn install(
             hotspot: (grid.tile / 2, grid.tile / 2),
             ..default()
         };
+        // Picking reapplies its default on every PreUpdate. Publish our
+        // atlas there, without displacing the cursor of a hovered widget.
+        let cursor = EntityCursor::Custom(CustomCursor::Image(icon.clone()));
+        if let Some(default) = default_cursor.as_mut() {
+            default.0 = cursor.clone();
+        }
         commands.entity(entity).insert((
-            CursorIcon::Custom(CustomCursor::Image(icon)),
+            cursor.to_cursor_icon(),
             Playback {
+                image: icon,
                 timer: Timer::from_seconds(1. / f32::from(grid.fps), TimerMode::Once),
                 cached: None,
                 count: (columns * rows) as usize,
@@ -86,6 +96,7 @@ pub(super) fn install(
 pub(super) fn animate(
     time: Res<Time>,
     input: Res<ButtonInput<KeyCode>>,
+    mut default_cursor: Option<ResMut<DefaultCursor>>,
     mut windows: Query<(&mut Playback, &mut CursorIcon)>,
 ) {
     for (mut player, mut cursor) in &mut windows {
@@ -96,7 +107,8 @@ pub(super) fn animate(
         if !tick && !input.any_just_pressed([KeyCode::KeyT, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyC]) {
             continue;
         }
-        let CursorIcon::Custom(CustomCursor::Image(image)) = &mut *cursor else { continue };
+        let player = &mut *player;
+        let image = &mut player.image;
         if tick {
             if let Some(atlas) = &mut image.texture_atlas {
                 atlas.index = (atlas.index + 1) % player.count;
@@ -117,6 +129,15 @@ pub(super) fn animate(
                 URect { min, max: min + UVec2::splat(player.half) }
             });
         }
+        let frame = EntityCursor::Custom(CustomCursor::Image(image.clone()));
+        if let Some(default) = default_cursor.as_mut() {
+            let showing_default = default.0.eq_cursor_icon(&cursor);
+            default.0 = frame.clone();
+            if !showing_default {
+                continue;
+            }
+        }
+        *cursor = frame.to_cursor_icon();
     }
 }
 
@@ -127,7 +148,8 @@ mod tests {
     #[test]
     fn native_cursor_uses_padded_cells_wraps_and_restores_the_current_frame() {
         let mut app = App::new();
-        app.init_resource::<Time>()
+        app.add_plugins(bevy::picking::cursor::CursorIconPlugin)
+            .init_resource::<Time>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<TextureAtlasLayout>>()
@@ -138,7 +160,7 @@ mod tests {
         let handle = app.world_mut().resource_mut::<Assets<Image>>().add(image);
         let grid = CursorGrid { columns: 20, rows: 10, tile: 64, gap: 5, fps: 4 };
         let invalid = app.world_mut().spawn(Pending(handle.clone(), CursorGrid { rows: 11, ..grid })).id();
-        let window = app.world_mut().spawn(Pending(handle, grid)).id();
+        let window = app.world_mut().spawn((Window::default(), Pending(handle, grid))).id();
         let frame = |app: &mut App, keys: &[KeyCode], millis| {
             let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             input.reset_all();
@@ -149,6 +171,7 @@ mod tests {
             icon.clone()
         };
         let initial = frame(&mut app, &[], 0);
+        assert_eq!(frame(&mut app, &[], 0), initial);
         assert!(app.world().get::<CursorIcon>(invalid).is_none());
         assert_eq!(initial.hotspot, (32, 32));
         let atlas = initial.texture_atlas.unwrap();
@@ -156,6 +179,7 @@ mod tests {
         assert_eq!(layouts.get(&atlas.layout).unwrap().textures[21].min, UVec2::splat(69));
         for expected in 1..=200 {
             assert_eq!(frame(&mut app, &[], 250).texture_atlas.unwrap().index, expected % 200);
+            assert_eq!(frame(&mut app, &[], 0).texture_atlas.unwrap().index, expected % 200);
         }
         let hidden = frame(&mut app, &[KeyCode::KeyT, KeyCode::KeyX], 250);
         assert!(hidden.texture_atlas.is_none() && hidden.flip_x && !hidden.flip_y);
