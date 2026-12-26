@@ -77,8 +77,13 @@ fn lab_update_and_undo() {
         RenderLayers::layer(0),
     )).id();
     app.update();
-    for id in ["hello_world", "grid", "button", "bounding_2d", "text_debug",
-        "color_animation", "custom_projection", "ui_texture_atlas", "simple_picking"] {
+    for id in [
+        "hello_world", "grid", "button", "bounding_2d", "text_debug", "color_animation",
+        "custom_projection", "ui_texture_atlas", "simple_picking", "shader_material",
+        "shader_material_2d", "shader_defs", "array_texture", "storage_buffer", "animated_mesh",
+        "cpu_draw", "texture", "fps_overlay", "mines", "text_input", "character_creation",
+        "split_screen", "render_to_texture", "many_buttons",
+    ] {
         eprintln!("updating lab {id}");
         let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[
             {"id":"lab","components":[{"kind":"BevyLab","data":{"id":id,"caption":"Check"}}]}

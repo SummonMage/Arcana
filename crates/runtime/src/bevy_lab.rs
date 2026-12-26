@@ -6,20 +6,27 @@ use bevy::{prelude::*, ui::FocusPolicy};
 mod animation;
 mod assets;
 mod cameras;
+mod devtools;
 mod ecs_a;
 mod ecs_b;
 mod flat_extra;
+mod gameplay;
 mod layout;
 mod lifecycle;
+mod lighting;
 mod math;
 mod materials;
 mod picking;
 mod postfx;
 mod reflection;
+mod shaders;
+mod sound;
 mod stress;
 mod tasks;
+mod textedit;
 mod typography;
 mod ui_fx;
+mod usage;
 mod widgets;
 mod window;
 
@@ -29,15 +36,22 @@ pub struct LabRoot;
 pub fn plugin(app: &mut App) {
     animation::plugin(app);
     cameras::plugin(app);
+    devtools::plugin(app);
     flat_extra::plugin(app);
+    gameplay::plugin(app);
     layout::plugin(app);
+    lighting::plugin(app);
     math::plugin(app);
     materials::plugin(app);
     picking::plugin(app);
     postfx::plugin(app);
+    shaders::plugin(app);
+    sound::plugin(app);
     stress::plugin(app);
+    textedit::plugin(app);
     typography::plugin(app);
     ui_fx::plugin(app);
+    usage::plugin(app);
     widgets::plugin(app);
     window::plugin(app);
 }
@@ -46,14 +60,21 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
     layout::spawn(id, root, commands)
         || animation::spawn(id, root, commands)
         || cameras::spawn(id, root, commands)
+        || devtools::spawn(id, root, commands)
         || flat_extra::spawn(id, root, commands)
+        || gameplay::spawn(id, root, commands)
+        || lighting::spawn(id, root, commands)
         || math::spawn(id, root, commands)
         || materials::spawn(id, root, commands)
         || picking::spawn(id, root, commands)
         || postfx::spawn(id, root, commands)
+        || shaders::spawn(id, root, commands)
+        || sound::spawn(id, root, commands)
         || stress::spawn(id, root, commands)
+        || textedit::spawn(id, root, commands)
         || typography::spawn(id, root, commands)
         || ui_fx::spawn(id, root, commands)
+        || usage::spawn(id, root, commands)
         || widgets::spawn(id, root, commands)
         || window::spawn(id, root, commands)
 }

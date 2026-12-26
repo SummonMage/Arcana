@@ -62,6 +62,21 @@ pub const IDS: &[&str] = &[
     "deferred_rendering", "motion_blur", "order_independent_transparency", "orthographic",
     "shadow_caster_receiver", "transmission", "color_grading", "volumetric_fog", "fog_volumes",
     "scrolling_fog", "pcss", "occlusion_culling", "ssr",
+    "lightmaps", "mixed_lighting", "irradiance_volumes", "skybox", "reflection_probes",
+    "split_screen", "render_to_texture", "audio", "audio_control", "decodable", "soundtrack",
+    "spatial_audio_2d", "spatial_audio_3d", "pitch", "play_sound_effect",
+    "alien_cake_addict", "breakout", "contributors", "desk_toy", "game_menu", "loading_screen",
+    "mines", "context_menu", "fuzzy_search", "debug_frustum_culling", "character_creation",
+    "cooldown", "clipboard", "fps_overlay", "diagnostics_overlay", "schedule_data", "infinite_grid",
+    "infinite_grid_2d", "custom_inspector_panel", "local_inspector", "testbed_2d", "testbed_3d",
+    "testbed_ui", "testbed_text", "shader_defs", "pipeline_constants", "shader_material",
+    "shader_material_bindless", "shader_material_2d", "shader_material_2d_bindless",
+    "extended_material", "extended_material_bindless", "sprite_material", "shader_prepass",
+    "shader_material_screenspace_texture", "automatic_instancing", "animate_shader",
+    "array_texture", "storage_buffer", "gpu_component_array_buffer", "custom_vertex_attribute",
+    "render_depth_to_texture",
+    "ime_support", "text_input", "editable_text_filter", "multiline_text_input",
+    "multiple_text_inputs", "virtual_keyboard", "viewport_node",
 ];
 
 pub fn parse(data: &Value) -> Option<Lab<'_>> {

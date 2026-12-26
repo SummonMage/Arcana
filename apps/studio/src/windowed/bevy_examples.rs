@@ -7,13 +7,16 @@ use std::sync::OnceLock;
 mod animation;
 mod assets;
 mod cameras;
+mod devtools;
 mod ecs_a;
 mod ecs_b;
 mod flat;
 mod flat_extra;
+mod gameplay;
 mod inputs;
 mod layout;
 mod lifecycle;
+mod lighting;
 mod math;
 mod materials;
 mod movement;
@@ -21,12 +24,16 @@ mod picking;
 mod postfx;
 mod reflection;
 mod scenes;
+mod shaders;
+mod sound;
 mod sprites;
 mod stress;
 mod tasks;
 mod text_gizmos;
+mod textedit;
 mod typography;
 mod ui_fx;
+mod usage;
 mod widgets;
 mod window;
 
@@ -263,6 +270,13 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| materials::starter(id))
                 .or_else(|| picking::starter(id))
                 .or_else(|| postfx::starter(id))
+                .or_else(|| devtools::starter(id))
+                .or_else(|| gameplay::starter(id))
+                .or_else(|| lighting::starter(id))
+                .or_else(|| shaders::starter(id))
+                .or_else(|| sound::starter(id))
+                .or_else(|| usage::starter(id))
+                .or_else(|| textedit::starter(id))
                 .or_else(|| stress::starter(id))
                 .or_else(|| window::starter(id))
                 .or_else(|| movement::starter(id))
