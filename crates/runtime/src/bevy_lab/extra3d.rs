@@ -1,7 +1,9 @@
 //! Camera passes, planar reflections and cubemap lighting on lab-owned targets.
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     asset::RenderAssetUsages,
-    camera::{RenderTarget, SubCameraView, visibility::RenderLayers},
+    camera::{RenderTarget, ScalingMode, SubCameraView, Viewport, visibility::RenderLayers},
+    input::mouse::AccumulatedMouseMotion,
     light::{LightProbe, ParallaxCorrection, Skybox},
     math::Affine2,
     post_process::dof::{DepthOfField, DepthOfFieldMode},
@@ -9,7 +11,8 @@ use bevy::{
     render::render_resource::{
         Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
     },
-    ui::FocusPolicy,
+    ui::{FocusPolicy, Pressed},
+    ui_widgets::Button,
 };
 
 const STAGE: RenderLayers = RenderLayers::layer(37);
@@ -33,8 +36,11 @@ struct View(Demo);
 #[derive(Component)]
 struct Moving(Demo);
 
+#[derive(Component)]
+struct CorrectionChoice(bool);
+
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (setup, animate_views, animate_objects).chain());
+    app.add_systems(Update, (setup, animate_views, animate_objects, room_controls).chain());
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -59,6 +65,82 @@ fn target() -> Image {
         TextureFormat::Rgba8Unorm,
         Some(TextureFormat::Rgba8UnormSrgb),
     )
+}
+
+// Share a single target, with one column per projection. The three insets
+// above each reference view stretch one half, track a zoom and crop it.
+fn subviews(commands: &mut Commands, root: Entity, image: Handle<Image>) {
+    let cell = SIZE / UVec2::new(8, 5);
+    let side = cell.min_element();
+    for column in 0..2 {
+        let projection = if column == 0 {
+            Projection::Perspective(default())
+        } else {
+            Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical { viewport_height: 6. },
+                ..OrthographicProjection::default_3d()
+            })
+        };
+        let origin = UVec2::new(column * 4 * cell.x, 0);
+        let half = if column == 0 { 5 } else { 1 };
+        let wide = if column == 0 { 800 } else { 200 };
+        for (index, (position, size, crop)) in [
+            (UVec2::new(0, cell.y), cell * 4, None),
+            (
+                UVec2::ZERO,
+                UVec2::splat(side),
+                Some(SubCameraView {
+                    full_size: UVec2::splat(2 * half),
+                    offset: if column == 0 { Vec2::new(5., 0.) } else { Vec2::ZERO },
+                    size: UVec2::new(half, 2 * half),
+                }),
+            ),
+            (
+                UVec2::new(cell.x, 0),
+                UVec2::splat(side),
+                Some(SubCameraView {
+                    full_size: UVec2::splat(500),
+                    offset: Vec2::ZERO,
+                    size: UVec2::splat(100),
+                }),
+            ),
+            (
+                UVec2::new(2 * cell.x, 0),
+                UVec2::new(side * 2, side),
+                Some(SubCameraView {
+                    full_size: UVec2::splat(wide),
+                    offset: Vec2::ZERO,
+                    size: UVec2::new(wide, wide / 2),
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut camera = commands.spawn((
+                Camera3d::default(),
+                Camera {
+                    order: -22 + column as isize * 4 + index as isize,
+                    viewport: Some(Viewport {
+                        physical_position: origin + position,
+                        physical_size: size,
+                        ..default()
+                    }),
+                    sub_camera_view: crop,
+                    ..default()
+                },
+                projection.clone(),
+                RenderTarget::Image(image.clone().into()),
+                Msaa::Off,
+                Transform::from_xyz(-2., 2.5, 5.).looking_at(Vec3::ZERO, Vec3::Y),
+                STAGE,
+                ChildOf(root),
+            ));
+            if index == 2 {
+                camera.insert(View(Demo::Crop));
+            }
+        }
+    }
 }
 
 fn setup(
@@ -86,6 +168,32 @@ fn setup(
             FocusPolicy::Pass,
             ChildOf(root),
         ));
+        if demo == Demo::Crop {
+            subviews(&mut commands, root, screen);
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(5., 5.))),
+                MeshMaterial3d(materials.add(Color::srgb(0.3, 0.5, 0.3))),
+                STAGE,
+                ChildOf(root),
+            ));
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::default())),
+                MeshMaterial3d(materials.add(Color::srgb(0.8, 0.7, 0.6))),
+                Transform::from_xyz(0., 0.5, 0.),
+                STAGE,
+                ChildOf(root),
+            ));
+            commands.spawn((
+                PointLight {
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::from_xyz(4., 8., 4.),
+                STAGE,
+                ChildOf(root),
+            ));
+            continue;
+        }
         let background = ClearColorConfig::Custom(Color::srgb(0.045, 0.085, 0.16));
         let eye = Transform::from_xyz(0., 0., 6.);
         let camera = commands
@@ -154,17 +262,16 @@ fn setup(
                     ChildOf(root),
                 ));
             }
-            Demo::Blur | Demo::Crop => {
-                if demo == Demo::Blur {
-                    // Keep every fragment well behind the focus plane so the
-                    // Gaussian pass is limited by the same radius everywhere.
-                    commands.entity(camera).insert(DepthOfField {
-                        mode: DepthOfFieldMode::Gaussian,
-                        focal_distance: 0.1,
-                        aperture_f_stops: 0.5,
-                        ..default()
-                    });
-                }
+            Demo::Crop => unreachable!(),
+            Demo::Blur => {
+                // Keep every fragment well behind the focus plane so the
+                // Gaussian pass is limited by the same radius everywhere.
+                commands.entity(camera).insert(DepthOfField {
+                    mode: DepthOfFieldMode::Gaussian,
+                    focal_distance: 0.1,
+                    aperture_f_stops: 0.5,
+                    ..default()
+                });
                 for x in -8..=8 {
                     for y in -4..=4 {
                         let color = match (x, y) {
@@ -283,6 +390,25 @@ fn setup(
                         }
                     }
                     Demo::Room => {
+                        commands.entity(camera).insert(
+                            Transform::from_xyz(0., 0.7, 4.3).looking_at(Vec3::ZERO, Vec3::Y),
+                        );
+                        for (enabled, label, left) in [(true, "PCCM on", 12), (false, "PCCM off", 132)] {
+                            commands.spawn((
+                                Button,
+                                CorrectionChoice(enabled),
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    bottom: px(12),
+                                    left: px(left),
+                                    padding: UiRect::all(px(10)),
+                                    ..default()
+                                },
+                                BackgroundColor(choice_color(enabled)),
+                                ChildOf(root),
+                                children![Text::new(label)],
+                            ));
+                        }
                         commands.spawn((
                             LightProbe::default(),
                             ParallaxCorrection::Auto,
@@ -357,20 +483,84 @@ fn environment(images: &mut Assets<Image>, colors: [[u8; 3]; 6]) -> EnvironmentM
     }
 }
 
+fn choice_color(selected: bool) -> Color {
+    if selected {
+        Color::srgb(0.10, 0.42, 0.70)
+    } else {
+        Color::srgb(0.12, 0.13, 0.16)
+    }
+}
+
+fn room_controls(
+    blocked: Option<Res<ControlsBlocked>>,
+    time: Option<Res<Time>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    motion: Option<Res<AccumulatedMouseMotion>>,
+    mut choices: Query<(&ChildOf, &CorrectionChoice, Option<Ref<Pressed>>, &mut BackgroundColor)>,
+    mut probes: Query<(&ChildOf, &mut ParallaxCorrection), With<LightProbe>>,
+    mut cameras: Query<(&View, &mut Transform)>,
+) {
+    if blocked.is_some_and(|b| b.0) {
+        return;
+    }
+    for (owner, mut correction) in &mut probes {
+        for (parent, choice, pressed, _) in &mut choices {
+            if parent == owner && pressed.is_some_and(|p| p.is_added()) {
+                *correction = if choice.0 {
+                    ParallaxCorrection::Auto
+                } else {
+                    ParallaxCorrection::None
+                };
+            }
+        }
+        if correction.is_changed() {
+            for (parent, choice, _, mut background) in &mut choices {
+                if parent == owner {
+                    background.0 = choice_color(choice.0 == matches!(*correction, ParallaxCorrection::Auto));
+                }
+            }
+        }
+    }
+    for (view, mut camera) in &mut cameras {
+        if view.0 != Demo::Room {
+            continue;
+        }
+        if buttons.as_ref().is_some_and(|b| b.pressed(MouseButton::Right)) {
+            if let Some(mouse) = &motion {
+                let (yaw, pitch, _) = camera.rotation.to_euler(EulerRot::YXZ);
+                camera.rotation = Quat::from_euler(
+                    EulerRot::YXZ,
+                    yaw - mouse.delta.x * 0.003,
+                    (pitch - mouse.delta.y * 0.003).clamp(-1.57, 1.57),
+                    0.,
+                );
+            }
+        }
+        if let (Some(keys), Some(time)) = (&keys, &time) {
+            let axis = |a, b| keys.pressed(a) as i8 as f32 - keys.pressed(b) as i8 as f32;
+            let direction = camera.right() * axis(KeyCode::KeyD, KeyCode::KeyA)
+                + camera.forward() * axis(KeyCode::KeyW, KeyCode::KeyS)
+                + Vec3::Y * axis(KeyCode::KeyE, KeyCode::KeyQ);
+            let speed = if keys.pressed(KeyCode::ShiftLeft) { 15. } else { 5. };
+            camera.translation += direction.normalize_or_zero() * speed * time.delta_secs();
+        }
+    }
+}
+
 fn animate_views(
     time: Option<Res<Time>>,
     mut views: Query<(
         &View,
         &mut Camera,
-        &mut Transform,
-        &mut Skybox,
+        Option<&mut Skybox>,
         Option<&mut EnvironmentMapLight>,
         Option<&mut DepthOfField>,
     )>,
 ) {
     let Some(time) = time else { return };
     let t = time.elapsed_secs();
-    for (view, mut camera, mut transform, mut sky, light, blur) in &mut views {
+    for (view, mut camera, sky, light, blur) in &mut views {
         match view.0 {
             Demo::Blur => {
                 if let Some(mut blur) = blur {
@@ -378,21 +568,15 @@ fn animate_views(
                 }
             }
             Demo::Crop => {
-                camera.sub_camera_view = (t % 6. >= 3.).then_some(SubCameraView {
-                    full_size: SIZE,
-                    size: SIZE / 2,
-                    offset: Vec2::new(400., 135.),
-                });
-            }
-            Demo::Sky => {
-                if let Some(mut light) = light {
-                    sky.rotation = Quat::from_rotation_y(0.45 * t);
-                    light.rotation = sky.rotation;
+                if let Some(crop) = &mut camera.sub_camera_view {
+                    crop.offset = Vec2::new(200. + 150. * t.sin(), 200. + 150. * t.cos());
                 }
             }
-            Demo::Room => {
-                *transform = Transform::from_xyz(3.5 * (0.55 * t).sin(), 0.7, 4.3)
-                    .looking_at(Vec3::ZERO, Vec3::Y);
+            Demo::Sky => {
+                if let (Some(mut sky), Some(mut light)) = (sky, light) {
+                    sky.rotation = Quat::from_rotation_y(t * 0.2);
+                    light.rotation = sky.rotation;
+                }
             }
             _ => {}
         }
@@ -414,5 +598,100 @@ fn animate_objects(time: Option<Res<Time>>, mut objects: Query<(&Moving, &mut Tr
             Demo::Blend => transform.translation.x = 2.7 * (t * 0.75).sin(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lab(id: &str) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>();
+        plugin(&mut app);
+        let root = app.world_mut().spawn(Node::default()).id();
+        assert!(spawn(id, root, &mut app.world_mut().commands()));
+        app.world_mut().flush();
+        app.update();
+        (app, root)
+    }
+
+    #[test]
+    fn both_projections_share_a_target_and_only_the_zoom_moves() {
+        let (mut app, root) = lab("camera_sub_view");
+        let mut cameras = app.world_mut().query::<(&Camera, &Projection, &RenderTarget)>();
+        let screen = app.world_mut().query::<&ImageNode>().single(app.world()).unwrap().image.clone();
+        for frame in 0..2 {
+            let mut counts = [[0; 4]; 2];
+            for (camera, projection, target) in cameras.iter(app.world()) {
+                assert_eq!(target.as_image(), Some(&screen));
+                let viewport = camera.viewport.as_ref().unwrap();
+                let end = viewport.physical_position + viewport.physical_size;
+                assert!(end.cmple(SIZE).all());
+                let column = usize::from(matches!(projection, Projection::Orthographic(_)));
+                assert_eq!(viewport.physical_position.x / (SIZE.x / 2), column as u32);
+                let index = match &camera.sub_camera_view {
+                    None => 0,
+                    Some(crop) if crop.size.x < crop.size.y => {
+                        assert_eq!(crop.offset, [Vec2::new(5., 0.), Vec2::ZERO][column]);
+                        assert_eq!(crop.size.x * 2, crop.full_size.x);
+                        1
+                    }
+                    Some(crop) if crop.size == UVec2::splat(100) => {
+                        assert_eq!(crop.offset.x > 200., frame == 1);
+                        assert!(crop.offset.y > 200.);
+                        2
+                    }
+                    Some(crop) => {
+                        assert_eq!(crop.size, [UVec2::new(800, 400), UVec2::new(200, 100)][column]);
+                        assert_eq!(crop.offset, Vec2::ZERO);
+                        3
+                    }
+                };
+                counts[column][index] += 1;
+            }
+            assert_eq!(counts, [[1; 4]; 2]);
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(1));
+            app.update();
+        }
+        app.world_mut().despawn(root);
+        assert_eq!(cameras.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn room_controls_gate_movement_and_update_the_owned_probe() {
+        let (mut app, root) = lab("pccm");
+        let mut probes = app.world_mut().query::<&ParallaxCorrection>();
+        let mut cameras = app.world_mut().query_filtered::<&Transform, With<View>>();
+        let start = cameras.single(app.world()).unwrap().translation;
+        let mut choices = app.world_mut().query::<(Entity, &CorrectionChoice)>();
+        let mut button = |app: &App, enabled| {
+            choices.iter(app.world()).find(|(_, c)| c.0 == enabled).unwrap().0
+        };
+        let (on, off) = (button(&app, true), button(&app, false));
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(100));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        app.insert_resource(ControlsBlocked(true));
+        app.world_mut().entity_mut(off).insert(Pressed);
+        app.update();
+        assert!(matches!(probes.single(app.world()).unwrap(), ParallaxCorrection::Auto));
+        assert_eq!(cameras.single(app.world()).unwrap().translation, start);
+        app.insert_resource(ControlsBlocked(false));
+        app.world_mut().entity_mut(off).remove::<Pressed>();
+        app.update();
+        app.world_mut().entity_mut(off).insert(Pressed);
+        app.update();
+        assert!(matches!(probes.single(app.world()).unwrap(), ParallaxCorrection::None));
+        assert!(cameras.single(app.world()).unwrap().translation.z < start.z);
+        app.world_mut().entity_mut(on).insert(Pressed);
+        app.update();
+        assert!(matches!(probes.single(app.world()).unwrap(), ParallaxCorrection::Auto));
+        app.world_mut().despawn(root);
+        assert_eq!(choices.iter(app.world()).count(), 0);
+        assert_eq!(probes.iter(app.world()).count(), 0);
     }
 }
