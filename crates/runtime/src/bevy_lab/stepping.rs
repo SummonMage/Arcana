@@ -2,7 +2,7 @@ use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     ecs::schedule::{NodeId, Schedules, Stepping},
     prelude::*,
-    reflect::{TypePath, TypeRegistry},
+    reflect::TypePath,
 };
 use std::any::TypeId;
 
@@ -158,31 +158,33 @@ mod library {
     use super::*;
 
     #[derive(Reflect)]
-    #[reflect(no_auto_register)]
     pub(super) struct Waypoint {
         distance: u32,
     }
 
-    pub(super) static TYPES: &[fn(&mut TypeRegistry)] = &[TypeRegistry::register::<Waypoint>];
-}
-
-#[derive(Resource, Default)]
-struct LocalTypes(TypeRegistry);
-
-fn register_library(mut types: ResMut<LocalTypes>) {
-    for register in library::TYPES {
-        register(&mut types.0);
+    mod private {
+        #[derive(bevy::prelude::Reflect)]
+        struct PrivateStruct;
     }
 }
 
-fn startup_lookup() -> Option<String> {
-    let mut world = World::new();
-    world.init_resource::<LocalTypes>();
-    let mut startup = Schedule::new(Startup);
-    startup.add_systems(register_library);
-    startup.run(&mut world);
+#[derive(Resource, Default)]
+struct StartupResult(Option<String>);
 
-    let registry = &world.resource::<LocalTypes>().0;
+fn startup_lookup() -> Option<String> {
+    // App::new populates this registry via Bevy's configured auto-registration
+    // backend. The isolated reference build additionally checks the static backend.
+    let mut app = App::new();
+    app.init_resource::<StartupResult>()
+        .add_systems(Startup, |types: Res<AppTypeRegistry>, mut result: ResMut<StartupResult>| {
+            result.0 = lookup(&types.read());
+        });
+    app.update();
+    app.world_mut().remove_resource::<StartupResult>()?.0
+}
+
+fn lookup(registry: &bevy::reflect::TypeRegistry) -> Option<String> {
+    let private = registry.get_with_type_path(concat!(module_path!(), "::library::private::PrivateStruct"))?;
     let entry = registry.get_with_type_path(library::Waypoint::type_path())?;
     if entry.type_id() != TypeId::of::<library::Waypoint>() {
         return None;
@@ -190,10 +192,11 @@ fn startup_lookup() -> Option<String> {
     let info = entry.type_info();
     let field = info.as_struct().ok()?.field("distance")?;
     Some(format!(
-        "Startup lookup resolved\n{}\n\n{}: {}",
+        "Startup lookup resolved\n{}\n{}: {}\n{}",
         info.type_path(),
         field.name(),
-        field.type_path()
+        field.type_path(),
+        private.type_info().type_path()
     ))
 }
 
@@ -291,9 +294,11 @@ mod tests {
     }
 
     #[test]
-    fn explicit_startup_list_resolves_library_metadata() {
+    fn automatic_startup_lookup_includes_private_library_types() {
+        assert!(lookup(&bevy::reflect::TypeRegistry::default()).is_none());
         let output = startup_lookup().unwrap();
         assert!(output.contains("::library::Waypoint"));
         assert!(output.contains("distance: u32"));
+        assert!(output.contains("::library::private::PrivateStruct"));
     }
 }
