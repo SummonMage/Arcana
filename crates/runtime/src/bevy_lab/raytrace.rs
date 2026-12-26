@@ -1,9 +1,50 @@
-//! A small CPU ray tracer: one camera ray, one secondary bounce and finite shadow rays.
+//! CPU ray tracing with an opt-in, isolated Bevy Solari renderer.
 use bevy::{
+    app::PluginsState,
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::{
+        RenderPlugin, pipelined_rendering::PipelinedRenderingPlugin,
+        render_resource::{Extent3d, TextureDimension, TextureFormat},
+        renderer::RenderDevice,
+        settings::{WgpuFeatures, WgpuSettings},
+    },
     ui::FocusPolicy,
+    window::ExitCondition,
+    winit::WinitPlugin,
 };
+
+mod native;
+
+// Keep experimental plugins, mesh allocation and deferred rendering out of the editor.
+// A manual RenderCreation sharing the device would replace its error callbacks.
+pub(super) fn offscreen(features: WgpuFeatures) -> App {
+    let mut app = App::new();
+    let mut settings = WgpuSettings::default();
+    settings.features |= features;
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin { render_creation: settings.into(), ..default() })
+            .disable::<WinitPlugin>()
+            .disable::<bevy::audio::AudioPlugin>()
+            .disable::<bevy::gilrs::GilrsPlugin>()
+            .disable::<bevy::log::LogPlugin>()
+            .disable::<PipelinedRenderingPlugin>(),
+    );
+    app
+}
+
+pub(super) fn finish(app: &mut App) {
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+}
 
 const WIDTH: u32 = 192;
 const HEIGHT: u32 = 108;
@@ -18,7 +59,8 @@ struct Trace {
 }
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, draw);
+    app.insert_non_send(None::<native::Renderer>)
+        .add_systems(Update, draw);
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -52,21 +94,40 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
 }
 
 fn draw(
-    mut views: Query<(&ImageNode, &mut Trace)>,
+    mut views: Query<(Entity, &ImageNode, &mut Trace)>,
     images: Option<ResMut<Assets<Image>>>,
     time: Option<Res<Time>>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    device: Option<Res<RenderDevice>>,
+    mut native: NonSendMut<Option<native::Renderer>>,
 ) {
+    let native = &mut *native;
+    if native.as_ref().is_some_and(|renderer| !views.contains(renderer.owner)) {
+        *native = None;
+    }
     let Some(mut images) = images else { return };
     let now = time.map_or(0., |time| time.elapsed_secs());
-    let pressed = |key| keys.as_ref().is_some_and(|keys| keys.just_pressed(key));
-    for (node, mut view) in &mut views {
+    let pressed = |key| {
+        !blocked.as_ref().is_some_and(|b| b.0)
+            && keys.as_ref().is_some_and(|keys| keys.just_pressed(key))
+    };
+    for (entity, node, mut view) in &mut views {
+        if pressed(KeyCode::KeyT) {
+            *native = if native.is_some() {
+                None
+            } else {
+                native::Renderer::start(entity, device.as_deref(), &view)
+            };
+            view.last_frame = None;
+        }
+        let renderer = native.as_mut().filter(|renderer| renderer.owner == entity);
         let x = if let Some(level) = view.roughness {
             let next = (level + u8::from(pressed(KeyCode::ArrowRight)))
                 .saturating_sub(u8::from(pressed(KeyCode::ArrowLeft)))
                 .min(8);
             // Hold the scene still for a like-for-like comparison of reflection sharpness.
-            if view.last_frame.is_some() && next == level {
+            if renderer.is_none() && view.last_frame.is_some() && next == level {
                 continue;
             }
             view.roughness = Some(next);
@@ -74,11 +135,17 @@ fn draw(
         } else {
             if pressed(KeyCode::KeyB) {
                 view.bounce = !view.bounce;
-            } else if view.last_frame.is_some_and(|last| now - last < 0.1) {
+            } else if renderer.is_none() && view.last_frame.is_some_and(|last| now - last < 0.1) {
                 continue;
             }
             1.55 * now.sin()
         };
+        if let Some(renderer) = renderer {
+            if renderer.draw(x, &view, &mut images, &node.image) {
+                continue;
+            }
+            *native = None;
+        }
         let Some(mut image) = images.get_mut(&node.image) else { continue };
         let Some(data) = image.data.as_deref_mut() else { continue };
         Scene::new(x).render(&view, data);
@@ -263,6 +330,12 @@ mod tests {
             let before = pixels(&app);
             assert_eq!(before.len(), (WIDTH * HEIGHT * 4) as usize);
             assert!(before.chunks_exact(4).any(|p| p[0] != 0 && p[3] == 255));
+
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyT);
+            app.update();
+            assert!(app.world().non_send::<Option<native::Renderer>>().is_none());
+            assert_eq!(pixels(&app), before);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
 
             // No Time resource: any change must be from the control, not motion.
             app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
