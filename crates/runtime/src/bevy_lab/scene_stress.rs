@@ -76,8 +76,10 @@ fn setup(
                 tile.insert(MeshMaterial3d(white.clone()));
                 commands.spawn((
                     PointLight {color: Color::hsl(phase.to_degrees() % 360., 0.9, 0.5),
-                        intensity: 8000., range: spacing * 1.9, ..default()},
-                    Transform::from_xyz(x - 0.32 * angle.sin(), y, z + 0.32 * angle.cos()),
+                        // Keep each tile's illumination local. Summing neighboring
+                        // lights in extraction order produced unstable highlights.
+                        intensity: 8000., range: spacing * 0.49, ..default()},
+                    Transform::from_xyz(x - 0.18 * angle.sin(), y, z + 0.18 * angle.cos()),
                     Cell(phase), LAYER, ChildOf(root),
                 ));
             } else {
