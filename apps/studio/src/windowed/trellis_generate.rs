@@ -1005,7 +1005,6 @@ fn refine_direct3d(
 mod tests {
     use super::*;
 
-    #[test]
     fn candidate(name: &str) -> Generated {
         Generated {
             path: name.into(),
@@ -1043,6 +1042,7 @@ mod tests {
         assert!(result.reference_note.contains("incomplete: unavailable"));
     }
 
+    #[test]
     fn refinement_validates_inputs_before_requesting_weights() {
         let root = tempfile::tempdir().unwrap();
         let start_refinement = |mesh| {
@@ -1053,8 +1053,8 @@ mod tests {
                 Backend::Direct3d,
                 Budget::gib(0),
                 Resolution::R512,
-            )
                 false,
+            )
             .err()
             .expect("missing input should not start a worker")
         };
