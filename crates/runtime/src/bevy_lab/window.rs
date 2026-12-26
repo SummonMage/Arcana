@@ -126,7 +126,7 @@ fn open_windows(
                     window.title = format!("Arcana • Camera {}", index + 1);
                     window.resolution = (420, 320).into();
                 }
-                Demo::Capture => window.title = "Space • Capture to preview".into(),
+                Demo::Capture => window.title = "Space • Save PNG and preview".into(),
                 Demo::Displays => {
                     let Some((entity, monitor)) = displays.next() else {
                         break;
@@ -304,6 +304,10 @@ fn keyboard(
                           roots: Query<(), With<Node>>| {
                         let Some(mut images) = images else { return };
                         if roots.contains(root) {
+                            match save_capture(&frame.image, std::path::Path::new(".")) {
+                                Ok(path) => info!("Saved {}", path.display()),
+                                Err(e) => warn!("Cannot save screenshot: {e}"),
+                            }
                             let preview = images.add(frame.image.clone());
                             commands.entity(root).try_insert(ImageNode::new(preview));
                         }
@@ -313,6 +317,41 @@ fn keyboard(
             _ => {}
         }
     }
+}
+
+fn save_capture(image: &Image, dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind, Write};
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.clone().try_into_dynamic().map_err(Error::other)?
+        .write_to(&mut png, image::ImageFormat::Png).map_err(Error::other)?;
+    for i in 0..10_000 {
+        let path = dir.join(format!("screenshot-{i}.png"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(png.get_ref())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::new(ErrorKind::AlreadyExists, "screenshot slots full"))
+}
+
+#[test]
+fn captures_preserve_previous_files_and_encode_real_pixels() {
+    let dir = std::env::temp_dir().join(format!("arcana-screenshot-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let a = save_capture(&Image::default(), &dir).unwrap();
+    let original = std::fs::read(&a).unwrap();
+    let mut image = Image::default();
+    image.data.as_mut().unwrap()[0] = 47;
+    let b = save_capture(&image, &dir).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+    assert_eq!(image::open(&b).unwrap().into_rgba8().get_pixel(0, 0)[0], 47);
+    for path in [a,b] { std::fs::remove_file(path).unwrap(); }
+    std::fs::remove_dir(dir).unwrap();
 }
 
 fn drag(
