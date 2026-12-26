@@ -2,7 +2,6 @@
 use bevy::{
     camera::{visibility::RenderLayers, RenderTarget},
     input::{keyboard::KeyboardInput, mouse::MouseButtonInput},
-    math::CompassOctant,
     prelude::*,
     render::view::screenshot::{CapturedScreenshots, Screenshot, ScreenshotCaptured},
     window::{
@@ -11,6 +10,9 @@ use bevy::{
         WindowRef, WindowResized, WindowTheme,
     },
 };
+
+mod drag;
+use drag::Drag;
 
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Demo {
@@ -40,7 +42,7 @@ pub(super) fn plugin(app: &mut App) {
         (
             open_windows,
             keyboard,
-            mouse,
+            mouse.after(keyboard),
             close_windows,
             readouts.after(keyboard).after(mouse),
         ),
@@ -119,9 +121,7 @@ fn open_windows(
                             bevy::window::CompositeAlphaMode::PreMultiplied;
                     }
                 }
-                Demo::Drag => {
-                    label = "Drag inside to move\nDrag edges to resize • Esc closes".into();
-                }
+                Demo::Drag => window.title = "Move and resize • A / S / D".into(),
                 Demo::Settings => {
                     window.title = "Arcana • Window settings".into();
                     window.resolution = (720, 450).into();
@@ -131,7 +131,7 @@ fn open_windows(
                 Demo::Resize => window.title = "Resize • 1 / 2 / 3".into(),
                 Demo::Scale => {
                     window.title = "Scale override • Up / Down / Enter".into();
-                    window.resolution.set_scale_factor_override(Some(1.5));
+                    window.resolution.set_scale_factor_override(Some(1.0));
                 }
                 Demo::Views => {
                     window.title = format!("Arcana • Camera {}", index + 1);
@@ -168,6 +168,8 @@ fn open_windows(
                 .id();
             if demo == Demo::Settings {
                 commands.entity(sample).insert(CursorIcon::default());
+            } else if demo == Demo::Drag {
+                commands.entity(sample).insert(Drag::default());
             } else if demo == Demo::Resize {
                 commands.entity(sample).insert(LastResize::default());
             }
@@ -210,7 +212,9 @@ fn open_windows(
                     ));
                 }
             }
-            if !label.is_empty() || matches!(demo, Demo::Resize | Demo::Scale | Demo::Settings) {
+            if !label.is_empty()
+                || matches!(demo, Demo::Drag | Demo::Resize | Demo::Scale | Demo::Settings)
+            {
                 let y = if demo == Demo::Settings { -100.0 } else { 0.0 };
                 commands.spawn((
                     Readout(sample),
@@ -227,6 +231,7 @@ fn open_windows(
 }
 
 fn readouts(
+    drags: Query<Ref<Drag>>,
     events: Option<MessageReader<WindowResized>>,
     mut sizes: Query<&mut LastResize>,
     mut windows: Query<
@@ -252,7 +257,9 @@ fn readouts(
             continue;
         };
         let last = sizes.get_mut(owner.0).ok();
+        let drag = drags.get(owner.0).ok();
         if !window.is_changed()
+            && !drag.as_ref().is_some_and(|drag| drag.is_changed())
             && !cursor.is_changed()
             && !icon.as_ref().is_some_and(|icon| icon.is_changed())
             && !last.as_ref().is_some_and(|last| last.is_changed())
@@ -260,6 +267,10 @@ fn readouts(
             continue;
         }
         let message = match demo {
+            Demo::Drag => {
+                let Some(drag) = drag else { continue };
+                drag.readout(&window)
+            }
             Demo::Settings => {
                 if !window.focused && cursor.grab_mode != CursorGrabMode::None {
                     cursor.grab_mode = CursorGrabMode::None;
@@ -343,6 +354,7 @@ fn setting(key: KeyCode, window: &mut Window, cursor: &mut CursorOptions) {
 }
 
 fn keyboard(
+    mut drags: Query<&mut Drag>,
     mut commands: Commands,
     events: Option<MessageReader<KeyboardInput>>,
     mut windows: Query<(&Demo, &mut Window, &ChildOf, &mut CursorOptions), Without<PrimaryWindow>>,
@@ -374,18 +386,22 @@ fn keyboard(
                     }
                 }
             }
+            (Demo::Drag, code) => {
+                if let Ok(mut drag) = drags.get_mut(key.window) {
+                    drag.key(code);
+                }
+            }
             (Demo::Settings, key) => setting(key, &mut window, &mut cursor),
             (Demo::Resize, KeyCode::Digit1) => window.resolution.set(640., 360.),
             (Demo::Resize, KeyCode::Digit2) => window.resolution.set(800., 600.),
             (Demo::Resize, KeyCode::Digit3) => window.resolution.set(1920., 1080.),
             (Demo::Scale, key) => {
                 let current = window.resolution.scale_factor_override();
-                let scale = window.scale_factor();
                 let next = match key {
                     KeyCode::Enter if current.is_some() => None,
-                    KeyCode::Enter => Some(1.5),
-                    KeyCode::ArrowUp => Some((scale + 0.25).min(3.0)),
-                    KeyCode::ArrowDown => Some((scale - 0.25).max(1.0)),
+                    KeyCode::Enter => Some(1.0),
+                    KeyCode::ArrowUp => current.map(|scale| scale + 1.0),
+                    KeyCode::ArrowDown => current.map(|scale| (scale - 1.0).max(1.0)),
                     _ => continue,
                 };
                 window.resolution.set_scale_factor_override(next);
@@ -452,9 +468,9 @@ fn captures_preserve_previous_files_and_encode_real_pixels() {
 
 fn mouse(
     events: Option<MessageReader<MouseButtonInput>>,
+    mut drags: Query<&mut Drag>,
     mut windows: Query<(&Demo, &mut Window, Option<&mut CursorIcon>), Without<PrimaryWindow>>,
 ) {
-    use CompassOctant::*;
     let Some(mut events) = events else { return };
     for click in events.read().filter(|e| e.state.is_pressed()) {
         let Ok((&demo, mut window, icon)) = windows.get_mut(click.window) else {
@@ -476,36 +492,11 @@ fn mouse(
             *icon = CursorIcon::System(icons[next]);
             continue;
         }
-        if demo != Demo::Drag || click.button != MouseButton::Left {
-            continue;
+        if demo == Demo::Drag && click.button == MouseButton::Left {
+            if let Ok(mut drag) = drags.get_mut(click.window) {
+                drag.press(&mut window);
+            }
         }
-        let Some(p) = window.cursor_position() else {
-            continue;
-        };
-        let edge = |distance: f32, extent: f32| {
-            if distance < 16.0 {
-                -1
-            } else if distance > extent - 16.0 {
-                1
-            } else {
-                0
-            }
-        };
-        let direction = match (edge(p.x, window.width()), edge(p.y, window.height())) {
-            (-1, -1) => NorthWest,
-            (0, -1) => North,
-            (1, -1) => NorthEast,
-            (-1, 0) => West,
-            (1, 0) => East,
-            (-1, 1) => SouthWest,
-            (0, 1) => South,
-            (1, 1) => SouthEast,
-            _ => {
-                window.start_drag_move();
-                continue;
-            }
-        };
-        window.start_drag_resize(direction);
     }
 }
 
@@ -544,6 +535,90 @@ mod tests {
             text: None,
             repeat: false,
         });
+    }
+
+    #[test]
+    fn drag_uses_sample_keys_and_reports_backend_geometry_separately() {
+        use bevy::math::CompassOctant::*;
+
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<MouseButtonInput>()
+            .add_systems(Update, (keyboard, mouse, readouts).chain());
+        let world = app.world_mut();
+        let host = world.spawn((PrimaryWindow, Window::default())).id();
+        let sample = world
+            .spawn((Demo::Drag, Drag::default(), Window::default(), ChildOf(host)))
+            .id();
+        let label = world.spawn((Readout(sample), Text2d::default())).id();
+        let click = |app: &mut App, window| {
+            app.world_mut().write_message(MouseButtonInput {
+                window,
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            });
+            app.update();
+            let mut window = app.world_mut().get_mut::<Window>(window).unwrap();
+            (
+                window.internal.take_move_request(),
+                window.internal.take_resize_request(),
+            )
+        };
+        press(&mut app, host, KeyCode::KeyA);
+        assert_eq!(click(&mut app, host), (false, None));
+        assert_eq!(click(&mut app, sample), (true, None));
+        app.world_mut()
+            .get_mut::<Window>(sample)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(2., 100.)));
+        assert_eq!(click(&mut app, sample), (false, Some(West)));
+        press(&mut app, sample, KeyCode::KeyA);
+        assert_eq!(click(&mut app, sample), (false, Some(NorthWest)));
+        press(&mut app, sample, KeyCode::KeyD);
+        assert_eq!(click(&mut app, sample), (false, Some(North)));
+        press(&mut app, sample, KeyCode::KeyS);
+        assert_eq!(click(&mut app, sample), (false, Some(NorthWest)));
+
+        let mut window = app.world_mut().get_mut::<Window>(sample).unwrap();
+        window.position = WindowPosition::At(IVec2::new(-34, 50));
+        window.resolution.set_physical_resolution(590, 325);
+        app.update();
+        let result = &app.world().get::<Text2d>(label).unwrap().0;
+        assert!(result.contains("Last request: Resize NorthWest"));
+        assert!(result.contains("Position: -34, 50"));
+        assert!(result.contains("Size: 590 × 325 px"));
+        press(&mut app, sample, KeyCode::KeyA);
+        assert_eq!(click(&mut app, sample), (false, None));
+        press(&mut app, sample, KeyCode::KeyA);
+        assert_eq!(click(&mut app, sample), (false, Some(West)));
+    }
+
+    #[test]
+    fn scale_keys_step_by_one_only_while_overridden() {
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>().add_systems(Update, keyboard);
+        let world = app.world_mut();
+        let host = world.spawn((PrimaryWindow, Window::default())).id();
+        let sample = world
+            .spawn((Demo::Scale, Window::default(), ChildOf(host)))
+            .id();
+        press(&mut app, host, KeyCode::Enter);
+        for (key, expected) in [
+            (KeyCode::ArrowUp, None),
+            (KeyCode::Enter, Some(1.)),
+            (KeyCode::ArrowDown, Some(1.)),
+            (KeyCode::ArrowUp, Some(2.)),
+            (KeyCode::ArrowDown, Some(1.)),
+            (KeyCode::Enter, None),
+            (KeyCode::ArrowDown, None),
+        ] {
+            press(&mut app, sample, key);
+            app.update();
+            let window = app.world().get::<Window>(sample).unwrap();
+            assert_eq!(window.resolution.scale_factor_override(), expected);
+        }
+        let host = app.world().get::<Window>(host).unwrap();
+        assert_eq!(host.resolution.scale_factor_override(), None);
     }
 
     #[test]
