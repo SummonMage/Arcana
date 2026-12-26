@@ -988,16 +988,15 @@ fn refine_direct3d(
     let options = direct3d_v3::Options {
         seed,
         vulkan: budget.bytes() != 0,
-        // Bound host-side attention and decoder memory to the tested preview size.
-        max_tokens: 1024,
         ..Default::default()
     };
     if options.vulkan {
         modeling_gpu::detected_limit().verify(budget.0)?;
     }
+    let device = if options.vulkan { "Vulkan" } else { "CPU" };
     progress(Event::Phase(
         Phase::EncodeCoarse,
-        "Direct3D-V3 · Encoding reference".into(),
+        format!("Direct3D-V3 · Encoding reference ({device})"),
     ));
     let refined = direct3d_v3::refine_checked(
         &mesh,
@@ -1008,7 +1007,7 @@ fn refine_direct3d(
         |step, total| {
             progress(Event::Phase(
                 Phase::SampleCoarse,
-                format!("Direct3D-V3 · Refining geometry ({step}/{total})"),
+                format!("Direct3D-V3 · Refining geometry ({step}/{total}, {device})"),
             ));
             check_cancel(cancel)?;
             Ok(())
@@ -1018,14 +1017,16 @@ fn refine_direct3d(
     std::fs::create_dir_all(output)?;
     let temp = tempfile::NamedTempFile::new_in(output)?;
     direct3d_v3::io::save(temp.path(), &refined)?;
+    let bytes = super::trellis_mesh::smooth_generated_glb(&std::fs::read(temp.path())?)?;
+    std::fs::write(temp.path(), bytes)?;
     check_cancel(cancel)?;
     let path = output.join(format!("direct3d-{seed:08x}.glb"));
     temp.persist_noclobber(&path)?;
     Ok(Generated {
         path,
         resolution: options.resolution as u32,
-        topology: format!("Direct3D-V3 preview · {} triangles", refined.faces.len()),
         reference_note: String::new(),
+        topology: format!("Direct3D-V3 · {} triangles", refined.faces.len()),
     })
 }
 
