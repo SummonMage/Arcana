@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyCamera";
-pub const DESCRIBE: &str = r#"BevyCamera: one per scene, on any entity; overrides the existing camera, not its pose. Any nonempty subset of {"fov_degrees":60,"exposure_ev100":9.7,"tonemapping":"agx","bloom_intensity":0.15}. Vertical perspective FOV 10..150 degrees; EV100 0..18 (higher is darker); bloom 0..1 (0 disables). Tonemapping: linear, reinhard, reinhard_luminance, aces_fitted, agx, tony_mc_mapface, blender_filmic, khronos_pbr_neutral. Omitted fields keep camera defaults."#;
+pub const DESCRIBE: &str = r#"BevyCamera: one per scene, on any entity; overrides the existing camera, not its pose. Nonempty settings, e.g. {"fov_degrees":60,"exposure_ev100":9.7,"tonemapping":"agx","bloom_intensity":0.15,"fxaa":true,"msaa_samples":1,"chromatic_aberration":0.02,"focus_distance":4,"aperture_f_stops":1.4,"sharpen_strength":0.6,"vignette_intensity":0.5}. Vertical perspective FOV 10..150 degrees; EV100 0..18 (higher is darker). Tonemapping: linear, reinhard, reinhard_luminance, aces_fitted, agx, tony_mc_mapface, blender_filmic, khronos_pbr_neutral. Bloom, chromatic aberration, sharpening and vignette 0..1 (0 disables). FXAA boolean; true disables MSAA. msaa_samples 1 (off) or 4 (disables FXAA). Perspective depth of field: focus_distance 0 (off) or 0.001..100000 metres; optional aperture_f_stops 0.1..128 only with positive focus_distance (lower blurs more). Omitted effects keep camera defaults."#;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -26,13 +26,24 @@ pub struct Settings {
     pub exposure_ev100: Option<f64>,
     pub tonemapping: Option<Tone>,
     pub bloom_intensity: Option<f64>,
+    pub fxaa: Option<bool>,
+    pub msaa_samples: Option<u8>,
+    pub chromatic_aberration: Option<f64>,
+    pub focus_distance: Option<f64>,
+    pub aperture_f_stops: Option<f64>,
+    pub sharpen_strength: Option<f64>,
+    pub vignette_intensity: Option<f64>,
 }
 
 impl Settings {
     pub fn from_data(data: &Value) -> Option<Self> {
         // Reject positional structs, null Options and externally tagged enum objects.
         let fields = data.as_object()?;
-        if fields.is_empty() || !fields.values().all(|v| v.is_number() || v.is_string()) {
+        if fields.is_empty()
+            || !fields
+                .values()
+                .all(|v| v.is_number() || v.is_string() || v.is_boolean())
+        {
             return None;
         }
         let settings = Self::deserialize(data).ok()?;
@@ -43,9 +54,24 @@ impl Settings {
             && settings
                 .exposure_ev100
                 .is_none_or(|v| (0.0..=18.0).contains(&v))
+            && [
+                settings.bloom_intensity,
+                settings.chromatic_aberration,
+                settings.sharpen_strength,
+                settings.vignette_intensity,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|v| (0.0..=1.0).contains(&v))
+            // Use only sample counts guaranteed across Bevy's render backends.
+            && matches!(settings.msaa_samples, None | Some(1 | 4))
+            && !(settings.fxaa == Some(true) && settings.msaa_samples == Some(4))
             && settings
-                .bloom_intensity
-                .is_none_or(|v| (0.0..=1.0).contains(&v)))
+                .focus_distance
+                .is_none_or(|v| v == 0.0 || (0.001..=100_000.0).contains(&v))
+            && settings.aperture_f_stops.is_none_or(|v| {
+                (0.1..=128.0).contains(&v) && settings.focus_distance.is_some_and(|d| d > 0.0)
+            }))
         .then_some(settings)
     }
 }
@@ -85,6 +111,21 @@ mod tests {
     }
 
     #[test]
+    fn accepts_portable_anti_aliasing_and_effect_bounds() {
+        for data in [
+            json!({"fxaa":true}),
+            json!({"fxaa":false,"msaa_samples":4}),
+            json!({"fxaa":true,"msaa_samples":1}),
+            json!({"focus_distance":0.001,"aperture_f_stops":0.1}),
+            json!({"focus_distance":100000,"aperture_f_stops":128}),
+            json!({"focus_distance":0}),
+            json!({"chromatic_aberration":0.04,"sharpen_strength":0,"vignette_intensity":1}),
+        ] {
+            assert!(valid(&data), "{data}");
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_shapes_unknown_fields_and_out_of_range_values() {
         for bad in [
             json!(null),
@@ -102,6 +143,18 @@ mod tests {
             json!({"exposure_ev100":19}),
             json!({"bloom_intensity":-0.01}),
             json!({"bloom_intensity":1.00000001}),
+            json!({"fxaa":"true"}),
+            json!({"msaa_samples":2}),
+            json!({"msaa_samples":1.5}),
+            json!({"fxaa":true,"msaa_samples":4}),
+            json!({"focus_distance":1e-50}),
+            json!({"focus_distance":-1}),
+            json!({"focus_distance":0,"aperture_f_stops":2}),
+            json!({"focus_distance":3,"aperture_f_stops":0}),
+            json!({"aperture_f_stops":1.2}),
+            json!({"chromatic_aberration":1.00000001}),
+            json!({"sharpen_strength":-0.1}),
+            json!({"vignette_intensity":null,"fov_degrees":45}),
         ] {
             assert!(!valid(&bad), "{bad}");
         }
