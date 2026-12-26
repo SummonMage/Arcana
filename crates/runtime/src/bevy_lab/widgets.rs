@@ -392,7 +392,14 @@ fn scroll(c: &mut Commands, p: Entity, grab: bool, bars: bool) {
                 min_thumb_length: 28.,
             },
         )).id();
-        c.spawn((ChildOf(track), widgets::ScrollbarThumb::default(), BackgroundColor(ACTIVE)));
+        // With ghost_nodes, Bevy 0.20 only puts Node children on the UI picking
+        // stack. Keep the thumb out of flow; Scrollbar sets its final bounds.
+        c.spawn((
+            ChildOf(track),
+            widgets::ScrollbarThumb::default(),
+            Node { position_type: PositionType::Absolute, ..default() },
+            BackgroundColor(ACTIVE),
+        ));
     }
 }
 

@@ -300,9 +300,14 @@ fn scrollbars() {
         Node { left: px(100), ..panel(16., 100.) },
         widgets::Scrollbar { target: area, orientation: ControlOrientation::Vertical, min_thumb_length: 10. },
     )).id();
-    let thumb = app.world_mut().spawn((widgets::ScrollbarThumb::default(), ChildOf(track))).id();
+    let thumb = app.world_mut().spawn((
+        widgets::ScrollbarThumb::default(),
+        Node { position_type: PositionType::Absolute, ..default() },
+        ChildOf(track),
+    )).id();
     app.update();
     assert_eq!(rect(&app, thumb).height(), 25.);
+    assert!(app.world().resource::<bevy::ui::UiStack>().uinodes.contains(&thumb));
     let start = rect(&app, thumb).center();
     drag(&mut app, start, start + Vec2::Y * 50.);
     assert_eq!(rect(&app, content).min.y, -200.);
@@ -311,6 +316,31 @@ fn scrollbars() {
     app.update();
     assert_eq!(rect(&app, thumb).height(), 50.);
     assert_eq!(rect(&app, thumb).max.y, rect(&app, track).max.y);
+}
+
+#[test]
+fn scrollbar_lab_thumb_drag() {
+    let mut app = ui();
+    let world = app.world_mut();
+    let camera = world.query_filtered::<Entity, With<Camera2d>>().single(world).unwrap();
+    let scene = serde_json::from_value(serde_json::json!({
+        "name": "scrollbars", "entities": [{"id": "lab", "components": [
+            {"kind": "BevyLab", "data": {"id": "scrollbars", "caption": "Scroll"}}
+        ]}]
+    })).unwrap();
+    arcana_runtime::bevy_lab::spawn(&mut world.commands(), camera, &scene).unwrap();
+    world.flush();
+    app.update();
+    let world = app.world_mut();
+    let thumb = world.query_filtered::<Entity, With<widgets::ScrollbarThumb>>().single(world).unwrap();
+    let (track, bar) = world.query::<(Entity, &widgets::Scrollbar)>().single(world).unwrap();
+    let area = bar.target;
+    let start = rect(&app, thumb).center();
+    let middle = rect(&app, track).center();
+    assert!(start.y < middle.y);
+    drag(&mut app, start, middle);
+    assert!((rect(&app, thumb).center().y - middle.y).abs() < 1.);
+    assert!(app.world().get::<ScrollPosition>(area).unwrap().0.y > rect(&app, area).height());
 }
 
 #[test]
