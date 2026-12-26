@@ -1,0 +1,608 @@
+//! Interactive UI examples. State and observers live under the lab root, not in a shared demo.
+use bevy::{
+    input_focus::{
+        AutoFocus, InputFocus,
+        directional_navigation::{DirectionalNavigationMap, DirectionalNavigationPlugin},
+        tab_navigation::{TabGroup, TabIndex, TabNavigationPlugin},
+    },
+    math::CompassOctant,
+    picking::hover::Hovered,
+    prelude::*,
+    ui::{
+        Checked, InteractionDisabled, Pressed, Selected,
+        auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator},
+    },
+    ui_widgets as widgets,
+};
+
+const PANEL: Color = Color::srgb(0.055, 0.09, 0.15);
+const IDLE: Color = Color::srgb(0.14, 0.23, 0.34);
+const HOVER: Color = Color::srgb(0.21, 0.39, 0.55);
+const ACTIVE: Color = Color::srgb(0.02, 0.45, 0.42);
+const FOCUS: Color = Color::srgb(1.0, 0.76, 0.35);
+
+pub(super) fn plugin(app: &mut App) {
+    // DefaultPlugins provides focus dispatch and the headless widget plugins in both clients.
+    if !app.is_plugin_added::<TabNavigationPlugin>() {
+        app.add_plugins(TabNavigationPlugin);
+    }
+    if !app.is_plugin_added::<DirectionalNavigationPlugin>() {
+        app.add_plugins(DirectionalNavigationPlugin);
+    }
+    app.add_systems(Update, (paint, show_slider, show_tab, update_routes))
+        .add_systems(
+            Update,
+            navigate
+                .after(update_routes)
+                .run_if(resource_exists::<InputFocus>)
+                .run_if(resource_exists::<ButtonInput<KeyCode>>),
+        );
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    let setup: fn(&mut Commands, Entity) = match id {
+        "button" => |c, p| {
+            let status = text(c, p, "Activations: 0");
+            let button = counter(c, p, status, "Press me");
+            c.entity(button).insert(AutoFocus);
+        },
+        "ui_drag_and_drop" => tiles,
+        "vertical_slider" => levels,
+        "scroll" => |c, p| scroll(c, p, false, false),
+        "drag_to_scroll" => |c, p| scroll(c, p, true, false),
+        "scrollbars" => |c, p| scroll(c, p, false, true),
+        "headless_tree" => tree,
+        "headless_split_pane" => |c, p| panes(c, p, false),
+        "headless_tabs" => |c, p| tabs(c, p, &["Home", "Edit", "View"], false),
+        "dock" => |c, p| panes(c, p, true),
+        "standard_widgets" => |c, p| controls(c, p, false),
+        "standard_widgets_observers" => |c, p| controls(c, p, true),
+        "tab_navigation" => tab_order,
+        "directional_navigation" => |c, p| grid(c, p, false),
+        "directional_navigation_overrides" => |c, p| grid(c, p, true),
+        _ => return false,
+    };
+    let panel = commands.spawn((
+        ChildOf(root),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(22),
+            bottom: percent(3),
+            left: percent(7),
+            right: percent(7),
+            ..stack()
+        },
+        TabGroup::new(0),
+        Pickable::IGNORE,
+    )).id();
+    setup(commands, panel);
+    true
+}
+
+fn stack() -> Node {
+    Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::Center,
+        row_gap: px(10),
+        ..default()
+    }
+}
+
+fn row(c: &mut Commands, parent: Entity) -> Entity {
+    c.spawn((ChildOf(parent), Node {
+        column_gap: px(8),
+        align_items: AlignItems::Center,
+        ..default()
+    })).id()
+}
+
+fn text(c: &mut Commands, parent: Entity, value: &str) -> Entity {
+    c.spawn((
+        ChildOf(parent),
+        Text::new(value),
+        TextFont::from_font_size(17.),
+        Pickable::IGNORE,
+    )).id()
+}
+
+#[derive(Component)]
+struct Control;
+
+fn control(c: &mut Commands, parent: Entity, title: &str) -> Entity {
+    let entity = c.spawn((
+        ChildOf(parent),
+        Control,
+        Hovered::default(),
+        Node {
+            height: px(42),
+            min_width: px(76),
+            padding: UiRect::horizontal(px(14)),
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius::all(px(6)),
+            ..stack()
+        },
+        BackgroundColor(IDLE),
+        BorderColor::all(Color::NONE),
+    )).id();
+    text(c, entity, title);
+    entity
+}
+
+fn paint(
+    focus: Option<Res<InputFocus>>,
+    mut controls: Query<(
+        Entity, &Hovered, Has<Pressed>, Has<Selected>, Has<Checked>, Has<InteractionDisabled>,
+        &mut BackgroundColor, &mut BorderColor,
+    ), With<Control>>,
+) {
+    let focus = focus.and_then(|f| f.get());
+    for (e, hover, pressed, selected, checked, disabled, mut bg, mut border) in &mut controls {
+        let color = if disabled {
+            PANEL
+        } else if pressed {
+            Color::srgb(0.64, 0.32, 0.13)
+        } else if selected || checked {
+            ACTIVE
+        } else if hover.get() {
+            HOVER
+        } else {
+            IDLE
+        };
+        bg.set_if_neq(BackgroundColor(color));
+        border.set_if_neq(BorderColor::all(if focus == Some(e) { FOCUS } else { Color::NONE }));
+    }
+}
+
+#[derive(Component, Default)]
+struct Clicks(u32);
+
+fn counter(c: &mut Commands, parent: Entity, status: Entity, title: &'static str) -> Entity {
+    let button = control(c, parent, title);
+    c.entity(button)
+        .insert((widgets::Button, TabIndex(0), Clicks::default()))
+        .observe(move |on: On<widgets::Activate>, mut clicks: Query<&mut Clicks>, mut labels: Query<&mut Text>| {
+            if let (Ok(mut count), Ok(mut label)) = (clicks.get_mut(on.entity), labels.get_mut(status)) {
+                count.0 += 1;
+                label.0 = format!("{title}  /  Activations: {}", count.0);
+            }
+        });
+    button
+}
+
+fn controls(c: &mut Commands, p: Entity, events: bool) {
+    let status = text(c, p, if events { "Waiting for widget events" } else { "Activations: 0" });
+    let buttons = row(c, p);
+    let button = counter(c, buttons, status, "Press me");
+    c.entity(button).insert(AutoFocus);
+    let check = control(c, buttons, "Show grid");
+    c.entity(check)
+        .insert((widgets::Checkbox, TabIndex(0)))
+        .observe(widgets::checkbox_self_update);
+    let group = row(c, p);
+    c.entity(group)
+        .insert((widgets::RadioGroup, TabIndex(0)))
+        .observe(widgets::radio_self_update);
+    let mut radios = Vec::new();
+    for name in ["Low", "Medium", "High"] {
+        let radio = control(c, group, name);
+        c.entity(radio).insert(widgets::RadioButton);
+        radios.push((radio, name));
+    }
+    c.entity(radios[1].0).insert(Checked);
+    let slider = slider(c, p, false, 45.);
+    if events {
+        c.entity(check).observe(move |on: On<widgets::ValueChange<bool>>, mut labels: Query<&mut Text>| {
+            if let Ok(mut label) = labels.get_mut(status) {
+                label.0 = format!("Checkbox changed: {}", on.value);
+            }
+        });
+        c.entity(group).observe(move |on: On<widgets::ValueChange<Entity>>, mut labels: Query<&mut Text>| {
+            if let (Some((_, name)), Ok(mut label)) =
+                (radios.iter().find(|(e, _)| *e == on.value), labels.get_mut(status)) {
+                label.0 = format!("Radio selected: {name}");
+            }
+        });
+        c.entity(slider).observe(move |on: On<widgets::ValueChange<f32>>, mut labels: Query<&mut Text>| {
+            if let Ok(mut label) = labels.get_mut(status) {
+                label.0 = format!("Slider changed: {:.0}", on.value);
+            }
+        });
+    }
+}
+
+#[derive(Component)]
+struct Meter {
+    thumb: Entity,
+    label: Entity,
+    vertical: bool,
+}
+
+fn levels(c: &mut Commands, p: Entity) {
+    let group = row(c, p);
+    for value in [20., 65., 90.] {
+        slider(c, group, true, value);
+    }
+    slider(c, p, false, 50.);
+}
+
+fn slider(c: &mut Commands, parent: Entity, vertical: bool, value: f32) -> Entity {
+    let group = c.spawn((ChildOf(parent), Node {
+        flex_direction: if vertical { FlexDirection::Column } else { FlexDirection::Row },
+        column_gap: px(12),
+        ..stack()
+    })).id();
+    let label = text(c, group, "");
+    c.entity(label).insert(Node { width: px(46), ..default() });
+    let (width, height) = if vertical { (32., 170.) } else { (226., 28.) };
+    let track = c.spawn((
+        ChildOf(group),
+        Node { width: px(width), height: px(height), ..default() },
+        BackgroundColor(IDLE),
+        widgets::Slider {
+            track_click: widgets::TrackClick::Snap,
+            orientation: if vertical { widgets::SliderOrientation::Vertical } else { widgets::SliderOrientation::Horizontal },
+        },
+        widgets::SliderValue(value),
+        widgets::SliderRange::new(0., 100.),
+        widgets::SliderStep(1.),
+        TabIndex(0),
+    )).observe(widgets::slider_self_update).id();
+    // Percent travel is measured inside a rail one thumb shorter than the track.
+    let rail = c.spawn((ChildOf(track), Pickable::IGNORE, Node {
+        position_type: PositionType::Absolute,
+        width: px(if vertical { width } else { width - 18. }),
+        height: px(if vertical { height - 18. } else { height }),
+        ..default()
+    })).id();
+    let thumb = c.spawn((
+        ChildOf(rail),
+        widgets::SliderThumb,
+        Node {
+            position_type: PositionType::Absolute,
+            width: px(if vertical { width } else { 18. }),
+            height: px(if vertical { 18. } else { height }),
+            ..default()
+        },
+        BackgroundColor(ACTIVE),
+    )).id();
+    c.entity(track).insert(Meter { thumb, label, vertical });
+    track
+}
+
+fn show_slider(
+    meters: Query<(&Meter, &widgets::SliderValue), Changed<widgets::SliderValue>>,
+    mut nodes: Query<&mut Node>,
+    mut labels: Query<&mut Text>,
+) {
+    for (meter, value) in &meters {
+        if let Ok(mut node) = nodes.get_mut(meter.thumb) {
+            if meter.vertical {
+                node.top = percent(100. - value.0);
+            } else {
+                node.left = percent(value.0);
+            }
+        }
+        if let Ok(mut label) = labels.get_mut(meter.label) {
+            label.0 = format!("{:.0}%", value.0);
+        }
+    }
+}
+
+#[derive(Component)]
+struct Tile;
+
+fn tiles(c: &mut Commands, p: Entity) {
+    let board = c.spawn((ChildOf(p), Node {
+        display: Display::Grid,
+        row_gap: px(6),
+        column_gap: px(6),
+        ..default()
+    })).id();
+    for i in 0..12 {
+        let tile = c.spawn((
+            ChildOf(board),
+            Tile,
+            Node {
+                width: px(72),
+                height: px(64),
+                grid_row: GridPlacement::start(i / 4 + 1),
+                grid_column: GridPlacement::start(i % 4 + 1),
+                ..stack()
+            },
+            Pickable { should_block_lower: false, is_hoverable: true },
+            BackgroundColor(if (i + i / 4) % 2 == 0 { ACTIVE } else { IDLE }),
+            GlobalZIndex::default(),
+        ))
+        .observe(|on: On<PointerDrag>, mut tiles: Query<(&mut UiTransform, &mut GlobalZIndex), With<Tile>>| {
+            if let Ok((mut transform, mut z)) = tiles.get_mut(on.event_target()) {
+                transform.translation = Val2::px(on.distance.x, on.distance.y);
+                z.0 = 1;
+            }
+        })
+        .observe(|on: On<PointerDragEnd>, mut tiles: Query<(&mut UiTransform, &mut GlobalZIndex), With<Tile>>| {
+            if let Ok((mut transform, mut z)) = tiles.get_mut(on.event_target()) {
+                transform.translation = Val2::ZERO;
+                z.0 = 0;
+            }
+        })
+        .observe(|on: On<PointerDragDrop>, mut tiles: Query<&mut Node, With<Tile>>| {
+            if let Ok([mut a, mut b]) = tiles.get_many_mut([on.event_target(), on.dropped]) {
+                std::mem::swap(&mut a.grid_row, &mut b.grid_row);
+                std::mem::swap(&mut a.grid_column, &mut b.grid_column);
+            }
+        }).id();
+        text(c, tile, &(i + 1).to_string());
+    }
+}
+
+fn scroll(c: &mut Commands, p: Entity, grab: bool, bars: bool) {
+    let frame = row(c, p);
+    let list = c.spawn((
+        ChildOf(frame),
+        Node {
+            width: px(298),
+            height: px(240),
+            overflow: Overflow::scroll_y(),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        },
+        ScrollPosition::default(),
+        BackgroundColor(PANEL),
+    ))
+    .observe(|on: On<PointerScroll>, mut positions: Query<&mut ScrollPosition>| {
+        if let Ok(mut pos) = positions.get_mut(on.event_target()) {
+            let scale = match on.unit {
+                bevy::input::mouse::MouseScrollUnit::Line => 32.,
+                bevy::input::mouse::MouseScrollUnit::Pixel => 1.,
+            };
+            pos.0.y -= on.y * scale;
+        }
+    }).id();
+    if grab {
+        c.entity(list).observe(|on: On<PointerDrag>, mut positions: Query<&mut ScrollPosition>| {
+            if let Ok(mut pos) = positions.get_mut(on.event_target()) {
+                pos.0.y -= on.delta.y;
+            }
+        });
+    }
+    for i in 1..=32 {
+        let stripe = c.spawn((
+            ChildOf(list),
+            Pickable::IGNORE,
+            Node {
+                height: px(40),
+                flex_shrink: 0.,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(px(14)),
+                ..default()
+            },
+            BackgroundColor(if i % 2 == 0 { IDLE } else { PANEL }),
+        )).id();
+        text(c, stripe, &format!("Item  {i:02}"));
+    }
+    if bars {
+        let track = c.spawn((
+            ChildOf(frame),
+            Node { width: px(20), height: px(240), ..default() },
+            BackgroundColor(IDLE),
+            widgets::Scrollbar {
+                target: list,
+                orientation: widgets::ControlOrientation::Vertical,
+                min_thumb_length: 28.,
+            },
+        )).id();
+        c.spawn((ChildOf(track), widgets::ScrollbarThumb::default(), BackgroundColor(ACTIVE)));
+    }
+}
+
+fn tree(c: &mut Commands, p: Entity) {
+    let list = c.spawn((ChildOf(p), Node {
+        align_items: AlignItems::Start,
+        ..stack()
+    }, widgets::ListBox)).observe(widgets::listbox_update_selection).id();
+    let camera = control(c, list, "Camera");
+    c.entity(camera).insert((widgets::ListItem, Selected));
+    for (name, items) in [("Scene", ["Ground", "Player"]), ("Lights", ["Key light", "Fill light"])] {
+        let toggle = control(c, list, name);
+        let branch = c.spawn((ChildOf(list), Node {
+            display: Display::None,
+            margin: UiRect::left(px(32)),
+            align_items: AlignItems::Start,
+            ..stack()
+        })).id();
+        for title in items {
+            let item = control(c, branch, title);
+            c.entity(item).insert(widgets::ListItem);
+        }
+        c.entity(toggle)
+            .insert((widgets::Checkbox, TabIndex(0)))
+            .observe(widgets::checkbox_self_update)
+            .observe(move |change: On<widgets::ValueChange<bool>>, mut nodes: Query<&mut Node>| {
+                if let Ok(mut node) = nodes.get_mut(branch) {
+                    node.display = if change.value { Display::Flex } else { Display::None };
+                }
+            });
+    }
+}
+
+fn panes(c: &mut Commands, p: Entity, dock: bool) {
+    let container = c.spawn((ChildOf(p), Node {
+        width: percent(96),
+        max_width: px(760),
+        height: percent(75),
+        ..default()
+    })).id();
+    let pane = Node {
+        overflow: Overflow::clip(),
+        min_width: px(110),
+        ..stack()
+    };
+    let left = c.spawn((ChildOf(container), Node {
+        flex_basis: percent(48),
+        ..pane.clone()
+    }, BackgroundColor(PANEL))).id();
+    c.spawn((ChildOf(container), Node {
+        width: px(12),
+        flex_shrink: 0.,
+        ..default()
+    }, BackgroundColor(ACTIVE)))
+        .observe(move |on: On<PointerDrag>, sizes: Query<&ComputedNode>, mut nodes: Query<&mut Node>| {
+            let Ok([outer, inner]) = sizes.get_many([container, left]) else { return };
+            let width = outer.size().x * outer.inverse_scale_factor();
+            let current = inner.size().x * inner.inverse_scale_factor();
+            if let Ok(mut pane) = nodes.get_mut(left) {
+                pane.flex_basis = px((current + on.delta.x).clamp(110., (width - 122.).max(110.)));
+            }
+        });
+    let right = c.spawn((ChildOf(container), Node { flex_grow: 1., flex_basis: px(0), ..pane }, BackgroundColor(Color::srgb(0.08, 0.14, 0.22)))).id();
+    if dock {
+        tabs(c, left, &["Scene", "Assets"], true);
+        tabs(c, right, &["Inspector", "Log"], true);
+    } else {
+        text(c, left, "Left pane");
+        text(c, right, "Right pane");
+    }
+}
+
+#[derive(Component)]
+struct Pages {
+    body: Entity,
+    dock: bool,
+}
+
+#[derive(Component)]
+struct Page(&'static str);
+
+fn tabs(c: &mut Commands, p: Entity, titles: &[&'static str], dock: bool) {
+    let list = row(c, p);
+    let body = text(c, p, "");
+    c.entity(list)
+        .insert((widgets::TabList::default(), Pages { body, dock }))
+        .observe(widgets::tablist_self_update);
+    if dock {
+        c.entity(p).observe(move |on: On<PointerDragDrop>,
+                                  pages: Query<&ChildOf, With<Page>>,
+                                  strips: Query<&Pages>,
+                                  children: Query<&Children>,
+                                  mut selected: Query<&mut widgets::SelectedTab>,
+                                  mut commands: Commands| {
+            let Ok(parent) = pages.get(on.dropped) else { return };
+            let from = parent.parent();
+            if from == list || !strips.get(from).is_ok_and(|s| s.dock) {
+                return;
+            }
+            if let Ok([mut source, mut dest]) = selected.get_many_mut([from, list]) {
+                if source.0 == Some(on.dropped) {
+                    source.0 = children.get(from).ok().and_then(|items| items.iter().find(|&child| child != on.dropped));
+                }
+                dest.0 = Some(on.dropped);
+                commands.entity(on.dropped).insert(ChildOf(list));
+            }
+        });
+    }
+    for (i, &title) in titles.iter().enumerate() {
+        let tab = control(c, list, title);
+        c.entity(tab).insert((widgets::Tab, Page(title)));
+        if i == 0 {
+            c.entity(list).insert(widgets::SelectedTab(Some(tab)));
+            if !dock {
+                c.entity(tab).insert(AutoFocus);
+            }
+        }
+    }
+}
+
+fn show_tab(
+    lists: Query<(&Pages, &widgets::SelectedTab), Changed<widgets::SelectedTab>>,
+    tabs: Query<&Page>,
+    mut labels: Query<&mut Text>,
+) {
+    for (pages, selected) in &lists {
+        let body = match selected.0.and_then(|e| tabs.get(e).ok()).map(|page| page.0) {
+            Some("Scene") => "Camera   /   Cube   /   Light",
+            Some("Inspector") => "Transform   /   0, 0, 0",
+            Some("Assets") => "Meshes   /   Materials",
+            Some("Log") => "Scene loaded",
+            Some("Home") => "Welcome to the workspace",
+            Some("Edit") => "Cut   /   Copy   /   Paste",
+            Some("View") => "Perspective   /   Orthographic",
+            _ => "Drop a tab here",
+        };
+        if let Ok(mut text) = labels.get_mut(pages.body) {
+            text.0 = body.into();
+        }
+    }
+}
+
+fn tab_order(c: &mut Commands, p: Entity) {
+    let status = text(c, p, "Tab / Shift+Tab    |    Space to activate");
+    let group = row(c, p);
+    for (i, title) in ["First", "Disabled", "Second", "Third"].into_iter().enumerate() {
+        let e = counter(c, group, status, title);
+        if i == 0 {
+            c.entity(e).insert(AutoFocus);
+        } else if i == 1 {
+            c.entity(e).insert((InteractionDisabled, TabIndex(-1)));
+        }
+    }
+}
+
+#[derive(Component)]
+struct GridButton;
+
+#[derive(Component)]
+struct Route(CompassOctant, Entity);
+
+fn grid(c: &mut Commands, p: Entity, wrap: bool) {
+    let status = text(c, p, if wrap { "Left / Right wrap across each row" } else { "Arrow keys to navigate" });
+    for names in [["A", "B", "C"], ["D", "E", "F"], ["G", "H", "I"]] {
+        let line = row(c, p);
+        let [left, _, right] = names.map(|name| {
+            let e = counter(c, line, status, name);
+            c.entity(e).insert((GridButton, AutoDirectionalNavigation::default()));
+            if name == "A" {
+                c.entity(e).insert(AutoFocus);
+            }
+            e
+        });
+        if wrap {
+            c.entity(left).insert(Route(CompassOctant::West, right));
+            c.entity(right).insert(Route(CompassOctant::East, left));
+        }
+    }
+}
+
+fn update_routes(
+    mut map: ResMut<DirectionalNavigationMap>,
+    added: Query<(Entity, &Route), Added<Route>>,
+    mut removed: RemovedComponents<Route>,
+) {
+    for e in removed.read() {
+        map.remove(e);
+    }
+    for (e, route) in &added {
+        map.add_edge(e, route.1, route.0);
+    }
+}
+
+fn navigate(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Query<(), With<GridButton>>,
+    mut nav: AutoDirectionalNavigator,
+) {
+    if !nav.input_focus().is_some_and(|e| buttons.contains(e)) {
+        return;
+    }
+    for (key, direction) in [
+        (KeyCode::ArrowLeft, CompassOctant::West),
+        (KeyCode::ArrowRight, CompassOctant::East),
+        (KeyCode::ArrowUp, CompassOctant::North),
+        (KeyCode::ArrowDown, CompassOctant::South),
+    ] {
+        if keys.just_pressed(key) {
+            let _ = nav.navigate(direction);
+            break;
+        }
+    }
+}
