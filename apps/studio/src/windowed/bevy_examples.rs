@@ -4,6 +4,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+mod inputs;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Search {
@@ -78,6 +80,27 @@ pub(super) fn starter(id: &str) -> Option<Value> {
     };
     let mesh = json!({"kind":"BevyMesh","data":{"shape":"cuboid","color":[0.18,0.62,0.96]}});
     match id {
+        "easing_functions" => {
+            for (i, ease) in [
+                "linear",
+                "quad_in",
+                "quad_out",
+                "sine_in_out",
+                "cubic_in_out",
+                "smoothstep",
+                "bounce_out",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = (3.0 - i as f32) * 0.55;
+                add(json!([
+                    {"kind":"Transform","data":{"translation":[0,y,0],"scale":[0.4,0.4,0.4]}},
+                    {"kind":"BevyMesh","data":{"shape":"sphere","color":[0.2+i as f32*0.1,0.65,1],"unlit":true}},
+                    {"kind":"BevyMotion","data":{"path":{"points":[[-2,0,0],[2,0,0]],"seconds":1.6,"ease":ease}}}
+                ]));
+            }
+        }
         "3d_shapes" | "2d_shapes" => {
             let shapes = if id == "3d_shapes" {
                 [
@@ -126,7 +149,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             };
             add(json!([mesh,{"kind":"BevyMotion","data":data}]));
         }
-        "keyboard_input" | "keyboard_input_events" => {
+        "keyboard_input" => {
             add(json!([mesh,{"kind":"BevyControls","data":{"bindings":[
             {"key":"ArrowLeft","translate":[-2,0,0]},{"key":"ArrowRight","translate":[2,0,0]},
             {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}]))
@@ -205,7 +228,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 "background":[0.12,0.18,0.35,0.65],"radius":12,"padding":16}]}}]),
             );
         }
-        _ => return None,
+        _ => return inputs::starter(id),
     }
     Some(Value::Array(operations))
 }

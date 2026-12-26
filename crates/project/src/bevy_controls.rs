@@ -1,16 +1,17 @@
-//! Bounded, data-only keyboard bindings for a mesh. No engine input dependency.
+//! Bounded, data-only keyboard and mouse bindings for a mesh. No engine input dependency.
 
 use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyControls";
-pub const DESCRIBE: &str = r#"BevyControls: {"bindings":[{"key":"KeyW","translate":[0,0,-3]},{"key":"KeyQ","rotate":[0,90,0]},{"key":"KeyE","scale":1},{"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-5,-5,-5],"max":[5,5,5]},"scale_bounds":[0.1,10]}
-Use 1..32 distinct physical keys: KeyA..KeyZ, Digit0..Digit9, ArrowUp/Down/Left/Right, Space, Enter, ShiftLeft/Right, Minus, Equal. Combine actions on one key. While held: translate [x,y,z] in world units/s (±10000), rotate [x,y,z] in local degrees/s (±3600), scale in doublings/s (±8; -1 halves in a second). toggle_visibility:true fires once per press. Optional translation_bounds default to ±1000000 per axis; optional scale_bounds default to [0.001,1000] per axis. Bounds must be within these limits. Only visibility-only bindings can coexist with BevyMotion."#;
+pub const DESCRIBE: &str = r#"BevyControls: {"bindings":[{"key":"KeyW","translate":[0,0,-3]},{"key":"MouseLeft","chord":["ShiftLeft"],"trigger":"pressed","rotate":[0,90,0]},{"key":"KeyE","scale":1},{"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-5,-5,-5],"max":[5,5,5]},"scale_bounds":[0.1,10]}
+Use 1..32 bindings. Physical inputs: KeyA..KeyZ, Digit0..Digit9, ArrowUp/Down/Left/Right, Space, Enter, ShiftLeft/Right, ControlLeft/Right, Minus, Equal, MouseLeft/Right/Middle/Back/Forward. Optional chord: 1..3 additional inputs that must all be down. Combine actions for the same key, chord and trigger. Matching bindings add together.
+trigger held (default): translate [x,y,z] in world units/s (±10000), rotate [x,y,z] in local degrees/s (±3600), scale in doublings/s (±8; -1 halves in a second). trigger pressed or released: apply those amounts once per key press or release instead of per second. toggle_visibility:true fires once on press (on release for released). Optional translation_bounds default to ±1000000 per axis; optional scale_bounds default to [0.001,1000] per axis. Bounds must be within these limits. Only visibility-only bindings can coexist with BevyMotion."#;
 
 pub const SCALE_LIMITS: [f32; 2] = [0.001, 1000.0];
 const POSITION_LIMIT: f32 = 1e6;
 
-// The runtime exhaustively maps these to Bevy's physical KeyCode variants.
+// The runtime exhaustively maps these to Bevy's KeyCode and MouseButton variants.
 #[rustfmt::skip]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum Key {
@@ -18,13 +19,27 @@ pub enum Key {
     KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
     ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Space, Enter, ShiftLeft, ShiftRight,
-    Minus, Equal,
+    ControlLeft, ControlRight, Minus, Equal,
+    MouseLeft, MouseRight, MouseMiddle, MouseBack, MouseForward,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Trigger {
+    #[default]
+    Held,
+    Pressed,
+    Released,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub key: Key,
+    #[serde(default)]
+    pub chord: Vec<Key>,
+    #[serde(default)]
+    pub trigger: Trigger,
     #[serde(default)]
     pub translate: [f32; 3],
     #[serde(default)]
@@ -60,12 +75,24 @@ pub struct Controls {
 }
 
 impl Binding {
+    fn same_input(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.trigger == other.trigger
+            && self.chord.len() == other.chord.len()
+            && self.chord.iter().all(|key| other.chord.contains(key))
+    }
+
     fn changes_transform(&self) -> bool {
         self.translate != [0.0; 3] || self.rotate != [0.0; 3] || self.scale != 0.0
     }
 
     fn valid(&self) -> bool {
         (self.changes_transform() || self.toggle_visibility)
+            && self
+                .chord
+                .iter()
+                .enumerate()
+                .all(|(i, key)| *key != self.key && !self.chord[..i].contains(key))
             && self.translate.iter().all(|v| v.abs() <= 10_000.0)
             && self.rotate.iter().all(|v| v.abs() <= 3600.0)
             && self.scale.abs() <= 8.0
@@ -86,7 +113,15 @@ impl Controls {
         // unit variants and explicit nulls in the authoring format.
         let bindings = data.get("bindings")?.as_array()?;
         if !(1..=32).contains(&bindings.len())
-            || bindings.iter().any(|b| !b["key"].is_string())
+            || bindings.iter().any(|b| {
+                !b["key"].is_string()
+                    || b.get("trigger").is_some_and(|v| !v.is_string())
+                    || b.get("chord").is_some_and(|v| {
+                        !v.as_array().is_some_and(|keys| {
+                            (1..=3).contains(&keys.len()) && keys.iter().all(Value::is_string)
+                        })
+                    })
+            })
             || data
                 .get("translation_bounds")
                 .is_some_and(|v| !v.is_object())
@@ -96,7 +131,7 @@ impl Controls {
         }
         let controls = Self::deserialize(data).ok()?;
         for (i, binding) in controls.bindings.iter().enumerate() {
-            if !binding.valid() || controls.bindings[..i].iter().any(|b| b.key == binding.key) {
+            if !binding.valid() || controls.bindings[..i].iter().any(|b| b.same_input(binding)) {
                 return None;
             }
         }
@@ -159,6 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn bevy_controls_checks_chords_and_trigger_identity() {
+        let press =
+            json!({"key":"MouseLeft","chord":["ControlLeft","KeyA"],"trigger":"pressed","scale":1});
+        let release = json!({"key":"MouseLeft","chord":["ControlLeft","KeyA"],"trigger":"released","scale":-1});
+        assert!(valid(&json!({"bindings":[press,release]})));
+        let reordered = json!({"key":"MouseLeft","chord":["KeyA","ControlLeft"],"trigger":"pressed","scale":-1});
+        assert!(!valid(&json!({"bindings":[press,reordered]})));
+        for chord in [
+            json!(null),
+            json!([]),
+            json!(["MouseLeft"]),
+            json!(["KeyA", "KeyA"]),
+            json!(["KeyA", "KeyB", "KeyC", "KeyD"]),
+            json!(["Unknown"]),
+            json!([{"KeyA":null}]),
+        ] {
+            let mut bad = press.clone();
+            bad["chord"] = chord;
+            assert!(!valid(&json!({"bindings":[bad]})), "{bad}");
+        }
+    }
+
+    #[test]
     fn bevy_controls_rejects_ambiguous_or_unusable_bindings() {
         let key = json!({"key":"KeyA","scale":1});
         for bad in [
@@ -175,6 +233,9 @@ mod tests {
             json!(["Space", [1, 0, 0]]),
             json!({"key":"W","scale":1}),
             json!({"key":{"KeyW":null},"scale":1}),
+            json!({"key":"MouseOther","scale":1}),
+            json!({"key":"MouseLeft","trigger":"repeat","scale":1}),
+            json!({"key":"KeyW","trigger":{"pressed":null},"scale":1}),
             json!({"key":"KeyW","translate":[0,0,0]}),
             json!({"key":"KeyW","translate":[1,2]}),
             json!({"key":"KeyW","translate":[1e99,0,0]}),
