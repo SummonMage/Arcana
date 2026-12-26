@@ -2,6 +2,7 @@
 use bevy::{
     asset::RenderAssetUsages,
     camera::{visibility::RenderLayers, RenderTarget},
+    color::palettes::css::GRAY,
     core_pipeline::{
         mip_generation::{
             generate_mips_for_phase, MipGenerationJobs, MipGenerationPhaseId, MipGenerationPipelines,
@@ -39,6 +40,7 @@ pub(super) fn plugin(app: &mut App) {
         (
             animate,
             fit_canvas,
+            fit_pixels.run_if(any_with_component::<PixelGrid>),
             paint.run_if(any_with_component::<Brush>),
             adjust_bloom.run_if(any_with_component::<Glow>),
             regenerate.run_if(any_with_component::<Mips>),
@@ -90,7 +92,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
 struct Canvas(Entity);
 
 fn fit_canvas(
-    roots: Query<(&Canvas, &ComputedNode), Or<(Added<Canvas>, Changed<ComputedNode>)>>,
+    roots: Query<(&Canvas, &ComputedNode), (Without<PixelGrid>, Or<(Added<Canvas>, Changed<ComputedNode>)>)>,
     mut nodes: Query<&mut Node>,
 ) {
     for (canvas, layout) in &roots {
@@ -383,7 +385,7 @@ enum Motion {
     Translate,
     Rotate,
     Scale,
-    Orbit(f32),
+    Spin,
 }
 
 fn text(world: &mut World, root: Entity, _: Entity) {
@@ -424,33 +426,125 @@ fn animate(time: Res<Time>, mut items: Query<(&Motion, &mut Transform)>) {
             Motion::Translate => transform.translation.x = -236. + t.sin() * 42.,
             Motion::Rotate => transform.rotation = Quat::from_rotation_z(t.sin() * 0.65),
             Motion::Scale => transform.scale = Vec3::splat(1. + 0.4 * t.sin()),
-            Motion::Orbit(unit) => {
-                transform.translation.x = (-40. + 12. * t.cos()) * unit;
-                transform.translation.y = 12. * t.sin() * unit;
-                transform.rotation = Quat::from_rotation_z(t);
-            }
+            Motion::Spin => transform.rotate_z(time.delta_secs()),
         }
     }
 }
 
-fn pixels(world: &mut World, root: Entity, _: Entity) {
-    let (_, target) = surface(world, root, WIDTH / 5, HEIGHT / 5, EXTRA, -2);
-    world.spawn((
-        ChildOf(root),
-        MAIN,
-        Sprite::from_image(target),
-        Transform::from_xyz(0., 0., -1.).with_scale(Vec3::splat(5.)),
+const GRID: UVec2 = UVec2::new(160, 90);
+
+#[derive(Component)]
+struct PixelGrid {
+    outer: Entity,
+}
+
+// The two 16×12 pixel birds use the same mask with the dark and light grays swapped.
+// Keep it local so a studio project doesn't need the upstream example asset directory.
+fn pixel_bird(body: u8, wing: u8) -> Image {
+    let mask = concat!(
+        "........BBB.....",
+        ".......BB.BB....",
+        "..BBBB.BBBBmmm..",
+        "...BBBBBBBBm.m..",
+        "....BBBBBBBBmmm.",
+        "...BBBBBBBBBmWWW",
+        ".BBBBBBBBBBBmW.W",
+        "BBBBBBBBBBBBmWWW",
+        "......BBBBBBmW.W",
+        "......BBBBBmWW..",
+        ".....BBBBBWWW...",
+        "...BBBBB........",
+    );
+    let bytes = mask.bytes().flat_map(|pixel| {
+        let shade = match pixel {
+            b'B' => body,
+            b'W' => wing,
+            b'm' => 117,
+            _ => return [0; 4],
+        };
+        [shade, shade, shade, 255]
+    }).collect();
+    let mut image = Image::new(
+        Extent3d { width: 16, height: 12, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        bytes,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::all(),
+    );
+    image.sampler = ImageSampler::nearest();
+    image
+}
+
+fn pixel_scale(size: UVec2) -> f32 {
+    // A target smaller than the grid clips at 1× instead of dividing by zero.
+    1. / (size / GRID).min_element().max(1) as f32
+}
+
+fn pixels(world: &mut World, root: Entity, outer: Entity) {
+    let (inner, target) = surface(world, root, GRID.x, GRID.y, EXTRA, -2);
+    world.entity_mut(inner).insert(Msaa::Off);
+    world.get_mut::<Camera>(inner).unwrap().clear_color = ClearColorConfig::Custom(GRAY.into());
+    world.entity_mut(outer).insert((
+        Msaa::Off,
+        Projection::Orthographic(OrthographicProjection {
+            scale: pixel_scale(UVec2::new(WIDTH, HEIGHT)),
+            ..OrthographicProjection::default_2d()
+        }),
     ));
-    for (layer, unit) in [(EXTRA, 1.), (MAIN, -5.)] {
+    world.entity_mut(root).insert(PixelGrid { outer });
+    world.spawn((ChildOf(root), MAIN, Sprite::from_image(target)));
+    for (layer, y, bird) in [(EXTRA, 20., pixel_bird(195, 40)), (MAIN, -20., pixel_bird(40, 195))] {
+        let image = world.resource_mut::<Assets<Image>>().add(bird);
         world.spawn((
             ChildOf(root),
             layer,
-            Sprite::from_color(GOLD, Vec2::new(21., 13.) * f32::abs(unit)),
-            Motion::Orbit(unit),
+            Sprite::from_image(image),
+            Transform::from_xyz(-45., y, 2.),
+            Motion::Spin,
         ));
     }
-    label(world, root, "160 x 90  /  nearest", -200., -166.);
-    label(world, root, "800 x 450  /  native", 200., -166.);
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(Capsule2d::default());
+    let material = world.resource_mut::<Assets<ColorMaterial>>().add(Color::BLACK);
+    world.spawn((
+        ChildOf(root),
+        EXTRA,
+        Mesh2d(mesh),
+        MeshMaterial2d(material),
+        Transform::from_xyz(25., 0., 2.).with_scale(Vec3::splat(32.)),
+        Motion::Spin,
+    ));
+}
+
+// The HUD can target an editor viewport or an offscreen preview image. Keep the
+// outer pass at its physical size: stretching a fixed 800×450 image blurs both layers.
+fn fit_pixels(
+    roots: Query<(&PixelGrid, &ComputedNode, Option<&UiTargetCamera>)>,
+    cameras: Query<(&Camera, &RenderTarget)>,
+    mut projections: Query<&mut Projection>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    for (grid, layout, ui_camera) in &roots {
+        let size = ui_camera.and_then(|ui| cameras.get(ui.entity()).ok())
+            .and_then(|(camera, target)| {
+                camera.viewport.as_ref().map(|view| view.physical_size)
+                    .or_else(|| images.get(target.as_image()?).map(Image::size))
+                    .or_else(|| camera.physical_viewport_size())
+            })
+            .unwrap_or_else(|| layout.size().as_uvec2());
+        let Ok((_, target)) = cameras.get(grid.outer) else { continue };
+        let Some(handle) = target.as_image() else { continue };
+        if size.min_element() == 0 || images.get(handle).is_none_or(|image| image.size() == size) {
+            continue;
+        }
+        let Ok(mut projection) = projections.get_mut(grid.outer) else { continue };
+        let Projection::Orthographic(projection) = &mut *projection else { continue };
+        projection.scale = pixel_scale(size);
+        images.get_mut(handle).unwrap().resize(Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        });
+    }
 }
 
 #[derive(Component)]
@@ -704,6 +798,51 @@ mod tests {
         assert_eq!(bytes.len(), 4 * (16 + 4 + 1));
         assert!(bytes[..64].iter().any(|&x| x != 0));
         assert!(bytes[64..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn pixel_grid_resizes_the_outer_view_only_and_rotates_both_layers() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .init_resource::<Time>()
+            .add_systems(Update, (animate, fit_pixels));
+        let world = app.world_mut();
+        let host = world.spawn(Camera2d).id();
+        let root = world.spawn((Node::default(), UiTargetCamera(host))).id();
+        assert!(spawn("pixel_grid_snap", root, &mut world.commands()));
+        world.flush();
+        let outer = world.query::<&ImageNode>().single(world).unwrap().image.clone();
+        let grid = world.get::<PixelGrid>(root).unwrap().outer;
+        let mut rotating = world.query_filtered::<&Transform, With<Motion>>();
+        let mut low = world.query::<&RenderTarget>();
+        for (size, zoom) in [
+            (UVec2::new(1024, 768), 6.),
+            (UVec2::new(1920, 360), 4.),
+            (UVec2::new(64, 48), 1.),
+        ] {
+            app.world_mut().get_mut::<Camera>(host).unwrap().viewport = Some(bevy::camera::Viewport {
+                physical_size: size,
+                ..default()
+            });
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(100));
+            app.update();
+            let world = app.world();
+            let projection = world.get::<Projection>(grid).unwrap();
+            let Projection::Orthographic(ortho) = projection else { panic!() };
+            assert_eq!(ortho.scale, 1. / zoom);
+            assert_eq!(world.get::<RenderTarget>(grid).unwrap().as_image(), Some(&outer));
+            let images = world.resource::<Assets<Image>>();
+            assert_eq!(images.get(&outer).unwrap().size(), size);
+            let inner = low.iter(world).filter_map(RenderTarget::as_image).find(|h| **h != outer).unwrap();
+            assert_eq!(images.get(inner).unwrap().size(), GRID);
+            assert_eq!(rotating.iter(world).count(), 3);
+            assert!(rotating.iter(world).all(|t| t.rotation != Quat::IDENTITY));
+        }
+        app.world_mut().despawn(root);
+        assert!(app.world().get_entity(grid).is_err());
+        assert!(app.world().get::<Camera>(host).is_some());
     }
 
     #[test]

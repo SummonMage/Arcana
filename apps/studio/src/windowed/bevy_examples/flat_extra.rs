@@ -6,7 +6,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "text2d" => "World-space text: transforms, wrapping, anchors and shadows",
         "multi_window_text" => "Text shared across two windows at different scale factors",
         "mesh2d_repeated_texture" => "Compare repeating and clamped UVs on textured meshes",
-        "pixel_grid_snap" => "Nearest-neighbor pixel grid beside full-resolution motion",
+        "pixel_grid_snap" => "Resize to compare the 160×90 pixel grid above with the full-resolution bird below",
         "dynamic_mip_generation" => "GPU mipmaps • M toggles, R recolors, arrows resize",
         _ => return None,
     };
