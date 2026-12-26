@@ -31,6 +31,7 @@ fn headless_with(configure: impl FnOnce(&mut App)) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
+            .set(arcana_runtime::bevy_lab::gltf_plugin())
             .set(WindowPlugin {
                 primary_window: None,
                 exit_condition: ExitCondition::DontExit,
@@ -83,6 +84,12 @@ fn lab_update_and_undo() {
         "shader_material_2d", "shader_defs", "array_texture", "storage_buffer", "animated_mesh",
         "cpu_draw", "texture", "fps_overlay", "mines", "text_input", "character_creation",
         "split_screen", "render_to_texture", "many_buttons",
+        "load_gltf", "gltf_skinned_mesh", "many_foxes", "compressed_image_saver",
+        "headless_renderer", "bevy_mobile_example", "gpu_readback", "compute_mesh",
+        "compute_shader_game_of_life", "fallback_image", "framepace", "mipmap_generator",
+        "feathers_gallery", "feathers_number_input", "feathers_dock", "gltf_extension_mesh_2d",
+        "gltf_extension_blend_graph", "custom_gltf_vertex_attribute", "manual_material",
+        "custom_shader_instancing", "specialized_mesh_pipeline", "fullscreen_material",
     ] {
         eprintln!("updating lab {id}");
         let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[

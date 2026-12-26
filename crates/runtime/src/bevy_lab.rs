@@ -3,16 +3,23 @@ use crate::bevy_hud::HudRoot;
 use arcana_project::{bevy_lab, Scene};
 use bevy::{prelude::*, ui::FocusPolicy};
 
+mod advanced;
 mod animation;
 mod app_extra;
 mod assets;
 mod cameras;
+mod compress;
+mod compute;
 mod devtools;
 mod ecs_a;
 mod ecs_b;
 mod extra3d;
+mod feathers;
 mod flat_extra;
+mod foxes;
 mod gameplay;
+mod gltf;
+pub use gltf::gltf_plugin;
 mod headless;
 mod large;
 mod layout;
@@ -20,6 +27,8 @@ mod lifecycle;
 mod lighting;
 mod math;
 mod materials;
+mod mobile;
+mod pacing;
 mod picking;
 mod postfx;
 mod reflection;
@@ -40,19 +49,27 @@ mod window;
 pub struct LabRoot;
 
 pub fn plugin(app: &mut App) {
+    advanced::plugin(app);
     animation::plugin(app);
     app_extra::plugin(app);
     cameras::plugin(app);
+    compress::plugin(app);
+    compute::plugin(app);
     devtools::plugin(app);
     extra3d::plugin(app);
+    feathers::plugin(app);
     flat_extra::plugin(app);
+    foxes::plugin(app);
     gameplay::plugin(app);
+    gltf::plugin(app);
     headless::plugin(app);
     large::plugin(app);
     layout::plugin(app);
     lighting::plugin(app);
     math::plugin(app);
     materials::plugin(app);
+    mobile::plugin(app);
+    pacing::plugin(app);
     picking::plugin(app);
     postfx::plugin(app);
     shaders::plugin(app);
@@ -69,18 +86,26 @@ pub fn plugin(app: &mut App) {
 
 fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
     layout::spawn(id, root, commands)
+        || advanced::spawn(id, root, commands)
         || animation::spawn(id, root, commands)
         || app_extra::spawn(id, root, commands)
         || cameras::spawn(id, root, commands)
+        || compress::spawn(id, root, commands)
+        || compute::spawn(id, root, commands)
         || devtools::spawn(id, root, commands)
         || extra3d::spawn(id, root, commands)
+        || feathers::spawn(id, root, commands)
         || flat_extra::spawn(id, root, commands)
+        || foxes::spawn(id, root, commands)
         || gameplay::spawn(id, root, commands)
+        || gltf::spawn(id, root, commands)
         || headless::spawn(id, root, commands)
         || large::spawn(id, root, commands)
         || lighting::spawn(id, root, commands)
         || math::spawn(id, root, commands)
         || materials::spawn(id, root, commands)
+        || mobile::spawn(id, root, commands)
+        || pacing::spawn(id, root, commands)
         || picking::spawn(id, root, commands)
         || postfx::spawn(id, root, commands)
         || shaders::spawn(id, root, commands)
@@ -96,6 +121,17 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
 }
 
 fn trace(id: &str) -> Option<String> {
+    if id == "no_std_library" {
+        use arcana_bevy_delay::{advance, Delay, Ready};
+        use core::time::Duration;
+        let mut world = World::new();
+        let entity = world.spawn(Delay(Duration::from_millis(100))).id();
+        let ready = [25, 50, 25].map(|ms| {
+            advance(&mut world, Duration::from_millis(ms));
+            world.get::<Ready>(entity).is_some()
+        });
+        return Some(format!("Ready at 25 ms, 75 ms, 100 ms: {ready:?}"));
+    }
     lifecycle::run(id)
         .or_else(|| ecs_a::run(id))
         .or_else(|| ecs_b::run(id))
@@ -159,10 +195,14 @@ mod tests {
     #[test]
     fn every_registered_lab_materializes_and_cleans_up() {
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::scene::ScenePlugin))
+            .init_asset::<Font>()
             .init_resource::<bevy::picking::pointer::PointerMap>()
             .init_resource::<Assets<GizmoAsset>>()
-            .init_resource::<Assets<Image>>()
+            .init_asset::<Image>()
+            .init_resource::<bevy::feathers::theme::UiTheme>()
+            .init_resource::<bevy::feathers::controls::UnitsRegistry>()
+            .init_resource::<bevy::input_focus::InputFocus>()
             .init_resource::<Assets<TextureAtlasLayout>>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>();

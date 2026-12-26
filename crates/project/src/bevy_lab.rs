@@ -83,6 +83,18 @@ pub const IDS: &[&str] = &[
     "client", "server", "app_under_test", "integration_test", "remote_inspector",
     "headless_renderer", "externally_driven_headless_renderer",
     "system_stepping", "auto_register_static:main",
+    "no_std_library", "framepace", "low_power", "window_fallthrough",
+    "load_gltf", "load_gltf_extras", "query_gltf_primitives", "edit_material_on_gltf",
+    "update_gltf_scene", "gltf_skinned_mesh", "scene_viewer",
+    "gltf_extension_blend_graph", "gltf_extension_mesh_2d", "custom_gltf_vertex_attribute",
+    "compute_shader_game_of_life", "gpu_readback", "compute_mesh", "fallback_image",
+    "bevy_mobile_example", "compressed_image_saver",
+    "many_foxes",
+    "specialized_mesh_pipeline", "custom_shader_instancing", "texture_binding_array",
+    "manual_material", "fullscreen_material", "deferred_raymarch",
+    "feathers_counter", "feathers_number_input",
+    "feathers_gallery", "feathers_system_fonts", "feathers_fallback_fonts", "feathers_dock",
+    "testbed_feathers",
     "bevy_city", "bistro", "caldera_hotel", "zero_day", "mipmap_generator",
     "mipmap_generator:load_gltf", "mipmap_generator:test_image", "mipmap_generator:test_compression",
 ];
@@ -95,4 +107,33 @@ pub fn parse(data: &Value) -> Option<Lab<'_>> {
 
 pub fn valid(data: &Value) -> bool {
     parse(data).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_registered_examples_with_bounded_captions_are_accepted() {
+        assert!(valid(&json!({"id":"system_stepping","caption":"Next"})));
+        for bad in [
+            json!({"id":"unknown","caption":"Next"}),
+            json!({"id":"grid","caption":"   "}),
+            json!({"id":"grid","caption":"a".repeat(257)}),
+            json!({"id":"grid","caption":"Next","command":"run"}),
+        ] {
+            assert!(!valid(&bad), "{bad}");
+        }
+        let mut scene: crate::Scene = serde_json::from_value(json!({
+            "name":"demo", "entities":[{"id":"one","components":[
+                {"kind":KIND,"data":{"id":"grid","caption":"Layout"}}
+            ]}]
+        })).unwrap();
+        assert!(crate::validate_scene(&scene).is_valid());
+        let mut other = scene.entities[0].clone();
+        other.id.0 = "two".into();
+        scene.entities.push(other);
+        assert!(!crate::validate_scene(&scene).is_valid());
+    }
 }

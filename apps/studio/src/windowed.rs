@@ -316,7 +316,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
     App::new()
         .add_plugins(content_tools::ProjectModelSourcePlugin)
         .add_plugins(model_preview::ModelPreviewPlugin)
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(DefaultPlugins.set(arcana_runtime::bevy_lab::gltf_plugin()).set(WindowPlugin {
             close_when_requested: false,
             exit_condition: bevy::window::ExitCondition::OnPrimaryClosed,
             primary_window: Some(Window {

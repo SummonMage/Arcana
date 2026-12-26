@@ -156,10 +156,11 @@ fn step_screenshot_clock(
 }
 
 fn run_windowed(project_dir: &Path) -> ExitCode {
+    use bevy::app::PluginGroup;
     let mut app = App::new();
     use arcana_runtime::{fog, materials, sun_shafts};
     app.add_plugins(content_models::ModelSource::new(project_dir))
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.set(arcana_runtime::bevy_lab::gltf_plugin()))
         .add_plugins((
             sky::SkyRenderPlugin,
             materials::SceneMaterialPlugin,

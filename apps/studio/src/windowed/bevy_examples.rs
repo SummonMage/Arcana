@@ -4,17 +4,23 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+mod advanced;
 mod animation;
 mod app_extra;
 mod assets;
 mod cameras;
+mod compress;
+mod compute;
 mod devtools;
 mod ecs_a;
 mod ecs_b;
 mod extra3d;
+mod feathers;
 mod flat;
 mod flat_extra;
+mod foxes;
 mod gameplay;
+mod gltf;
 mod headless;
 mod inputs;
 mod large;
@@ -23,7 +29,9 @@ mod lifecycle;
 mod lighting;
 mod math;
 mod materials;
+mod mobile;
 mod movement;
+mod pacing;
 mod picking;
 mod postfx;
 mod reflection;
@@ -47,6 +55,22 @@ fn lab(id: &str, caption: &str) -> Value {
     json!([{"op":"createEntity","id":"example-lab","components":[
         {"kind":"BevyLab","data":{"id":id,"caption":caption}}
     ]}])
+}
+
+#[test]
+fn every_registered_lab_round_trips_through_the_catalogue() {
+    for &id in arcana_project::bevy_lab::IDS {
+        assert!(ids().any(|entry| entry == id), "{id} missing from queue");
+        let ops = starter(id).unwrap_or_else(|| panic!("no starter for {id}"));
+        let labs: Vec<_> = ops.as_array().unwrap().iter()
+            .filter_map(|op| op["components"].as_array())
+            .flatten()
+            .filter(|c| c["kind"] == arcana_project::bevy_lab::KIND)
+            .collect();
+        assert_eq!(labs.len(), 1, "incorrect dispatch for {id}");
+        let lab = arcana_project::bevy_lab::parse(&labs[0]["data"]).unwrap();
+        assert_eq!(lab.id, id);
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,6 +149,9 @@ pub(super) fn lookup(search: Search) -> Result<Value, String> {
 }
 
 pub(super) fn starter(id: &str) -> Option<Value> {
+    if id == "no_std_library" {
+        return Some(lab(id, "Host a no_std Bevy ECS library and advance a 100 ms delay."));
+    }
     let mut operations = Vec::new();
     let mut add = |components: Value| {
         let index = operations.len();
@@ -270,14 +297,21 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| ui_fx::starter(id))
                 .or_else(|| widgets::starter(id))
                 .or_else(|| animation::starter(id))
+                .or_else(|| advanced::starter(id))
                 .or_else(|| cameras::starter(id))
+                .or_else(|| compress::starter(id))
+                .or_else(|| compute::starter(id))
+                .or_else(|| mobile::starter(id))
                 .or_else(|| flat_extra::starter(id))
+                .or_else(|| foxes::starter(id))
                 .or_else(|| math::starter(id))
                 .or_else(|| materials::starter(id))
                 .or_else(|| picking::starter(id))
                 .or_else(|| postfx::starter(id))
                 .or_else(|| devtools::starter(id))
                 .or_else(|| gameplay::starter(id))
+                .or_else(|| gltf::starter(id))
+                .or_else(|| pacing::starter(id))
                 .or_else(|| lighting::starter(id))
                 .or_else(|| shaders::starter(id))
                 .or_else(|| sound::starter(id))
@@ -285,6 +319,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| textedit::starter(id))
                 .or_else(|| app_extra::starter(id))
                 .or_else(|| extra3d::starter(id))
+                .or_else(|| feathers::starter(id))
                 .or_else(|| headless::starter(id))
                 .or_else(|| remote::starter(id))
                 .or_else(|| large::starter(id))
@@ -308,6 +343,14 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
     use arcana_runtime::{bevy_controls, bevy_gizmo, bevy_mesh, bevy_motion, bevy_sprite};
     use bevy::prelude::*;
     let mut app = App::new();
+    if id.starts_with("feathers_") || id == "testbed_feathers" {
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), AssetPlugin::default(), bevy::scene::ScenePlugin))
+            .init_asset::<Font>()
+            .init_asset::<Image>()
+            .init_resource::<bevy::feathers::theme::UiTheme>()
+            .init_resource::<bevy::feathers::controls::UnitsRegistry>()
+            .init_resource::<bevy::input_focus::InputFocus>();
+    }
     app.init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<ColorMaterial>>()
         .init_resource::<bevy::picking::pointer::PointerMap>()
