@@ -2405,6 +2405,7 @@ dependencies = [
  "bevy_scene",
  "bevy_shader",
  "bevy_shape",
+ "bevy_solari",
  "bevy_sprite",
  "bevy_sprite_render",
  "bevy_state",
@@ -2642,12 +2643,18 @@ dependencies = [
  "bevy_transform 0.20.1",
  "bevy_utils 0.20.1",
  "bitflags 2.13.2",
+ "bitvec",
  "bytemuck",
  "derive_more 2.1.1",
  "fixedbitset 0.5.9",
  "indexmap",
+ "itertools 0.14.0",
+ "lz4_flex",
+ "meshopt",
+ "metis",
  "nonmax",
  "offset-allocator",
+ "range-alloc",
  "smallvec",
  "static_assertions",
  "thiserror 2.0.21",
@@ -2976,6 +2983,38 @@ dependencies = [
  "rand_distr 0.6.0",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bevy_solari"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17e09260dd2001f2aeccc671a27ca71fc78f4da211a128596f1014e44424960b"
+dependencies = [
+ "bevy_anti_alias",
+ "bevy_app 0.20.1",
+ "bevy_asset",
+ "bevy_camera",
+ "bevy_color",
+ "bevy_core_pipeline",
+ "bevy_derive 0.20.1",
+ "bevy_diagnostic 0.20.1",
+ "bevy_ecs 0.20.1",
+ "bevy_image",
+ "bevy_light",
+ "bevy_math 0.20.1",
+ "bevy_mesh",
+ "bevy_pbr",
+ "bevy_platform",
+ "bevy_reflect 0.20.1",
+ "bevy_render",
+ "bevy_shader",
+ "bevy_transform 0.20.1",
+ "bevy_utils 0.20.1",
+ "bytemuck",
+ "derive_more 2.1.1",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]
@@ -6857,6 +6896,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "float-cmp"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b09cf3155332e944990140d967ff5eceb70df778b34f77d8075db46e4704e6d8"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "float-ord"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9105,6 +9153,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a027efd2ad3c4dbb4123b5c018e3efbe7f6236da7c7612f122dad030f5d2de5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "lzma-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9350,10 +9407,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshopt"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01e77ead21976b3a9f01ec1724f766923da74f0726364e2b0f425658935d71a"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "float-cmp",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "meshopt-pure"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "442047e34b8a2b5bde280628982846bb867daafd034257a8bf12f83d3f64bacb"
+
+[[package]]
+name = "metis"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3653658399c092e0912b25c591e9dc89bae5c1db377b85c52011991f8b628ceb"
+dependencies = [
+ "metis-sys",
+]
+
+[[package]]
+name = "metis-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "769ee6be814b21c52afcc631f07051f578487d642f3e89a45f2a086fd94fffa9"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "miette"

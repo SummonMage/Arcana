@@ -16,7 +16,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 async-channel = "2"
 bevy_remote = { version = "=0.20.1", default-features = false }
 bevy = { workspace = true, features = [
-    "bevy_debug_stepping", "serialize", "wav",
+    "bevy_debug_stepping", "serialize", "wav", "bevy_solari", "meshlet_processor",
     "area_light_luts", "bevy_ui_widgets", "bevy_feathers", "bluenoise_texture", "experimental_pbr_pcss",
     "ghost_nodes", "reflect_functions", "system_font_discovery",
     "pbr_clustered_decals", "pbr_light_textures", "pbr_anisotropy_texture",
