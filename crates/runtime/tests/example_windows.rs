@@ -82,7 +82,13 @@ fn native(name: &str, window: Window, configure: impl FnOnce(&mut App)) {
         .read_line(&mut number)
         .unwrap();
     let display = format!(":{}", number.trim().parse::<u16>().unwrap());
-    let status = Command::new("timeout")
+    let mut child = Command::new("timeout");
+    // A headless GPU may support offscreen rendering but not presentation
+    // to Xvfb. Override the ICD only in the private window process.
+    if let Some(icd) = env::var_os("ARCANA_XVFB_ICD") {
+        child.env("VK_DRIVER_FILES", icd).env_remove("VK_ICD_FILENAMES");
+    }
+    let status = child
         .arg("60s")
         .arg(env::current_exe().unwrap())
         .args(["--ignored", "--exact", name, "--nocapture"])

@@ -1,5 +1,5 @@
-//! Small offscreen versions of Bevy's shader examples. Use the lavapipe ICD
-//! and run serially with `--features sky -- --include-ignored --test-threads=1`.
+//! Small offscreen versions of Bevy's shader examples. Use lavapipe by default
+//! or set ARCANA_TEST_HARDWARE=1 for Vulkan hardware. Run serially.
 #![cfg(feature = "sky")]
 
 use bevy::{
@@ -13,6 +13,7 @@ use bevy::{
         },
         pipelined_rendering::PipelinedRenderingPlugin,
         renderer::{RenderAdapterInfo, RenderDevice, RenderQueue},
+        settings::{Backends, WgpuSettings},
         storage::{GpuShaderBuffer, ShaderBuffer},
     },
     window::ExitCondition,
@@ -44,6 +45,7 @@ const TRIANGLE: &str = r#"
 
 impl Gpu {
     fn new() -> Self {
+        let software = std::env::var_os("ARCANA_TEST_HARDWARE").is_none();
         let mut app = App::new();
         app.add_plugins(
             DefaultPlugins
@@ -53,6 +55,12 @@ impl Gpu {
                     ..default()
                 })
                 .set(RenderPlugin {
+                    render_creation: WgpuSettings {
+                        backends: Some(Backends::VULKAN),
+                        force_fallback_adapter: software,
+                        ..default()
+                    }
+                    .into(),
                     synchronous_pipeline_compilation: true,
                     ..default()
                 })
@@ -71,7 +79,7 @@ impl Gpu {
         app.update();
         let world = app.sub_app(RenderApp).world();
         let info = world.resource::<RenderAdapterInfo>();
-        assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        assert_eq!(info.device_type == wgpu::DeviceType::Cpu, software);
         assert_eq!(info.backend, wgpu::Backend::Vulkan);
         let device = world.resource::<RenderDevice>().clone();
         let queue = world.resource::<RenderQueue>().clone();
@@ -246,7 +254,7 @@ impl Gpu {
 }
 
 #[test]
-#[ignore = "requires Vulkan lavapipe"]
+#[ignore = "requires Vulkan"]
 fn shader_material_screenspace_texture() {
     let gpu = Gpu::new();
     let source = gpu.painted(|x, y| [4 * x as u8, 8 * y as u8, 128, 255]);
@@ -294,7 +302,7 @@ impl GpuComponentArrayBuffer for Tint {
 }
 
 #[test]
-#[ignore = "requires Vulkan lavapipe"]
+#[ignore = "requires Vulkan"]
 fn gpu_component_array_buffer() {
     use bevy::render::render_asset::RenderAssets;
     let mut gpu = Gpu::new();
@@ -343,7 +351,7 @@ fn gpu_component_array_buffer() {
 }
 
 #[test]
-#[ignore = "requires Vulkan lavapipe"]
+#[ignore = "requires Vulkan"]
 fn deferred_raymarch() {
     let gpu = Gpu::new();
     let depth = gpu.texture(Format::Depth32Float).create_view(&default());

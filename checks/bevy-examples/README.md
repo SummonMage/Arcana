@@ -129,6 +129,9 @@ The same harness enables Bevy's optional `ghost_nodes` feature and tests
 nested layout and focus through actual UI picking (`optional_ui_test`).
 GPU tests that default to software can opt into hardware with
 `ARCANA_TEST_HARDWARE=1` and `VK_DRIVER_FILES` pointing at the hardware ICD.
+If the GPU cannot present to Xvfb, set `ARCANA_XVFB_ICD` to the lavapipe ICD
+JSON path. Only the private window test children use this override; offscreen
+readbacks still require the selected hardware adapter.
 `--upstream-libraries` adds `compare-libraries.sh`: it checks delivery through
 the upstream `no_std` library, static type registration through the library
 and its binary, and ranking the upstream inventory using `bevy_fuzzy`. These
