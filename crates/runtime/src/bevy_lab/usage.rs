@@ -1,6 +1,7 @@
+use super::cameras::{Fly, Screen};
 use crate::bevy_controls::ControlsBlocked;
 use bevy::{
-    camera::{CameraProjection, RenderTarget, visibility::RenderLayers},
+    camera::{CameraProjection, RenderTarget, visibility::{RenderLayers, VisibilitySystems, VisibleEntities}},
     core_pipeline::Skybox,
     input::keyboard::KeyboardInput,
     prelude::*,
@@ -56,12 +57,14 @@ struct Row {
 }
 
 pub(super) fn plugin(app: &mut App) {
+    app.add_systems(PostUpdate, mark_visible.after(VisibilitySystems::CheckVisibility));
     app.add_systems(
         Update,
         (
             (interact, refresh).chain().run_if(any_with_component::<Form>),
             setup_views.run_if(any_with_component::<FrustumDemo>),
             move_blocks.run_if(any_with_component::<Block>),
+            snap_observer.run_if(any_with_component::<ObserverCamera>),
         ),
     );
 }
@@ -533,6 +536,48 @@ struct FrustumDemo;
 #[derive(Component)]
 struct Block(f32);
 
+#[derive(Component)]
+struct CullColors {
+    camera: Entity,
+    inside: Handle<StandardMaterial>,
+    outside: Handle<StandardMaterial>,
+}
+
+#[derive(Component)]
+struct ObserverCamera(Transform);
+
+fn snap_observer(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    mut observers: Query<(&ObserverCamera, &mut Fly, &mut Transform)>,
+) {
+    let Some(keys) = keys.filter(|_| !blocked.is_some_and(|b| b.0)) else { return };
+    for (observer, mut controller, mut transform) in &mut observers {
+        *transform = if keys.just_pressed(KeyCode::Digit1) {
+            observer.0
+        } else if keys.just_pressed(KeyCode::Digit2) {
+            Transform::from_xyz(0., 19., 1.).looking_at(Vec3::new(0., 0., 1.), Vec3::NEG_Z)
+        } else {
+            continue;
+        };
+        controller.stop();
+    }
+}
+
+fn mark_visible(
+    cameras: Query<&VisibleEntities>,
+    mut blocks: Query<(Entity, &CullColors, &mut MeshMaterial3d<StandardMaterial>)>,
+) {
+    for (entity, block, mut material) in &mut blocks {
+        let Ok(visible) = cameras.get(block.camera) else { continue };
+        let inside = visible.iter(std::any::TypeId::of::<Mesh3d>()).any(|id| *id == entity);
+        let tint = if inside { &block.inside } else { &block.outside };
+        if material.0 != *tint {
+            material.0 = tint.clone();
+        }
+    }
+}
+
 const BLOCKS: usize = 28;
 const EDGES: usize = 29;
 
@@ -555,6 +600,7 @@ fn setup_views(
         let corners = lens.get_frustum_corners(-lens.near, -lens.far);
         let observer = Transform::from_xyz(8., 15., 7.)
             .looking_at(Vec3::new(0., 0., -7.), Vec3::Y);
+        let camera = commands.spawn_empty().id();
         for (left, transform, layers, projection) in [
             (1., observer, RenderLayers::layer(BLOCKS).with(EDGES), PerspectiveProjection::default()),
             (51., Transform::default(), RenderLayers::layer(BLOCKS), lens),
@@ -562,12 +608,19 @@ fn setup_views(
             let target = images.add(Image::new_target_texture(
                 512, 512, TextureFormat::Rgba8UnormSrgb, None,
             ));
-            commands.spawn((
+            let screen = commands.spawn((
                 ChildOf(root),
                 rect(left, 18., 48., 77.),
                 ImageNode::new(target.clone()),
-            ));
-            commands.spawn((
+            )).id();
+            let view = if layers.intersects(&RenderLayers::layer(EDGES)) {
+                commands.entity(screen).insert((Screen, RelativeCursorPosition::default()));
+                let status = commands.spawn((ChildOf(root), Text::new(""), Visibility::Hidden)).id();
+                commands.spawn((ObserverCamera(transform), Fly::new(screen, status))).id()
+            } else {
+                camera
+            };
+            commands.entity(view).insert((
                 ChildOf(root),
                 Camera3d::default(),
                 Camera {
@@ -607,16 +660,24 @@ fn setup_views(
                 ));
             }
         }
-        for (i, color) in [Color::WHITE, Color::srgb(0.3, 0.9, 0.8), Color::srgb(1., 0.4, 0.3)]
-            .into_iter().enumerate()
-        {
+        let inside = material(Color::srgb(0.15, 0.95, 0.35)).0;
+        let outside = material(Color::srgb(0.98, 0.2, 0.15)).0;
+        let shapes = [
+            cube,
+            meshes.add(Sphere::new(0.7)),
+            meshes.add(Cylinder::new(0.55, 1.4)),
+            meshes.add(Capsule3d::new(0.42, 0.8)),
+            meshes.add(Torus::new(0.35, 0.72)),
+        ];
+        for (i, mesh) in shapes.into_iter().enumerate() {
             commands.spawn((
                 ChildOf(root),
-                Block(i as f32 * 2.),
+                Block(i as f32 * std::f32::consts::TAU / 5.),
+                CullColors { camera, inside: inside.clone(), outside: outside.clone() },
                 RenderLayers::layer(BLOCKS),
-                Mesh3d(cube.clone()),
-                material(color),
-                Transform::from_xyz(0., i as f32 - 1., -5. - i as f32 * 2.5),
+                Mesh3d(mesh),
+                MeshMaterial3d(outside.clone()),
+                Transform::default(),
             ));
         }
     }
@@ -633,7 +694,7 @@ fn move_blocks(
     let Some(time) = time else { return };
     for (mut phase, mut transform) in &mut blocks {
         phase.0 += time.delta_secs() * 0.7;
-        transform.translation.x = phase.0.sin() * 6.;
+        transform.translation = Vec3::new(phase.0.sin() * 6., 0., phase.0.cos() * 5. - 7.);
         transform.rotation = Quat::from_rotation_y(phase.0);
     }
 }
@@ -641,6 +702,44 @@ fn move_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn culling_uses_the_test_camera_not_the_observer_and_snaps_respect_focus() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(ControlsBlocked(true))
+            .add_systems(Update, (mark_visible, snap_observer));
+        let world = app.world_mut();
+        let start = Transform::from_xyz(8., 15., 7.);
+        let camera = world.spawn(VisibleEntities::default()).id();
+        let observer = world.spawn((
+            VisibleEntities::default(), ObserverCamera(start), start,
+            Fly::new(Entity::PLACEHOLDER, Entity::PLACEHOLDER),
+        )).id();
+        let mut assets = Assets::<StandardMaterial>::default();
+        let inside = assets.add(Color::WHITE);
+        let outside = assets.add(Color::BLACK);
+        let subject = world.spawn((
+            CullColors { camera, inside: inside.clone(), outside: outside.clone() },
+            MeshMaterial3d(inside.clone()),
+        )).id();
+        let class = std::any::TypeId::of::<Mesh3d>();
+        world.get_mut::<VisibleEntities>(observer).unwrap().push(subject, class);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Digit2);
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(subject).unwrap().0, outside);
+        assert_eq!(*world.get::<Transform>(observer).unwrap(), start);
+        world.get_mut::<VisibleEntities>(camera).unwrap().push(subject, class);
+        world.resource_mut::<ControlsBlocked>().0 = false;
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(subject).unwrap().0, inside);
+        assert_eq!(world.get::<Transform>(observer).unwrap().translation.y, 19.);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Digit1);
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(observer).unwrap(), start);
+    }
 
     #[test]
     fn search_accepts_gaps_but_preserves_letter_order() {
