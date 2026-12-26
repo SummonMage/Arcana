@@ -846,6 +846,7 @@ mod tests {
             render::{
                 gpu_readback::{Readback, ReadbackComplete},
                 pipelined_rendering::PipelinedRenderingPlugin,
+                RenderPlugin,
             },
             time::TimeUpdateStrategy,
             window::ExitCondition,
@@ -890,6 +891,12 @@ mod tests {
                 .set(WindowPlugin {
                     primary_window: None,
                     exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                // GPU polling drains submitted work, not asynchronous CPU
+                // compilation. Make the fixed-size capture deterministic.
+                .set(RenderPlugin {
+                    synchronous_pipeline_compilation: true,
                     ..default()
                 })
                 .disable::<WinitPlugin>()
