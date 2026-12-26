@@ -1,6 +1,6 @@
 # Bevy examples: Studio chat queue
 
-`queue.jsonl` is a manual test plan, **not a test report**. All 460 cases are unverified:
+`queue.jsonl` is a manual test plan, **not a test report**. Its 460 manual cases remain unverified:
 373 visual and 87 runtime. The verifier checks inventory and queue consistency only. It does
 not run Bevy, submit Studio prompts, validate the hand-written criteria against the source,
 or establish that Arcana supports the behavior.
@@ -28,20 +28,60 @@ creations and updates; pose locks and revision checks still apply. Camera and HU
 are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
-retrieve starter operations where available. The tool never runs example Rust code.
+retrieve starter operations: 95 build scenes from the existing components and 365 use
+the in-process examples below. The tool never runs arbitrary Rust code.
 The starter scenes represent selected behaviors, not verified reproductions. For
 example, `many_lights` demonstrates the eight-light budget, not the upstream stress test.
 The player uses the shared runtime components. A packaged headless test verifies both
 independent and Cosmos bundles. Input monitors use real Bevy events; gamepad, touch,
 gesture and cursor behavior still require checks on the corresponding devices.
 
+### In-process examples
+
+`BevyLab` selects one compiled example per scene by ID. It cannot run user-supplied
+Rust, commands, or arbitrary example paths. A lab may display the results of a finite
+experiment in a private ECS world or attach interactive content to the scene camera.
+Undo removes the lab root and its owned entities. The web image example fetches a
+fixed image only after explicit activation. The large-scene demos show labelled
+procedural fallbacks unless their project-relative assets are configured.
+
+**A successful starter is not a feature-parity verdict.** The following distinctions
+matter when reviewing the results:
+
+- The remote demos exercise a local JSON-RPC subset, not a server or the BRP plugin.
+  The clipboard is internal to the demo. System stepping, live system replacement,
+  and registration do not require a debugger, binary hotpatching or a custom build.
+- The portable meshlet and Solari scenes demonstrate CPU cluster LOD or CPU ray
+  tracing. They do not establish support for native GPU meshlets or Solari.
+  `mesh_shader_intro` reports when it uses the vertex-index fallback. The
+  recovery example replaces a render target, not the device. Frame pacing and
+  low-power behavior affect the example only.
+- The `bevy_mobile_example:bin` preview shares its scene with the standalone entry
+  (`cargo run -p arcana-player --example mobile`). A desktop launch or simulated
+  touch is not an iOS launch test. Audio tests do not verify physical audio output.
+
+Run the registry and native lifecycle checks with:
+
+```sh
+cargo test --locked -p arcana-bevy-delay
+cargo test --locked -p arcana-runtime -p arcana-project --features sky --lib bevy_lab
+cargo test --locked -p arcana-studio every_registered_lab_round_trips_through_the_catalogue
+cargo test --locked -p arcana-runtime --features sky --test example_pipeline_api \
+    lab_update_and_undo -- --ignored --test-threads=1
+```
+
+The last check requires Vulkan. It drives representative scenes through real frames
+and checks that the host camera survives undo. It is not a pixel comparison.
+
+### Chat coverage
+
 Enter `/example move_sprite` or `/example ` followed by an exact queue prompt in
 Studio chat. The command refuses attachments and unsupported IDs; ordinary chat
 still goes through the configured model. The integration test builds Studio's
 chat panel, presses its launcher, commits each of the 460 local prompts through
-Bevy IME and presses Send. It checks that review appears only for supported
-prompts, presses Apply, checks native player spawning and undoes the edit.
-Unsupported prompts must leave the scene unchanged. These are in-process UI
+Bevy IME and presses Send. Every catalogue prompt must open a review, apply,
+spawn its scene in the native player harness and undo the edit.
+Unknown prompts must leave the scene unchanged. These are in-process UI
 interactions, not rendered pointer clicks or freeform model responses.
 
 `python3 checks/bevy-examples/coverage.py --include-ignored > /tmp/coverage.jsonl`
