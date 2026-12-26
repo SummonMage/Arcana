@@ -2,7 +2,7 @@
 //! cameras, so closing it never needs to undo changes to a Studio camera.
 use bevy::{
     asset::RenderAssetUsages,
-    camera::{RenderTarget, Viewport, visibility::RenderLayers},
+    camera::{CameraOutputMode, RenderTarget, Viewport, visibility::RenderLayers},
     light::{IrradianceVolume, LightProbe, Skybox},
     pbr::Lightmap,
     prelude::*,
@@ -145,6 +145,15 @@ fn setup(
                     order: -10 + i as isize,
                     viewport: split.then(|| quadrant(size, i)),
                     clear_color: ClearColorConfig::Custom(Color::srgb(0.055, 0.08, 0.15)),
+                    // Clear each view, but preserve earlier quadrants on the shared output.
+                    output_mode: if i == 0 {
+                        default()
+                    } else {
+                        CameraOutputMode::Write {
+                            blend_state: None,
+                            clear_color: ClearColorConfig::None,
+                        }
+                    },
                     ..default()
                 },
                 RenderTarget::Image(screen.clone().into()),
@@ -194,12 +203,13 @@ fn setup(
                 commands.spawn(object(0.));
             }
             Demo::Probes => {
-                for x in [-1.2, 1.2] {
-                    commands.spawn(object(x));
+                commands.spawn((object(0.), Motion::Sweep));
+                // Meet at x = 0 so the sphere crosses directly from warm to cool.
+                for x in [-1.5, 1.5] {
                     commands.spawn((
                         LightProbe::default(),
                         environment(&mut images, x < 0.),
-                        Transform::from_xyz(x, 0., 0.).with_scale(Vec3::new(2.35, 4., 4.)),
+                        Transform::from_xyz(x, 0., 0.).with_scale(Vec3::new(3., 4., 4.)),
                         STAGE,
                         ChildOf(root),
                     ));
@@ -451,8 +461,61 @@ mod tests {
                 }
                 "reflection_probes" => {
                     assert_eq!(world.query::<&LightProbe>().iter(world).count(), 2);
+                    world.init_resource::<Time>();
+                    for (seconds, side) in [(1.5, 1.), (3., -1.)] {
+                        app.world_mut()
+                            .resource_mut::<Time>()
+                            .advance_by(std::time::Duration::from_secs_f32(seconds));
+                        app.update();
+                        let world = app.world_mut();
+                        let x = world
+                            .query_filtered::<&Transform, With<Mesh3d>>()
+                            .single(world)
+                            .unwrap()
+                            .translation
+                            .x;
+                        assert!(x * side > 0.86);
+                        let inside = world
+                            .query_filtered::<&Transform, With<LightProbe>>()
+                            .iter(world)
+                            .any(|p| (x - p.translation.x).abs() + 0.86 < p.scale.x * 0.5);
+                        assert!(inside);
+                    }
                 }
-                "split_screen" => assert_eq!(world.query::<&Quadrant>().iter(world).count(), 4),
+                "split_screen" => {
+                    for size in [UVec2::new(800, 600), UVec2::new(901, 501)] {
+                        let world = app.world_mut();
+                        let (mut node, screen) = world
+                            .query_filtered::<(&mut ComputedNode, &ImageNode), With<Screen>>()
+                            .single_mut(world)
+                            .unwrap();
+                        node.size = size.as_vec2();
+                        let image = screen.image.clone();
+                        app.update();
+                        let world = app.world_mut();
+                        let images = world.resource::<Assets<Image>>();
+                        assert_eq!(images.get(&image).unwrap().size(), size);
+                        let mut seen = [false; 4];
+                        let mut views = world.query::<(&Quadrant, &RenderTarget, &Camera)>();
+                        for (tile, target, camera) in views.iter(world) {
+                            assert!(matches!(target, RenderTarget::Image(t) if t.handle == image));
+                            let viewport = camera.viewport.as_ref().unwrap();
+                            let expected = quadrant(size, tile.0);
+                            assert_eq!(viewport.physical_position, expected.physical_position);
+                            assert_eq!(viewport.physical_size, expected.physical_size);
+                            let preserves = matches!(
+                                camera.output_mode,
+                                CameraOutputMode::Write {
+                                    clear_color: ClearColorConfig::None,
+                                    ..
+                                }
+                            );
+                            assert_eq!(preserves, tile.0 != 0);
+                            seen[tile.0 as usize] = true;
+                        }
+                        assert_eq!(seen, [true; 4]);
+                    }
+                }
                 "render_to_texture" => {
                     let (_, material) = world
                         .resource::<Assets<StandardMaterial>>()
@@ -466,6 +529,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            let world = app.world_mut();
             world.despawn(root);
             assert_eq!(world.query::<&Mesh3d>().iter(world).count(), 0, "{id}");
             assert_eq!(world.query::<&Camera3d>().iter(world).count(), 1, "{id}");

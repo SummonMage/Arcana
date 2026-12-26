@@ -4,8 +4,8 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "mixed_lighting" => "Moving point light over a baked lightmap",
         "irradiance_volumes" => "A white sphere crosses warm and cool indirect light",
         "skybox" => "Sunset cubemap and a polished sphere",
-        "reflection_probes" => "Two local reflections on matching chrome spheres",
-        "split_screen" => "Four cameras looking at the same sculpture",
+        "reflection_probes" => "A chrome sphere crosses from warm reflections into cool ones",
+        "split_screen" => "Resize the window to compare four views of the same spinning cube",
         "render_to_texture" => "A second camera paints a spinning cube onto a screen",
         _ => return None,
     };
