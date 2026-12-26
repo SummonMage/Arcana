@@ -171,7 +171,7 @@ pub(crate) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     }
     let status = commands
         .spawn((
-            Text::new("Left: add / drag     Right: change hue     F5: save     R: reload"),
+            Text::new("Left: add / drag     Right: change hue     F5: save     F6 / R: reload"),
             TextFont {
                 font_size: FontSize::Px(15.0),
                 ..default()
@@ -307,7 +307,7 @@ fn edit(
             continue;
         };
         let saving = keys.just_pressed(KeyCode::F5);
-        if !saving && !keys.just_pressed(KeyCode::KeyR) {
+        if !saving && !keys.any_just_pressed([KeyCode::F6, KeyCode::KeyR]) {
             continue;
         }
         let Some(path) = &canvas.directory else {
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn r_in_a_fresh_app_loads_latest_and_resolves_distinct_image_labels() {
+    fn f6_in_a_fresh_app_loads_latest_and_resolves_distinct_image_labels() {
         let dir = PrivateDir::new();
         save(&dir.0, &[]).unwrap();
         let boxes = [
@@ -501,7 +501,7 @@ mod tests {
         assert!(app.world().get::<Canvas>(id).unwrap().sprites[0]
             .image
             .is_none());
-        press(&mut app, KeyCode::KeyR);
+        press(&mut app, KeyCode::F6);
         let start = Instant::now();
         while app.world().get::<Canvas>(id).unwrap().pending.is_some() {
             assert!(start.elapsed() < Duration::from_secs(5), "load timed out");

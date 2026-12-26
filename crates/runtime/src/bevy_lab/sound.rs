@@ -295,7 +295,8 @@ fn update(
                 info!("Pitch: {detail}");
             }
         } else if mode == Mode::Control {
-            demo.volume = (demo.volume + delta as f32 * 0.05).clamp(0., 1.);
+            let ramp = (held(KeyCode::Equal) - held(KeyCode::Minus)) as f32;
+            demo.volume = (demo.volume + delta as f32 * 0.05 + ramp * dt).clamp(0., 1.);
             demo.muted ^= pressed(KeyCode::KeyM);
             detail = format!("{:.0}% {}", demo.volume * 100., if demo.muted { "muted" } else { "" });
         }
@@ -338,7 +339,10 @@ fn update(
                 sink.set_volume(Volume::Linear(gain));
                 if sink.is_paused() {
                     status = "Paused";
+                } else {
+                    sink.set_speed(((time.elapsed_secs() / 5.).sin() + 1.).max(0.1));
                 }
+                detail.push_str(&format!(" {:.1}s  {:.2}x", sink.position().as_secs_f32(), sink.speed()));
             } else if mode == Mode::Soundtrack {
                 voice.outgoing |= trigger;
                 let step = if voice.outgoing { -dt } else { dt };
@@ -507,6 +511,14 @@ mod tests {
                 app.update();
                 let sink = app.world().get::<AudioSink>(entity).unwrap();
                 assert!(!sink.is_muted() && !sink.is_paused());
+                let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                input.reset_all();
+                input.press(KeyCode::Minus);
+                app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(100));
+                app.update();
+                let sink = app.world().get::<AudioSink>(entity).unwrap();
+                assert!(sink.speed() > 1.);
+                assert!(sink.volume().to_linear() < 0.25);
             }
             app.world_mut().despawn(root);
             assert_eq!(players.iter(app.world()).count(), 0);

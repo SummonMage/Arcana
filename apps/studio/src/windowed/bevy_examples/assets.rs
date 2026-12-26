@@ -6,7 +6,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "asset_loading" => "Load a scene from disk and render two objects sharing their mesh and material.",
         "asset_processing" => "Change a local source file and watch Bevy regenerate the processed value.",
         "asset_saving" => "Left/right drag: paint/erase | 1–9: color | F5: save PNG | R: reload.",
-        "asset_saving_with_subassets" => "Click to add boxes, drag to move, hold right to recolor. F5 saves a new scene; R reloads it with labeled images.",
+        "asset_saving_with_subassets" => "Click to add boxes, drag to move, hold right to recolor. F5 saves a new scene; F6 or R reloads it with labeled images.",
         "asset_settings" => "Compare nearest filtering on the left with linear filtering on the right.",
         "custom_asset" => "Deserialize a custom RON asset through Bevy’s asset server.",
         "custom_asset_loader" => "Read one RON file as a typed asset and as raw bytes.",
