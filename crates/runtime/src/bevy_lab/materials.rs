@@ -1,0 +1,484 @@
+//! Self-contained 3D studies. Textures are generated locally, including the
+//! linear data maps, so these also work outside the Bevy examples checkout.
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::visibility::VisibilityRange,
+    core_pipeline::prepass::DepthPrepass,
+    light::{ClusteredDecal, SpotLightTexture},
+    mesh::{Indices, VertexAttributeValues},
+    pbr::{decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt}, ExtendedMaterial},
+    prelude::*,
+    render::render_resource::{Extent3d, PrimitiveTopology, TextureDimension, TextureFormat},
+};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Demo {
+    Custom,
+    Billboard,
+    Forward,
+    Parallax,
+    Texture,
+    Vertex,
+    Range,
+    Anisotropy,
+    Clustered,
+    Maps,
+    Light,
+}
+
+#[derive(Component)]
+enum Motion {
+    Spin,
+    Card(f32),
+    Lod(f32),
+    KeyLight,
+    Projector(f32),
+    Gobo,
+}
+
+#[derive(Component)]
+struct Stage(Entity);
+
+#[derive(Component)]
+struct AtlasCube;
+
+pub(super) fn plugin(app: &mut App) {
+    app.add_systems(Update, (animate, flip_atlas));
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    let demo = match id {
+        "generate_custom_mesh" => Demo::Custom,
+        "billboard" => Demo::Billboard,
+        "decal" => Demo::Forward,
+        "parallax_mapping" => Demo::Parallax,
+        "texture" => Demo::Texture,
+        "vertex_colors" => Demo::Vertex,
+        "visibility_range" => Demo::Range,
+        "anisotropy" => Demo::Anisotropy,
+        "clustered_decals" => Demo::Clustered,
+        "clustered_decal_maps" => Demo::Maps,
+        "light_textures" => Demo::Light,
+        _ => return false,
+    };
+    commands.queue(move |world: &mut World| {
+        let Some(&UiTargetCamera(camera)) = world.get::<UiTargetCamera>(root) else {
+            return;
+        };
+        let Some(&view) = world.get::<Transform>(camera) else {
+            return;
+        };
+        if !world.contains_resource::<Assets<Mesh>>()
+            || !world.contains_resource::<Assets<StandardMaterial>>()
+            || !world.contains_resource::<Assets<Image>>()
+        {
+            return;
+        }
+        let pose = Transform::from_translation(view.translation + view.rotation * Vec3::NEG_Z * 6.)
+            .with_rotation(view.rotation);
+        let stage = world.spawn((Stage(camera), pose, Visibility::default(), ChildOf(root))).id();
+        if demo != Demo::Light {
+            let light = world.spawn((
+                PointLight { intensity: 110_000., range: 14., ..default() },
+                Transform::from_xyz(-2., 2.5, 3.5),
+                ChildOf(stage),
+            )).id();
+            if demo == Demo::Anisotropy {
+                world.entity_mut(light).insert(Motion::KeyLight);
+            }
+        }
+        match demo {
+            Demo::Custom | Demo::Vertex | Demo::Parallax => cube(world, stage, demo),
+            Demo::Billboard | Demo::Texture => cards(world, stage, demo),
+            Demo::Range | Demo::Anisotropy => compare(world, stage, demo),
+            _ => project(world, stage, camera, demo),
+        }
+    });
+    true
+}
+
+fn object(
+    world: &mut World,
+    stage: Entity,
+    mesh: impl Into<Mesh>,
+    material: impl Into<StandardMaterial>,
+    transform: Transform,
+) -> Entity {
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    let material = world.resource_mut::<Assets<StandardMaterial>>().add(material);
+    world.spawn((Mesh3d(mesh), MeshMaterial3d(material), transform, ChildOf(stage))).id()
+}
+
+fn paint(world: &mut World, srgb: bool, pixel: impl Fn(Vec2) -> [u8; 4]) -> Handle<Image> {
+    const N: u32 = 256;
+    let mut data = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let p = (Vec2::new(x as f32, y as f32) + 0.5) * (2. / N as f32) - 1.;
+            data.extend(pixel(p));
+        }
+    }
+    world.resource_mut::<Assets<Image>>().add(Image::new(
+        Extent3d { width: N, height: N, ..default() },
+        TextureDimension::D2,
+        data,
+        if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
+        RenderAssetUsages::default(),
+    ))
+}
+
+fn seal(p: Vec2) -> [u8; 4] {
+    let r = p.length();
+    if r > 0.94 {
+        [0; 4]
+    } else if r > 0.85 || (0.67..0.71).contains(&r) {
+        [255, 178, 58, 255]
+    } else if p.abs().dot(Vec2::new(1.4, 1.)) < 0.59 {
+        [238, 255, 238, 255]
+    } else {
+        [18, 134, 170, 255]
+    }
+}
+
+// A repeating beveled tile. The normal and depth maps describe the same edges.
+fn depth(p: Vec2) -> f32 {
+    let q = (p + 1.) * 3.;
+    (((q - q.floor() - 0.5).abs().max_element() - 0.36) * 9.).clamp(0., 1.)
+}
+
+fn normals(world: &mut World) -> Handle<Image> {
+    paint(world, false, |p| {
+        let dx = Vec2::X / 128.;
+        let dy = Vec2::Y / 128.;
+        let n = Vec3::new(
+            depth(p + dx) - depth(p - dx),
+            depth(p - dy) - depth(p + dy),
+            0.5,
+        ).normalize();
+        let rgb = (n + 1.) * 127.5;
+        [rgb.x as u8, rgb.y as u8, rgb.z as u8, 255]
+    })
+}
+
+fn indexed_cube() -> Mesh {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uv = Vec::new();
+    let mut indices = Vec::new();
+    for n in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Y, Vec3::NEG_Z] {
+        let up = if n.y == 0. { Vec3::Y } else { Vec3::Z };
+        let right = up.cross(n);
+        let i = positions.len() as u32;
+        for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            positions.push((n + right * x + up * y).to_array());
+            normals.push(n.to_array());
+            uv.push([(x + 1.) * 0.5, (1. - y) * 0.25]);
+        }
+        indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_indices(Indices::U32(indices))
+}
+
+fn cube(world: &mut World, stage: Entity, demo: Demo) {
+    let mut mesh = Mesh::from(Cuboid::new(2.3, 2.3, 2.3));
+    let mut mat = StandardMaterial::default();
+    match demo {
+        Demo::Custom => {
+            mesh = indexed_cube();
+            mat.base_color_texture = Some(paint(world, true, |p| {
+                let q = Vec2::new(p.x, 2. * p.y.abs() - 1.);
+                match (p.y > 0., q.length() < 0.65) {
+                    (true, true) => [255, 198, 41, 255],
+                    (true, false) => [137, 44, 75, 255],
+                    (false, true) => [47, 231, 199, 255],
+                    _ => [25, 59, 124, 255],
+                }
+            }));
+        }
+        Demo::Vertex => {
+            if let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+                let colors: Vec<_> = points.iter().map(|p| {
+                    let rgb = Vec3::from(*p) / 2.3 + 0.5;
+                    rgb.extend(1.).to_array()
+                }).collect();
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+            }
+        }
+        _ => {
+            mesh = mesh.with_generated_tangents().expect("cuboid has positions, normals and UVs");
+            mat.base_color_texture = Some(paint(world, true, |p| {
+                if depth(p) > 0.9 { [15, 34, 53, 255] } else { [59, 184, 180, 255] }
+            }));
+            mat.normal_map_texture = Some(normals(world));
+            mat.depth_map = Some(paint(world, false, |p| [(255. * depth(p)) as u8; 4]));
+            mat.parallax_depth_scale = 0.05;
+            mat.parallax_mapping_method = ParallaxMappingMethod::DEFAULT_RELIEF_MAPPING;
+        }
+    }
+    let id = object(world, stage, mesh, mat, Transform::default());
+    world.entity_mut(id).insert(Motion::Spin);
+    if demo == Demo::Custom {
+        world.entity_mut(id).insert(AtlasCube);
+    }
+}
+
+fn cards(world: &mut World, stage: Entity, demo: Demo) {
+    let image = paint(world, true, seal);
+    if demo == Demo::Billboard {
+        object(world, stage, Cuboid::new(4.5, 0.85, 0.2), Color::srgb(0.24, 0.34, 0.46),
+            Transform::from_xyz(0., -0.45, 0.));
+    }
+    for (i, color) in [Color::srgb(1., 0.25, 0.25), Color::WHITE, Color::srgb(0.3, 0.5, 1.)]
+        .into_iter().enumerate()
+    {
+        let side = i as f32 - 1.;
+        let id = object(world, stage, Rectangle::new(1.85, 1.85), StandardMaterial {
+            base_color_texture: Some(image.clone()),
+            base_color: color,
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            ..default()
+        }, Transform::from_xyz(side * 1.7, 0., -side.abs() * 0.6)
+            .with_rotation(Quat::from_rotation_y(-side * 0.37)));
+        if demo == Demo::Billboard {
+            world.entity_mut(id).insert(Motion::Card(i as f32 * TAU / 3.));
+        }
+    }
+}
+
+fn compare(world: &mut World, stage: Entity, demo: Demo) {
+    if demo == Demo::Anisotropy {
+        for side in [-1., 1.] {
+            let mesh = Sphere::new(1.12).mesh().uv(64, 32)
+                .with_generated_tangents().expect("UV sphere has normals and texture coordinates");
+            object(world, stage, mesh, StandardMaterial {
+                base_color: Color::srgb(0.94, 0.61, 0.34),
+                metallic: 0.78,
+                perceptual_roughness: 0.33,
+                anisotropy_strength: if side < 0. { 0. } else { 0.95 },
+                anisotropy_rotation: PI / 4.,
+                ..default()
+            }, Transform::from_xyz(side * 1.24, 0., 0.));
+        }
+    } else {
+        for i in 0..3 {
+            let pose = Transform::from_xyz((i as f32 - 1.) * 1.64, 0., 0.);
+            let near = object(world, stage, Sphere::new(0.72), Color::srgb(1., 0.65, 0.12), pose);
+            let far = object(world, stage, Cuboid::new(1.1, 1.1, 1.1), Color::srgb(0.1, 0.58, 1.), pose);
+            for (id, start_margin, end_margin) in [(near, 0.0..0.0, 5.8..6.6), (far, 5.8..6.6, 30.0..31.0)] {
+                world.entity_mut(id).insert((
+                    Motion::Lod(i as f32 * TAU / 3.),
+                    VisibilityRange { start_margin, end_margin, ..default() },
+                ));
+            }
+        }
+    }
+}
+
+fn project(world: &mut World, stage: Entity, camera: Entity, demo: Demo) {
+    for i in -3..=3 {
+        let z = if i % 2 == 0 { 0.08 } else { -0.08 };
+        object(world, stage, Cuboid::new(0.83, 3.5, 0.4), Color::srgb(0.54, 0.61, 0.69),
+            Transform::from_xyz(i as f32 * 0.85, 0., z - 0.2));
+    }
+    if demo == Demo::Light {
+        let image = paint(world, false, |p| {
+            if p.length() < 0.9 && p.x.abs() > 0.05 && p.y.abs() > 0.05 { [255; 4] } else { [0; 4] }
+        });
+        world.spawn((
+            SpotLight {
+                color: Color::srgb(1., 0.75, 0.38),
+                intensity: 200_000.,
+                inner_angle: 0.47,
+                outer_angle: 0.54,
+                ..default()
+            },
+            SpotLightTexture { image },
+            Transform::from_xyz(0., 0., 3.),
+            Motion::Gobo,
+            ChildOf(stage),
+        ));
+        return;
+    }
+
+    let image = paint(world, true, seal);
+    if demo == Demo::Forward {
+        // ForwardDecal's mesh hook depends on the forward decal render plugin.
+        let Some(mut materials) = world.get_resource_mut::<Assets<ForwardDecalMaterial<StandardMaterial>>>() else {
+            return;
+        };
+        let material = materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color_texture: Some(image),
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            },
+            extension: ForwardDecalMaterialExt::default(),
+        });
+        if world.get::<DepthPrepass>(camera).is_none() {
+            world.entity_mut(camera).insert(DepthPrepass);
+            world.entity_mut(stage).observe(move |_: On<Remove<Stage>>, mut commands: Commands| {
+                commands.entity(camera).try_remove::<DepthPrepass>();
+            });
+        }
+        world.spawn((
+            ForwardDecal,
+            MeshMaterial3d(material),
+            Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)).with_scale(Vec3::splat(2.45)),
+            Motion::Projector(0.),
+            ChildOf(stage),
+        ));
+    } else {
+        let mut decal = ClusteredDecal { base_color_texture: Some(image), ..default() };
+        if demo == Demo::Maps {
+            decal.normal_map_texture = Some(normals(world));
+            decal.metallic_roughness_texture = Some(paint(world, false, |p| {
+                if p.length() > 0.7 { [0, 55, 224, 255] } else { [0, 185, 0, 255] }
+            }));
+            decal.emissive_texture = Some(paint(world, true, |p| {
+                if seal(p)[0] == 238 { [85, 255, 242, 255] } else { [0, 0, 0, 255] }
+            }));
+        } else {
+            world.spawn((
+                decal.clone(),
+                Transform::from_scale(Vec3::splat(1.7)),
+                Motion::Projector(PI),
+                ChildOf(stage),
+            ));
+        }
+        world.spawn((
+            decal,
+            Transform::from_scale(Vec3::splat(2.45)),
+            Motion::Projector(0.),
+            ChildOf(stage),
+        ));
+    }
+}
+
+fn animate(
+    time: Option<Res<Time>>,
+    stages: Query<(&Stage, &Transform), Without<Motion>>,
+    cameras: Query<&Transform, (With<Camera3d>, Without<Motion>)>,
+    mut actors: Query<(&Motion, &ChildOf, &mut Transform)>,
+) {
+    let t = time.map_or(0., |time| time.elapsed_secs());
+    for (motion, parent, mut pose) in &mut actors {
+        match *motion {
+            Motion::Spin => pose.rotation = Quat::from_euler(EulerRot::XYZ, 0.36, t * 0.43 + 0.55, 0.1),
+            Motion::Card(phase) => {
+                let Ok((stage, origin)) = stages.get(parent.parent()) else { continue };
+                let Ok(view) = cameras.get(stage.0) else { continue };
+                let a = t * 0.63 + phase;
+                pose.translation = Vec3::new(2. * a.cos(), 0.3 * a.sin(), 1.3 * a.sin());
+                let inverse = origin.rotation.inverse();
+                let eye = inverse * (view.translation - origin.translation);
+                // Rectangle's face is +Z, opposite Transform::forward().
+                let away = pose.translation - eye;
+                pose.look_to(away, inverse * view.rotation * Vec3::Y);
+            }
+            Motion::Lod(phase) => pose.translation.z = 1.65 * (t * 0.83 + phase).sin(),
+            Motion::KeyLight => pose.translation.x = 3. * (t * 0.95).sin(),
+            Motion::Projector(phase) => {
+                pose.translation.x = 1.38 * (t * 0.73 + phase).cos();
+                pose.translation.y = 0.43 * (t * 0.73 + phase).sin();
+            }
+            Motion::Gobo => pose.rotation = Quat::from_rotation_z(t * 0.38),
+        }
+    }
+}
+
+fn flip_atlas(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    cubes: Query<&Mesh3d, With<AtlasCube>>,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+) {
+    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::Space)) {
+        return;
+    }
+    let Some(mut meshes) = meshes else { return };
+    for mesh in &cubes {
+        let Some(mut mesh) = meshes.get_mut(&mesh.0) else { continue };
+        if let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
+            for uv in uvs {
+                uv[1] = 1. - uv[1];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> (World, Entity) {
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        let camera = world.spawn(Camera3d::default()).id();
+        let root = world.spawn((Node::default(), Transform::default(), UiTargetCamera(camera))).id();
+        (world, root)
+    }
+
+    #[test]
+    fn studies_spawn_scoped_meshes_and_specialized_components() {
+        for id in [
+            "generate_custom_mesh", "billboard", "decal", "parallax_mapping", "texture",
+            "vertex_colors", "visibility_range", "anisotropy", "clustered_decals",
+            "clustered_decal_maps", "light_textures",
+        ] {
+            let (mut world, root) = scene();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            assert!(world.query::<&Mesh3d>().iter(&world).count() > 0, "{id}");
+            match id {
+                "billboard" => assert_eq!(world.query::<&Motion>().iter(&world).count(), 3),
+                "texture" => assert_eq!(world.resource::<Assets<Image>>().len(), 1),
+                "generate_custom_mesh" => {
+                    let mesh = world.query::<&Mesh3d>().single(&world).unwrap();
+                    let mesh = world.resource::<Assets<Mesh>>().get(&mesh.0).unwrap();
+                    assert_eq!(mesh.count_vertices(), 24);
+                    assert_eq!(mesh.indices().unwrap().len(), 36);
+                }
+                "vertex_colors" => {
+                    let (_, mesh) = world.resource::<Assets<Mesh>>().iter().next().unwrap();
+                    assert!(mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR));
+                }
+                "anisotropy" => assert!(world.resource::<Assets<StandardMaterial>>().iter()
+                    .any(|(_, m)| m.anisotropy_strength > 0.)),
+                "parallax_mapping" => assert!(world.resource::<Assets<StandardMaterial>>().iter()
+                    .any(|(_, m)| m.depth_map.is_some() && m.normal_map_texture.is_some())),
+                "visibility_range" => assert_eq!(world.query::<&VisibilityRange>().iter(&world).count(), 6),
+                "clustered_decals" => assert_eq!(world.query::<&ClusteredDecal>().iter(&world).count(), 2),
+                "clustered_decal_maps" => {
+                    let maps = world.query::<&ClusteredDecal>().single(&world).unwrap();
+                    assert!(maps.emissive_texture.is_some() && maps.normal_map_texture.is_some());
+                    assert!(maps.metallic_roughness_texture.is_some());
+                }
+                "light_textures" => assert!(world.query::<&SpotLightTexture>().single(&world).is_ok()),
+                // No forward decal plugin in this bare World: only the receivers should spawn.
+                "decal" => assert_eq!(world.query::<&ForwardDecal>().iter(&world).count(), 0),
+                _ => unreachable!(),
+            }
+            world.despawn(root);
+            assert_eq!(world.query::<&Mesh3d>().iter(&world).count(), 0);
+            assert_eq!(world.query::<&Stage>().iter(&world).count(), 0);
+        }
+    }
+
+    #[test]
+    fn ignores_unknown_ids_and_stale_roots() {
+        let (mut world, root) = scene();
+        assert!(!spawn("other", root, &mut world.commands()));
+        world.despawn(root);
+        assert!(spawn("texture", root, &mut world.commands()));
+        world.flush();
+        assert!(world.resource::<Assets<Mesh>>().is_empty());
+    }
+}

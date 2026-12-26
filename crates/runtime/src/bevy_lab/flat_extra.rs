@@ -1,0 +1,595 @@
+//! Camera2d examples presented inside the scene's HUD, not over the editor.
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::{visibility::RenderLayers, RenderTarget},
+    core_pipeline::{
+        mip_generation::{
+            generate_mips_for_phase, MipGenerationJobs, MipGenerationPhaseId, MipGenerationPipelines,
+        },
+        schedule::Core2d,
+        tonemapping::Tonemapping,
+    },
+    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    math::Affine2,
+    post_process::bloom::Bloom,
+    prelude::*,
+    render::{
+        render_asset::RenderAssets,
+        render_resource::{Extent3d, PipelineCache, TextureDimension, TextureFormat, TextureUsages},
+        renderer::RenderContext,
+        texture::GpuImage,
+        Extract, RenderApp,
+    },
+    sprite::{Anchor, Text2dShadow},
+    text::{LineBreak, TextBounds},
+    window::{WindowCloseRequested, WindowRef, WindowResolution},
+};
+
+const MAIN: RenderLayers = RenderLayers::layer(23);
+const EXTRA: RenderLayers = RenderLayers::layer(24);
+const WIDTH: u32 = 800;
+const HEIGHT: u32 = 450;
+const BACKDROP: Color = Color::srgb(0.035, 0.055, 0.11);
+const CYAN: Color = Color::srgb(0.28, 0.9, 1.);
+const GOLD: Color = Color::srgb(1., 0.75, 0.25);
+
+pub(super) fn plugin(app: &mut App) {
+    app.add_systems(
+        Update,
+        (
+            animate,
+            fit_canvas,
+            paint.run_if(any_with_component::<Brush>),
+            adjust_bloom.run_if(any_with_component::<Glow>),
+            regenerate.run_if(any_with_component::<Mips>),
+            close_secondary.run_if(any_with_component::<Secondary>),
+        ),
+    );
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(ExtractSchedule, extract_mips);
+        render.add_systems(Core2d, downsample);
+    }
+}
+
+pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
+    let setup: fn(&mut World, Entity, Entity) = match id {
+        "bloom_2d" => bloom,
+        "cpu_draw" => cpu_draw,
+        "text2d" => text,
+        "multi_window_text" => windows,
+        "mesh2d_repeated_texture" => repeated,
+        "pixel_grid_snap" => pixels,
+        "dynamic_mip_generation" => mips,
+        _ => return false,
+    };
+    commands.queue(move |world: &mut World| {
+        if world.get_entity(root).is_err() || !world.contains_resource::<Assets<Image>>() {
+            return;
+        }
+        let (camera, target) = surface(world, root, WIDTH, HEIGHT, MAIN, -1);
+        let canvas = world
+            .spawn((
+                ChildOf(root),
+                ImageNode::new(target),
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: percent(100),
+                    height: percent(100),
+                    ..default()
+                },
+                Pickable::IGNORE,
+            ))
+            .id();
+        world.entity_mut(root).insert((Canvas(canvas), BackgroundColor(BACKDROP)));
+        setup(world, root, camera);
+    });
+    true
+}
+
+#[derive(Component)]
+struct Canvas(Entity);
+
+fn fit_canvas(
+    roots: Query<(&Canvas, &ComputedNode), Or<(Added<Canvas>, Changed<ComputedNode>)>>,
+    mut nodes: Query<&mut Node>,
+) {
+    for (canvas, layout) in &roots {
+        let size = layout.size();
+        if size.min_element() <= 0. {
+            continue;
+        }
+        let extent = Vec2::new(WIDTH as f32, HEIGHT as f32);
+        let fraction = extent * (size / extent).min_element() / size;
+        if let Ok(mut node) = nodes.get_mut(canvas.0) {
+            node.width = percent(100. * fraction.x);
+            node.height = percent(100. * fraction.y);
+            node.left = percent(50. * (1. - fraction.x));
+            node.top = percent(50. * (1. - fraction.y));
+        }
+    }
+}
+
+fn surface(
+    world: &mut World,
+    root: Entity,
+    width: u32,
+    height: u32,
+    layer: RenderLayers,
+    order: isize,
+) -> (Entity, Handle<Image>) {
+    let mut image = Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None);
+    image.sampler = ImageSampler::nearest();
+    let handle = world.resource_mut::<Assets<Image>>().add(image);
+    let camera = world
+        .spawn((
+            ChildOf(root),
+            Camera2d,
+            Camera {
+                order,
+                clear_color: ClearColorConfig::Custom(BACKDROP),
+                ..default()
+            },
+            RenderTarget::Image(handle.clone().into()),
+            layer,
+        ))
+        .id();
+    (camera, handle)
+}
+
+fn label(world: &mut World, root: Entity, words: &str, x: f32, y: f32) -> Entity {
+    world
+        .spawn((
+            ChildOf(root),
+            MAIN,
+            Text2d::new(words),
+            TextFont::from_font_size(22.),
+            Text2dShadow::default(),
+            Transform::from_xyz(x, y, 5.),
+        ))
+        .id()
+}
+
+fn mesh(
+    world: &mut World,
+    root: Entity,
+    shape: impl Into<Mesh>,
+    material: ColorMaterial,
+    x: f32,
+) {
+    let geometry = world.get_resource_or_init::<Assets<Mesh>>().add(shape);
+    let color = world.get_resource_or_init::<Assets<ColorMaterial>>().add(material);
+    world.spawn((
+        ChildOf(root),
+        MAIN,
+        Mesh2d(geometry),
+        MeshMaterial2d(color),
+        Transform::from_xyz(x, 0., 0.),
+    ));
+}
+
+#[derive(Component)]
+struct Glow {
+    enabled: bool,
+    intensity: f32,
+}
+
+fn bloom(world: &mut World, root: Entity, camera: Entity) {
+    let effect = Bloom::default();
+    world.entity_mut(camera).insert((
+        Tonemapping::TonyMcMapface,
+        Glow {
+            enabled: true,
+            intensity: effect.intensity,
+        },
+        effect,
+    ));
+    mesh(world, root, Circle::new(63.), ColorMaterial::from_color(Color::linear_rgb(12., 0.2, 1.)), -220.);
+    mesh(world, root, RegularPolygon::new(76., 6), ColorMaterial::from_color(Color::linear_rgb(0.1, 2., 16.)), 220.);
+    world.spawn((
+        ChildOf(root),
+        MAIN,
+        Sprite::from_color(Color::linear_rgb(1., 8., 2.), Vec2::splat(94.)),
+        Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4)),
+    ));
+    label(world, root, "Space: bloom on/off     Q / A: intensity", 0., -177.);
+}
+
+fn adjust_bloom(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut cameras: Query<(&mut Glow, &mut Bloom)>,
+) {
+    for (mut settings, mut bloom) in &mut cameras {
+        if keys.just_pressed(KeyCode::Space) {
+            settings.enabled = !settings.enabled;
+        }
+        let change = keys.pressed(KeyCode::KeyQ) as i8 - keys.pressed(KeyCode::KeyA) as i8;
+        settings.intensity = (settings.intensity + change as f32 * time.delta_secs() * 0.4).clamp(0., 1.);
+        bloom.intensity = if settings.enabled { settings.intensity } else { 0. };
+    }
+}
+
+fn rgba(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Image {
+    let mut bytes = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            bytes.extend(pixel(x, y));
+        }
+    }
+    Image::new(
+        Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        bytes,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::all(),
+    )
+}
+
+#[derive(Component, Default)]
+struct Brush(u32);
+
+fn disc() -> Image {
+    let mut image = rgba(256, |x, y| {
+        let r = Vec2::new(x as f32 - 128., y as f32 - 128.).length() / 128.;
+        [250, 235, 205, ((1. - r) * 255.) as u8]
+    });
+    image.sampler = ImageSampler::nearest();
+    image
+}
+
+fn paint_steps(image: &mut Image, brush: &mut Brush, steps: u32) {
+    let Some(data) = image.data.as_mut() else { return };
+    for _ in 0..steps {
+        let t = brush.0 as f32;
+        let p = Vec2::splat(128.) + Vec2::from_angle(t * 0.0123) * (127. * (t * 0.12345).sin());
+        let i = 4 * (p.x as usize + 256 * p.y as usize);
+        let colors = [[12, 36, 90], [227, 29, 84], [12, 171, 155], [110, 44, 204]];
+        data[i..i + 3].copy_from_slice(&colors[(brush.0 as usize / 512) % colors.len()]);
+        brush.0 = brush.0.wrapping_add(1);
+    }
+}
+
+fn cpu_draw(world: &mut World, root: Entity, _: Entity) {
+    let mut image = disc();
+    let mut brush = Brush::default();
+    paint_steps(&mut image, &mut brush, 2048);
+    let handle = world.resource_mut::<Assets<Image>>().add(image);
+    world.spawn((
+        ChildOf(root),
+        MAIN,
+        Sprite::from_image(handle),
+        Transform::from_scale(Vec3::splat(1.65)),
+        brush,
+    ));
+}
+
+fn paint(mut images: ResMut<Assets<Image>>, mut brushes: Query<(&Sprite, &mut Brush)>) {
+    for (sprite, mut brush) in &mut brushes {
+        if let Some(mut image) = images.get_mut(&sprite.image) {
+            paint_steps(&mut image, &mut brush, 24);
+        }
+    }
+}
+
+fn repeated(world: &mut World, root: Entity, _: Entity) {
+    for (x, name, mode) in [
+        (-182., "Repeat", ImageAddressMode::Repeat),
+        (182., "Clamp to edge", ImageAddressMode::ClampToEdge),
+    ] {
+        let mut tile = rgba(64, |u, v| {
+            let diamond = u.abs_diff(32) + v.abs_diff(32);
+            match diamond {
+                0..=10 => [250, 188, 72, 255],
+                11..=23 => [36, 179, 196, 255],
+                26..=29 => [216, 231, 243, 255],
+                _ => [29, 55, 100, 255],
+            }
+        });
+        tile.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: mode,
+            address_mode_v: mode,
+            ..ImageSamplerDescriptor::linear()
+        });
+        let texture = world.resource_mut::<Assets<Image>>().add(tile);
+        let material = ColorMaterial {
+            texture: Some(texture),
+            uv_transform: Affine2::from_scale(Vec2::new(2., 3.)),
+            ..default()
+        };
+        mesh(world, root, Rectangle::new(280., 280.), material, x);
+        label(world, root, name, x, 173.);
+    }
+}
+
+#[derive(Component)]
+enum Motion {
+    Translate,
+    Rotate,
+    Scale,
+    Orbit(f32),
+}
+
+fn text(world: &mut World, root: Entity, _: Entity) {
+    for (x, name, motion) in [
+        (-236., "Translation", Motion::Translate),
+        (0., "Rotation", Motion::Rotate),
+        (236., "Scale", Motion::Scale),
+    ] {
+        let id = label(world, root, name, x, 72.);
+        world.entity_mut(id).insert((motion, TextColor(CYAN), TextFont::from_font_size(31.)));
+    }
+    for (name, anchor) in [("Top right ", Anchor::TOP_RIGHT), (" Bottom left", Anchor::BOTTOM_LEFT)] {
+        let id = label(world, root, name, 0., 168.);
+        world.entity_mut(id).insert((anchor, TextColor(GOLD)));
+    }
+    for (x, mode, name) in [
+        (-175., LineBreak::WordBoundary, "Word boundaries keep whole words together within the box."),
+        (175., LineBreak::AnyCharacter, "Character wrapping can split even extraordinarilylongwords."),
+    ] {
+        world.spawn((
+            ChildOf(root),
+            MAIN,
+            Sprite::from_color(Color::srgb(0.1, 0.18, 0.29), Vec2::new(308., 146.)),
+            Transform::from_xyz(x, -103., 0.),
+        ));
+        let id = label(world, root, name, x, -103.);
+        world.entity_mut(id).insert((
+            TextBounds::new(264., 128.),
+            TextLayout::new(Justify::Center, mode),
+        ));
+    }
+}
+
+fn animate(time: Res<Time>, mut items: Query<(&Motion, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (motion, mut transform) in &mut items {
+        match *motion {
+            Motion::Translate => transform.translation.x = -236. + t.sin() * 42.,
+            Motion::Rotate => transform.rotation = Quat::from_rotation_z(t.sin() * 0.65),
+            Motion::Scale => transform.scale = Vec3::splat(1. + 0.4 * t.sin()),
+            Motion::Orbit(unit) => {
+                transform.translation.x = (-40. + 12. * t.cos()) * unit;
+                transform.translation.y = 12. * t.sin() * unit;
+                transform.rotation = Quat::from_rotation_z(t);
+            }
+        }
+    }
+}
+
+fn pixels(world: &mut World, root: Entity, _: Entity) {
+    let (_, target) = surface(world, root, WIDTH / 5, HEIGHT / 5, EXTRA, -2);
+    world.spawn((
+        ChildOf(root),
+        MAIN,
+        Sprite::from_image(target),
+        Transform::from_xyz(0., 0., -1.).with_scale(Vec3::splat(5.)),
+    ));
+    for (layer, unit) in [(EXTRA, 1.), (MAIN, -5.)] {
+        world.spawn((
+            ChildOf(root),
+            layer,
+            Sprite::from_color(GOLD, Vec2::new(21., 13.) * f32::abs(unit)),
+            Motion::Orbit(unit),
+        ));
+    }
+    label(world, root, "160 x 90  /  nearest", -200., -166.);
+    label(world, root, "800 x 450  /  native", 200., -166.);
+}
+
+#[derive(Component)]
+struct Secondary;
+
+fn windows(world: &mut World, root: Entity, _: Entity) {
+    let secondary = world
+        .spawn((
+            ChildOf(root),
+            Secondary,
+            Window {
+                title: "Text at 2x".into(),
+                resolution: WindowResolution::new(WIDTH, HEIGHT).with_scale_factor_override(2.),
+                ..default()
+            },
+            Transform::default(),
+            Visibility::default(),
+        ))
+        .id();
+    let camera = world
+        .spawn((
+            ChildOf(secondary),
+            Camera2d,
+            EXTRA,
+            RenderTarget::Window(WindowRef::Entity(secondary)),
+        ))
+        .id();
+    for (parent, name, layer) in [
+        (root, "Primary", MAIN),
+        (secondary, "Secondary", EXTRA),
+    ] {
+        let id = label(world, parent, &format!("Text2d: {name}"), 0., 24.);
+        world.entity_mut(id).insert((layer, TextColor(GOLD)));
+        let mut ui = world.spawn((
+            ChildOf(parent),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(12.),
+                bottom: px(12.),
+                ..default()
+            },
+            Text::new(format!("UI: {name}")),
+            TextFont::from_font_size(22.),
+            Pickable::IGNORE,
+        ));
+        if parent == secondary {
+            ui.insert(UiTargetCamera(camera));
+        }
+    }
+    let id = label(world, root, "Text2d: both windows", 0., -24.);
+    world.entity_mut(id).insert((RenderLayers::from_layers(&[23, 24]), TextColor(CYAN)));
+}
+
+fn close_secondary(
+    mut commands: Commands,
+    requests: Option<MessageReader<WindowCloseRequested>>,
+    windows: Query<(), With<Secondary>>,
+) {
+    let Some(mut requests) = requests else { return };
+    for request in requests.read() {
+        if windows.contains(request.window) {
+            commands.entity(request.window).try_despawn();
+        }
+    }
+}
+
+const PHASE: MipGenerationPhaseId = MipGenerationPhaseId(0x4152_4332);
+
+#[derive(Component, Clone, Copy)]
+struct Mips {
+    side: u32,
+    enabled: bool,
+    reversed: bool,
+}
+
+#[derive(Component)]
+struct MipPreview(Entity);
+
+fn source(settings: &Mips) -> Image {
+    let side = settings.side;
+    let mut image = rgba(side, |x, y| {
+        let p = Vec2::new(x as f32, y as f32) * 2. / side as f32 - Vec2::ONE;
+        if p.length_squared() > 1. {
+            [0; 4]
+        } else if (p.length_squared() < 0.25) ^ settings.reversed {
+            [245, 104, 14, 255]
+        } else {
+            [4, 98, 215, 255]
+        }
+    });
+    // Upload the top level only with blank lower levels for Bevy's compute pass.
+    let levels = side.ilog2() + 1;
+    let pixels: u32 = (0..levels).map(|level| (side >> level).pow(2)).sum();
+    image.data.as_mut().unwrap().resize((pixels * 4) as usize, 0);
+    image.texture_descriptor.format = TextureFormat::Rgba8Unorm;
+    image.texture_descriptor.usage |= TextureUsages::STORAGE_BINDING;
+    image.texture_descriptor.mip_level_count = levels;
+    image.sampler = ImageSampler::linear();
+    image
+}
+
+fn mips(world: &mut World, root: Entity, _: Entity) {
+    let settings = Mips { side: 256, enabled: true, reversed: false };
+    let image = world.resource_mut::<Assets<Image>>().add(source(&settings));
+    let mut x = -340.;
+    for level in 0..5 {
+        let side = 256. / (1 << level) as f32;
+        let id = world.spawn((
+            ChildOf(root),
+            MAIN,
+            MipPreview(root),
+            Sprite { image: image.clone(), custom_size: Some(Vec2::splat(side)), ..default() },
+            Transform::from_xyz(x + side * 0.5, 20., 0.),
+        )).id();
+        if level == 0 {
+            world.entity_mut(id).insert(settings);
+        }
+        label(world, root, &format!("{side}px"), x + side * 0.5, -138.);
+        x += side + 44.;
+    }
+    label(world, root, "M: mipmaps    R: recolor    Left / Right: source size", 0., -190.);
+}
+
+fn regenerate(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut images: ResMut<Assets<Image>>,
+    mut sources: Query<(&mut Mips, &MipPreview)>,
+    mut previews: Query<(&MipPreview, &mut Sprite)>,
+) {
+    for (mut settings, source_preview) in &mut sources {
+        if keys.just_pressed(KeyCode::KeyM) {
+            settings.enabled = !settings.enabled;
+        } else if keys.just_pressed(KeyCode::KeyR) {
+            settings.reversed = !settings.reversed;
+        } else if keys.just_pressed(KeyCode::ArrowRight) {
+            settings.side = (settings.side * 2).min(512);
+        } else if keys.just_pressed(KeyCode::ArrowLeft) {
+            settings.side = (settings.side / 2).max(64);
+        } else {
+            continue;
+        }
+        // Bevy caches the mip bind groups by image ID; a resized or recolored
+        // source needs a fresh ID, shared by all previews of this root.
+        let image = images.add(source(&settings));
+        for (preview, mut sprite) in &mut previews {
+            if preview.0 == source_preview.0 {
+                sprite.image = image.clone();
+            }
+        }
+    }
+}
+
+fn extract_mips(sources: Extract<Query<(&Mips, &Sprite)>>, mut jobs: ResMut<MipGenerationJobs>) {
+    for (settings, sprite) in &sources {
+        if settings.enabled {
+            jobs.add(PHASE, sprite.image.id());
+        }
+    }
+}
+
+fn downsample(
+    jobs: Res<MipGenerationJobs>,
+    cache: Res<PipelineCache>,
+    pipelines: Option<Res<MipGenerationPipelines>>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut context: RenderContext,
+) {
+    if let Some(pipelines) = pipelines {
+        generate_mips_for_phase(PHASE, &jobs, &cache, &pipelines, &images, &mut context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawing_preserves_the_discs_alpha() {
+        let mut image = disc();
+        let before = image.data.clone().unwrap();
+        paint_steps(&mut image, &mut Brush::default(), 512);
+        let after = image.data.unwrap();
+        assert!(before != after);
+        assert!(before.chunks_exact(4).zip(after.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    }
+
+    #[test]
+    fn all_levels_are_allocated_but_only_the_top_is_painted() {
+        let image = source(&Mips { side: 4, enabled: true, reversed: false });
+        assert_eq!(image.texture_descriptor.mip_level_count, 3);
+        let bytes = image.data.unwrap();
+        assert_eq!(bytes.len(), 4 * (16 + 4 + 1));
+        assert!(bytes[..64].iter().any(|&x| x != 0));
+        assert!(bytes[64..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn views_and_secondary_window_die_with_the_root() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<ColorMaterial>>();
+        for id in [
+            "bloom_2d", "cpu_draw", "text2d", "multi_window_text", "mesh2d_repeated_texture",
+            "pixel_grid_snap", "dynamic_mip_generation",
+        ] {
+            let root = world.spawn((Node::default(), Transform::default())).id();
+            assert!(spawn(id, root, &mut world.commands()));
+            world.flush();
+            assert!(world.get::<Canvas>(root).is_some(), "{id}");
+            assert_eq!(world.query::<&Window>().iter(&world).count(), usize::from(id == "multi_window_text"));
+            let children = world.query_filtered::<Entity, With<ChildOf>>().iter(&world).collect::<Vec<_>>();
+            assert!(!children.is_empty());
+            world.despawn(root);
+            world.flush();
+            assert!(children.into_iter().all(|child| world.get_entity(child).is_err()), "{id}");
+        }
+    }
+}
