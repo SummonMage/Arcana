@@ -1,4 +1,5 @@
 //! Scene-owned compute inputs. Only the pipelines survive a scene change.
+use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::{NoFrustumCulling, RenderLayers},
@@ -9,7 +10,7 @@ use bevy::{
     render::{
         RenderApp,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
-        gpu_readback::{Readback, ReadbackComplete},
+        gpu_readback::{Readback, ReadbackComplete, ReadbackOnce},
         mesh::allocator::MeshAllocator,
         render_asset::RenderAssets,
         render_resource::{binding_types::*, *},
@@ -51,7 +52,7 @@ pub(super) fn plugin(app: &mut App) {
         assets.add(Shader::from_wgsl(include_str!("compute/fallback.wgsl"), "lab/fallback.wgsl")),
     ]);
     app.add_plugins(ExtractComponentPlugin::<Work>::default())
-        .add_systems(Update, rotate);
+        .add_systems(Update, (rotate, snapshot));
     app.sub_app_mut(RenderApp)
         .insert_resource(programs)
         .add_systems(RenderGraph, dispatch.before(camera_driver));
@@ -121,28 +122,53 @@ fn readback(world: &mut World, root: Entity) {
     let image = images.add(surface(16, 1, TextureFormat::R32Uint));
     let Some(mut buffers) = world.get_resource_mut::<Assets<ShaderBuffer>>() else { return };
     let buffer = buffers.add(ShaderBuffer::from(vec![0u32; 16]));
-    world.spawn((ChildOf(root), Work::Read(buffer.clone(), image.clone())));
+    world.spawn((ChildOf(root), Work::Read(buffer.clone(), image.clone())))
+        .observe(show_readback);
     for (i, (label, read)) in [
         ("Buffer", Readback::buffer(buffer.clone())),
         ("Bytes 16..48", Readback::buffer_range(buffer, 16, 32)),
         ("Texture", Readback::texture(image)),
     ].into_iter().enumerate() {
-        world.spawn((
-            ChildOf(root),
-            Row(label),
-            read,
-            Text::new(format!("{label} · awaiting GPU")),
-            TextFont { font_size: FontSize::Px(19.), ..default() },
-            BackgroundColor(Color::srgb(0.03, 0.06, 0.12)),
-            Node {
-                position_type: PositionType::Absolute,
-                left: percent(6),
-                top: percent(25. + i as f32 * 20.),
-                width: percent(88),
-                padding: UiRect::all(px(12)),
-                ..default()
-            },
-        )).observe(show_readback);
+        world.spawn((ChildOf(root), read, readback_row(label, i)))
+            .observe(show_readback);
+    }
+}
+
+fn readback_row(label: &'static str, index: usize) -> impl Bundle {
+    (
+        Row(label),
+        Text::new(format!("{label} · awaiting GPU")),
+        TextFont { font_size: FontSize::Px(19.), ..default() },
+        BackgroundColor(Color::srgb(0.03, 0.06, 0.12)),
+        Node {
+            position_type: PositionType::Absolute,
+            left: percent(6),
+            top: percent(25. + index as f32 * 20.),
+            width: percent(88),
+            padding: UiRect::all(px(12)),
+            ..default()
+        },
+    )
+}
+
+fn snapshot(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    jobs: Query<(Entity, &Work)>,
+    mut commands: Commands,
+) {
+    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::Space)) {
+        return;
+    }
+    for (entity, job) in &jobs {
+        if let Work::Read(buffer, _) = job {
+            // Bevy removes the one-shot request after extraction. Keep its result
+            // on this scene's job while the three live rows continue updating.
+            commands.entity(entity).insert((
+                ReadbackOnce::buffer(buffer.clone()),
+                readback_row("Buffer (once)", 3),
+            ));
+        }
     }
 }
 
@@ -153,6 +179,61 @@ fn show_readback(event: On<ReadbackComplete>, mut rows: Query<(&Row, &mut Text)>
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]).to_string())
             .collect::<Vec<_>>();
         text.0 = format!("{}\n{}", label.0, values.join("   "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::gpu_readback::GpuReadbackPlugin;
+
+    #[test]
+    fn space_snapshots_the_live_buffer_once_unless_controls_are_blocked() {
+        let mut app = App::new();
+        app.add_plugins(GpuReadbackPlugin::default())
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<ShaderBuffer>>()
+            .add_systems(Update, snapshot);
+        let world = app.world_mut();
+        let root = world.spawn_empty().id();
+        readback(world, root);
+        let (job, Work::Read(buffer, _)) = world.query::<(Entity, &Work)>().single(world).unwrap()
+        else {
+            panic!("expected readback job");
+        };
+        let buffer_id = buffer.id();
+        let mut requests = world.query::<&Readback>();
+        assert_eq!(requests.iter(world).count(), 3);
+
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Space);
+        app.insert_resource(keys)
+            .insert_resource(ControlsBlocked(true));
+        app.update();
+        assert!(app.world().get::<Readback>(job).is_none());
+        app.insert_resource(ControlsBlocked(false));
+        app.update();
+        assert!(app.world().get::<ReadbackOnce>(job).is_some());
+        assert!(matches!(
+            app.world().get::<Readback>(job),
+            Some(Readback::Buffer { buffer, start_offset_and_size: None }) if buffer.id() == buffer_id
+        ));
+
+        // The GPU result arrives after the one-shot components are removed.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        assert_eq!(requests.iter(app.world()).count(), 3);
+        app.world_mut().trigger(ReadbackComplete {
+            entity: job,
+            data: 42u32.to_le_bytes().to_vec(),
+        });
+        app.update();
+        assert_eq!(app.world().get::<Text>(job).unwrap().0, "Buffer (once)\n42");
+        app.world_mut().despawn(root);
+        assert!(app.world().get_entity(job).is_err());
+        assert_eq!(requests.iter(app.world()).count(), 0);
     }
 }
 
