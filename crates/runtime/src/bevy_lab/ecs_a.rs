@@ -1,0 +1,521 @@
+use std::collections::HashMap;
+
+use bevy::{
+    app::{MainScheduleOrder, SubApp},
+    ecs::{
+        batching::BatchingStrategy,
+        entity_disabling::Disabled,
+        error::{BevyError, ErrorContext},
+        query::{QueryData, QueryFilter},
+        schedule::{
+            FixedBitSet, ScheduleLabel, SingleThreadedExecutor, SystemExecutor, SystemSchedule,
+        },
+        system::{RunSystemOnce, SystemId},
+    },
+    prelude::*,
+    tasks::{ComputeTaskPool, TaskPool},
+};
+
+pub(super) fn run(id: &str) -> Option<String> {
+    let mut world = World::new();
+    Some(match id {
+        "ecs_guide" => guide(&mut world),
+        "change_detection" => changes(&mut world),
+        "callbacks" => callbacks(&mut world),
+        "component_hooks" => hooks(&mut world),
+        "custom_executor" => executor(&mut world),
+        "custom_schedule" => schedules(),
+        "extraction" => extraction(&mut world),
+        "custom_query_param" => custom_query(&mut world),
+        "dynamic" => dynamic(&mut world),
+        "message" => messages(&mut world),
+        "entity_disabling" => disabling(&mut world),
+        "generic_system" => generic(&mut world),
+        "hierarchy" => hierarchy(&mut world),
+        "immutable_components" => immutable(&mut world),
+        "iter_combinations" => combinations(&mut world),
+        "one_shot_systems" => one_shots(&mut world),
+        "parallel_query" => parallel(&mut world),
+        _ => return None,
+    })
+}
+
+#[derive(Component)]
+struct Player(&'static str, u32);
+
+#[derive(Component, PartialEq)]
+struct Points(u32);
+
+#[derive(Resource, Default, PartialEq)]
+struct Round(u32);
+
+fn guide(world: &mut World) -> String {
+    world.init_resource::<Round>();
+    world.spawn((Player("Ivy", 2), Points(0)));
+    world.spawn((Player("Rio", 3), Points(0)));
+    let mut play = Schedule::default();
+    play.add_systems(
+        (
+            |mut round: ResMut<Round>| round.0 += 1,
+            |mut players: Query<(&Player, &mut Points)>| {
+                for (player, mut score) in &mut players {
+                    score.0 += player.1;
+                }
+            },
+        )
+            .chain(),
+    );
+    let mut players = world.query::<(&Player, &Points)>();
+    for _ in 0..5 {
+        play.run(world);
+        if let Some((winner, score)) = players.iter(world).find(|(_, score)| score.0 >= 8) {
+            let round = world.resource::<Round>().0;
+            assert_eq!((winner.0, round, score.0), ("Rio", 3, 9));
+            return format!(
+                "Round {round}: {} wins with {} points (goal 8)",
+                winner.0, score.0
+            );
+        }
+    }
+    unreachable!("the players must reach the target")
+}
+
+fn changes(world: &mut World) -> String {
+    let entity = world.spawn(Points(0)).id();
+    world.init_resource::<Round>();
+    let monitor = world.register_system(
+        |points: Query<&Points, Changed<Points>>, round: Res<Round>| {
+            (points.iter().count(), round.is_changed())
+        },
+    );
+    let added = world.run_system(monitor).unwrap();
+    world
+        .get_mut::<Points>(entity)
+        .unwrap()
+        .set_if_neq(Points(0));
+    world.resource_mut::<Round>().set_if_neq(Round(0));
+    let equal = world.run_system(monitor).unwrap();
+    world.get_mut::<Points>(entity).unwrap().0 += 1;
+    world.resource_mut::<Round>().0 += 1;
+    let edited = world.run_system(monitor).unwrap();
+    assert_eq!([added, equal, edited], [(1, true), (0, false), (1, true)]);
+    format!("(changed scores, round changed): added {added:?}, equal {equal:?}, edited {edited:?}")
+}
+
+#[derive(Resource, Default)]
+struct Trace(Vec<&'static str>);
+
+fn callbacks(world: &mut World) -> String {
+    #[derive(Component)]
+    struct Popup(SystemId);
+    #[derive(Component)]
+    struct Open;
+
+    world.init_resource::<Trace>();
+    let accept = world.register_system(|mut log: ResMut<Trace>| log.0.push("accepted"));
+    let close = world.register_system(|mut log: ResMut<Trace>| log.0.push("closed"));
+    let confirm = world.spawn(Popup(accept)).id();
+    let cancel = world.spawn(Popup(close)).id();
+    let dispatch = world.register_system(
+        |opened: Query<&Popup, Added<Open>>, mut commands: Commands| {
+            for popup in &opened {
+                commands.run_system(popup.0);
+            }
+        },
+    );
+    for entity in [confirm, cancel] {
+        world.entity_mut(entity).insert(Open);
+        world.run_system(dispatch).unwrap();
+    }
+    let calls = &world.resource::<Trace>().0;
+    assert_eq!(calls, &["accepted", "closed"]);
+    format!("Popup callbacks: {}", calls.join(" → "))
+}
+
+fn hooks(world: &mut World) -> String {
+    #[derive(Component)]
+    struct Binding(KeyCode);
+    #[derive(Resource, Default)]
+    struct Bindings(HashMap<KeyCode, Entity>);
+
+    world.init_resource::<Bindings>();
+    world.init_resource::<Trace>();
+    world
+        .register_component_hooks::<Binding>()
+        .on_add(|mut world, ctx| {
+            let key = world.get::<Binding>(ctx.entity).unwrap().0;
+            world.resource_mut::<Bindings>().0.insert(key, ctx.entity);
+            world.resource_mut::<Trace>().0.push("added");
+        })
+        .on_remove(|mut world, ctx| {
+            let key = world.get::<Binding>(ctx.entity).unwrap().0;
+            world.resource_mut::<Bindings>().0.remove(&key);
+            world.resource_mut::<Trace>().0.push("removed");
+        });
+    let key = KeyCode::Space;
+    let entity = world.spawn(Binding(key)).id();
+    assert_eq!(world.resource::<Bindings>().0[&key], entity);
+    world.entity_mut(entity).remove::<Binding>();
+    let remaining = world.resource::<Bindings>().0.len();
+    assert_eq!(remaining, 0);
+    let events = world.resource::<Trace>().0.join(" → ");
+    format!("{key:?}: {events}; {remaining} bindings left")
+}
+
+struct TracingExecutor(SingleThreadedExecutor);
+
+impl SystemExecutor for TracingExecutor {
+    fn init(&mut self, schedule: &SystemSchedule) {
+        self.0.init(schedule);
+    }
+
+    fn run(
+        &mut self,
+        schedule: &mut SystemSchedule,
+        world: &mut World,
+        skip: Option<&FixedBitSet>,
+        handler: fn(BevyError, ErrorContext),
+    ) {
+        world.resource_mut::<Trace>().0.push("begin");
+        self.0.run(schedule, world, skip, handler);
+        world.resource_mut::<Trace>().0.push("end");
+    }
+
+    fn set_apply_final_deferred(&mut self, value: bool) {
+        self.0.set_apply_final_deferred(value);
+    }
+}
+
+fn executor(world: &mut World) -> String {
+    world.init_resource::<Trace>();
+    let mut schedule = Schedule::default();
+    schedule.set_executor(TracingExecutor(SingleThreadedExecutor::new()));
+    schedule.add_systems(
+        (
+            |mut log: ResMut<Trace>| log.0.push("move"),
+            |mut log: ResMut<Trace>| log.0.push("collide"),
+        )
+            .chain(),
+    );
+    schedule.run(world);
+    let events = &world.resource::<Trace>().0;
+    assert_eq!(events, &["begin", "move", "collide", "end"]);
+    events.join(" → ")
+}
+
+fn schedules() -> String {
+    #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+    struct Prepare;
+    #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+    struct Score;
+
+    let mut app = App::new();
+    app.init_resource::<Trace>()
+        .add_systems(Startup, |mut log: ResMut<Trace>| log.0.push("startup"))
+        .add_systems(Prepare, |mut log: ResMut<Trace>| log.0.push("prepare"))
+        .add_systems(Update, |mut log: ResMut<Trace>| log.0.push("update"))
+        .add_systems(Score, |mut log: ResMut<Trace>| log.0.push("score"));
+    let mut order = app.world_mut().resource_mut::<MainScheduleOrder>();
+    order.insert_startup_after(Startup, Prepare);
+    order.insert_after(Update, Score);
+    app.update();
+    app.update();
+    let events = &app.world().resource::<Trace>().0;
+    assert_eq!(
+        events,
+        &["startup", "prepare", "update", "score", "update", "score"]
+    );
+    events.join(" → ")
+}
+
+fn extraction(world: &mut World) -> String {
+    #[derive(Component)]
+    struct ScreenX(f32);
+
+    let source = world
+        .spawn((Transform::from_xyz(2., 0., 0.), Points(5)))
+        .id();
+    let mut view = SubApp::new();
+    let target = view.world_mut().spawn_empty().id();
+    view.set_extract(move |main, view| {
+        let x = main.get::<Transform>(source).unwrap().translation.x;
+        view.entity_mut(target).insert(ScreenX(x * 16.));
+    });
+    view.extract(world);
+    let before = view.world().get::<ScreenX>(target).unwrap().0;
+    world.get_mut::<Transform>(source).unwrap().translation.x += 1.;
+    view.extract(world);
+    let after = view.world().get::<ScreenX>(target).unwrap().0;
+    assert_eq!((before, after), (32., 48.));
+    assert!(view.world().get::<Points>(target).is_none());
+    format!("View world: x = {before} → {after} px; score stays in main world")
+}
+
+#[derive(Component)]
+struct Benched;
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+struct ScoreRow {
+    player: &'static Player,
+    points: &'static mut Points,
+}
+
+#[derive(QueryFilter)]
+struct Active {
+    _playing: Without<Benched>,
+    _new: Added<Player>,
+}
+
+fn custom_query(world: &mut World) -> String {
+    let reserve = world.spawn((Player("Rio", 3), Points(4), Benched)).id();
+    world.spawn((Player("Ivy", 2), Points(4)));
+    let mut query = world.query_filtered::<ScoreRow, Active>();
+    let mut row = query.single_mut(world).unwrap();
+    row.points.0 += row.player.1;
+    let result = (row.player.0, row.points.0);
+    let unchanged = world.get::<Points>(reserve).unwrap().0;
+    assert_eq!((result, unchanged), (("Ivy", 6), 4));
+    format!(
+        "{} earned a bonus: {} points; benched Rio: {unchanged}",
+        result.0, result.1
+    )
+}
+
+#[allow(unsafe_code)]
+fn dynamic(world: &mut World) -> String {
+    use bevy::{
+        ecs::component::{ComponentCloneBehavior, ComponentDescriptor, StorageType},
+        ptr::OwningPtr,
+    };
+    use std::alloc::Layout;
+
+    // SAFETY: every value for this private ID is a u32 (Send + Sync, no destructor).
+    let descriptor = unsafe {
+        ComponentDescriptor::new_with_layout(
+            "Bonus",
+            StorageType::Table,
+            Layout::new::<u32>(),
+            None,
+            true,
+            false,
+            ComponentCloneBehavior::Ignore,
+            None,
+        )
+    };
+    let id = world.register_component_with_descriptor(descriptor);
+    world.spawn_empty();
+    for value in [7_u32, 11] {
+        OwningPtr::make(value, |ptr| {
+            // SAFETY: id belongs to this world and has exactly the layout of value.
+            unsafe { world.spawn_empty().insert_by_id(id, ptr) };
+        });
+    }
+    let mut query = QueryBuilder::<Entity>::new(world).with_id(id).build();
+    let mut values: Vec<_> = query
+        .iter(world)
+        .map(|entity| {
+            let ptr = world.get_by_id(entity, id).unwrap();
+            // SAFETY: the only inserts under this ID above were u32 values.
+            unsafe { *ptr.deref::<u32>() }
+        })
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, [7, 11]);
+    format!(
+        "Runtime Bonus {id:?}: {} matches, values {values:?}",
+        values.len()
+    )
+}
+
+fn messages(world: &mut World) -> String {
+    #[derive(Message)]
+    struct Damage(u32);
+    #[derive(Resource, Default)]
+    struct Hits(u32, Vec<u32>);
+
+    world.init_resource::<Messages<Damage>>();
+    world.init_resource::<Hits>();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(
+        (
+            |mut damage: MessageWriter<Damage>| {
+                damage.write_batch([Damage(3), Damage(8)]);
+            },
+            |mut damage: MessageMutator<Damage>| {
+                for hit in damage.read() {
+                    hit.0 = hit.0.saturating_sub(2);
+                }
+            },
+            |mut damage: MessageReader<Damage>, mut hits: ResMut<Hits>| {
+                hits.0 += damage.read().map(|hit| hit.0).sum::<u32>();
+            },
+            |mut damage: MessageReader<Damage>, mut hits: ResMut<Hits>| {
+                hits.1.extend(damage.read().map(|hit| hit.0));
+            },
+        )
+            .chain(),
+    );
+    schedule.run(world);
+    let hits = world.resource::<Hits>();
+    assert_eq!(hits.1, [1, 6]);
+    assert_eq!(hits.0, 7);
+    format!(
+        "Armor −2 per hit: log {:?}, total damage {}",
+        hits.1, hits.0
+    )
+}
+
+fn disabling(world: &mut World) -> String {
+    world.spawn(Points(1));
+    let hidden = world.spawn((Points(2), Disabled)).id();
+    let mut normal = world.query::<&Points>();
+    let mut all = world.query_filtered::<&Points, Allow<Disabled>>();
+    let before = normal.iter(world).count();
+    let included = all.iter(world).count();
+    world.entity_mut(hidden).remove::<Disabled>();
+    let after = normal.iter(world).count();
+    assert_eq!((before, included, after), (1, 2, 2));
+    format!("Default: {before}; Allow<Disabled>: {included}; re-enabled: {after}")
+}
+
+fn generic(world: &mut World) -> String {
+    #[derive(Component)]
+    struct Menu;
+    #[derive(Component)]
+    struct Level;
+
+    fn cleanup<T: Component>(query: Query<Entity, With<T>>, mut commands: Commands) -> usize {
+        for entity in &query {
+            commands.entity(entity).despawn();
+        }
+        query.iter().count()
+    }
+
+    world.spawn(Menu);
+    world.spawn(Menu);
+    let level = world.spawn(Level).id();
+    let menus = world.run_system_once(cleanup::<Menu>).unwrap();
+    assert!(world.get::<Level>(level).is_some());
+    let levels = world.run_system_once(cleanup::<Level>).unwrap();
+    assert_eq!((menus, levels), (2, 1));
+    assert!(world.get_entity(level).is_err());
+    format!("Menu closed: {menus} removed; level unloaded: {levels} removed")
+}
+
+fn hierarchy(world: &mut World) -> String {
+    let parent = world.spawn(Transform::from_xyz(4., 0., 0.)).id();
+    let child = world
+        .spawn((Transform::from_xyz(2., 0., 0.), ChildOf(parent)))
+        .id();
+    let locate = world.register_system(move |helper: TransformHelper| {
+        helper
+            .compute_global_transform(child)
+            .unwrap()
+            .translation()
+            .x
+    });
+    let before = world.run_system(locate).unwrap();
+    world.get_mut::<Transform>(parent).unwrap().translation.x += 3.;
+    let after = world.run_system(locate).unwrap();
+    assert_eq!((before, after), (6., 9.));
+    world.despawn(parent);
+    assert!(world.get_entity(child).is_err());
+    format!("Child world x: {before} → {after}; removing the parent also removed the child")
+}
+
+fn immutable(world: &mut World) -> String {
+    #[derive(Component)]
+    #[component(immutable)]
+    struct Tile(IVec2);
+    #[derive(Resource, Default)]
+    struct Grid(HashMap<IVec2, Entity>);
+
+    world.init_resource::<Grid>();
+    world
+        .register_component_hooks::<Tile>()
+        .on_insert(|mut world, ctx| {
+            let cell = world.get::<Tile>(ctx.entity).unwrap().0;
+            world.resource_mut::<Grid>().0.insert(cell, ctx.entity);
+        })
+        .on_discard(|mut world, ctx| {
+            let cell = world.get::<Tile>(ctx.entity).unwrap().0;
+            world.resource_mut::<Grid>().0.remove(&cell);
+        });
+    let start = IVec2::new(1, 2);
+    let end = start + IVec2::X;
+    let entity = world.spawn(Tile(start)).id();
+    assert_eq!(world.resource::<Grid>().0[&start], entity);
+    world.entity_mut(entity).insert(Tile(end));
+    let grid = &world.resource::<Grid>().0;
+    assert_eq!(grid.get(&end), Some(&entity));
+    assert!(!grid.contains_key(&start));
+    format!("Tile moved {start} → {end}; {} indexed cell", grid.len())
+}
+
+#[derive(Component)]
+struct Velocity(Vec3);
+
+fn combinations(world: &mut World) -> String {
+    for x in [-2., 0., 2.] {
+        world.spawn((Transform::from_xyz(x, 0., 0.), Velocity(Vec3::ZERO)));
+    }
+    let mut bodies = world.query::<(&Transform, &mut Velocity)>();
+    let mut pairs = bodies.iter_combinations_mut::<2>(world);
+    let mut count = 0;
+    while let Some([(a, mut va), (b, mut vb)]) = pairs.fetch_next() {
+        let delta = b.translation - a.translation;
+        let impulse = delta.normalize() / delta.length_squared();
+        va.0 += impulse;
+        vb.0 -= impulse;
+        count += 1;
+    }
+    let mut speeds: Vec<_> = bodies.iter(world).map(|(_, v)| v.0.x).collect();
+    speeds.sort_by(f32::total_cmp);
+    assert_eq!(count, 3);
+    assert_eq!(speeds, [-0.3125, 0., 0.3125]);
+    format!(
+        "{count} gravitational pairs; x velocities {speeds:?}, net {}",
+        speeds.iter().sum::<f32>()
+    )
+}
+
+fn one_shots(world: &mut World) -> String {
+    world.init_resource::<Trace>();
+    let jump = world.register_system(|mut log: ResMut<Trace>| log.0.push("jump"));
+    let dash = world.register_system(|mut log: ResMut<Trace>| log.0.push("dash"));
+    let mut keys = ButtonInput::default();
+    for key in [KeyCode::KeyA, KeyCode::KeyA, KeyCode::KeyB] {
+        keys.clear();
+        keys.press(key);
+        for (trigger, action) in [(KeyCode::KeyA, jump), (KeyCode::KeyB, dash)] {
+            if keys.just_pressed(trigger) {
+                world.run_system(action).unwrap();
+            }
+        }
+    }
+    let events = &world.resource::<Trace>().0;
+    assert_eq!(events, &["jump", "dash"]);
+    format!("A, held A, B: {}", events.join(" → "))
+}
+
+fn parallel(world: &mut World) -> String {
+    ComputeTaskPool::get_or_init(TaskPool::new);
+    for x in 0..128 {
+        world.spawn((
+            Transform::from_xyz(x as f32, 0., 0.),
+            Velocity(Vec3::Y * 4.),
+        ));
+    }
+    let mut sprites = world.query::<(&mut Transform, &Velocity)>();
+    sprites
+        .par_iter_mut(world)
+        .batching_strategy(BatchingStrategy::fixed(16))
+        .for_each(|(mut transform, velocity)| transform.translation += velocity.0 * 0.5);
+    let moved = sprites
+        .iter(world)
+        .filter(|(t, _)| t.translation.y == 2.)
+        .count();
+    assert_eq!(moved, 128);
+    format!("{moved} transforms moved +2 on Y in 0.5 s (batch size 16)")
+}

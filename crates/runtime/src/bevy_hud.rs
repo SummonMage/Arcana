@@ -29,7 +29,14 @@ pub struct HudSync<'w, 's, Marker: Component> {
 impl<Marker: Component> HudSync<'_, '_, Marker> {
     /// Pass `None` when the scene is hidden.
     pub fn sync(mut self, scene: Option<&Scene>, revision: u64) {
-        let target = scene.and_then(|_| self.cameras.single().ok());
+        // A live example can add auxiliary cameras. Keep the host chosen before
+        // those cameras were created, until the viewport itself is replaced.
+        let target = scene.and_then(|_| {
+            self.shown
+                .map(|(camera, _)| camera)
+                .filter(|camera| self.cameras.contains(*camera))
+                .or_else(|| self.cameras.single().ok())
+        });
         let key = target.map(|camera| (camera, revision));
         if *self.shown == key {
             return;
@@ -39,6 +46,7 @@ impl<Marker: Component> HudSync<'_, '_, Marker> {
             self.commands.entity(root).despawn();
         }
         if let (Some(camera), Some(scene)) = (target, scene) {
+            crate::bevy_lab::spawn(&mut self.commands, camera, scene);
             spawn(&mut self.commands, camera, scene);
         }
     }

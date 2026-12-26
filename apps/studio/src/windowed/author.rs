@@ -1354,6 +1354,7 @@ fn live_visual_edit(review: &Pending, session: &StudioSession) -> bool {
                 | bevy_motion::KIND
                 | bevy_camera::KIND
                 | bevy_hud::KIND
+                | arcana_project::bevy_lab::KIND
                 | arcana_project::bevy_controls::KIND
                 | arcana_project::bevy_playback::KIND
                 | arcana_project::bevy_gizmo::KIND

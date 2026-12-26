@@ -39,6 +39,11 @@ struct ComponentSpec {
 
 const COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec {
+        kind: arcana_project::bevy_lab::KIND,
+        describe: arcana_project::bevy_lab::DESCRIBE,
+        validate: arcana_project::bevy_lab::valid,
+    },
+    ComponentSpec {
         kind: arcana_project::bevy_playback::KIND,
         describe: arcana_project::bevy_playback::DESCRIBE,
         validate: arcana_project::bevy_playback::valid,

@@ -82,6 +82,7 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
                 bevy_light::KIND if bevy_light::valid(&component.data) => {}
                 bevy_camera::KIND if bevy_camera::valid(&component.data) => {}
                 bevy_hud::KIND if bevy_hud::valid(&component.data) => {}
+                arcana_project::bevy_lab::KIND if arcana_project::bevy_lab::valid(&component.data) => {}
                 bevy_sprite::KIND if bevy_sprite::valid(&component.data) => {}
                 arcana_project::bevy_flat::KIND if arcana_project::bevy_flat::valid(&component.data) => {}
                 bevy_controls::KIND => {

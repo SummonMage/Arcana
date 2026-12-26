@@ -4,12 +4,21 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+mod ecs_a;
+mod ecs_b;
 mod flat;
 mod inputs;
+mod lifecycle;
 mod movement;
 mod scenes;
 mod sprites;
 mod text_gizmos;
+
+fn lab(id: &str, caption: &str) -> Value {
+    json!([{"op":"createEntity","id":"example-lab","components":[
+        {"kind":"BevyLab","data":{"id":id,"caption":caption}}
+    ]}])
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +230,9 @@ pub(super) fn starter(id: &str) -> Option<Value> {
         }
         _ => {
             return inputs::starter(id)
+                .or_else(|| lifecycle::starter(id))
+                .or_else(|| ecs_a::starter(id))
+                .or_else(|| ecs_b::starter(id))
                 .or_else(|| movement::starter(id))
                 .or_else(|| sprites::starter(id))
                 .or_else(|| text_gizmos::starter(id))
@@ -274,6 +286,14 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
     };
     let root = bevy_sprite::spawn(&mut app.world_mut().commands(), camera, scene);
     let drawing = arcana_runtime::bevy_flat::spawn(&mut app.world_mut().commands(), camera, scene);
+    if count("BevyLab") > 0 {
+        let root = arcana_runtime::bevy_lab::spawn(&mut app.world_mut().commands(), camera, scene);
+        assert!(root.is_some(), "no lab for {id}");
+        app.world_mut().flush();
+        assert!(app.world().get::<arcana_runtime::bevy_lab::LabRoot>(root.unwrap()).is_some());
+        app.world_mut().despawn(root.unwrap());
+        app.world_mut().flush();
+    }
     assert_eq!(drawing.is_some(), count("BevyMesh2d") > 0, "{id}");
     // Cursor grids are materialized on the player's window, not the UI canvas.
     let cursors = scene

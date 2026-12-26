@@ -34,6 +34,7 @@ pub mod bevy_extra_mesh;
 pub mod bevy_flat;
 pub mod bevy_gizmo;
 pub mod bevy_hud;
+pub mod bevy_lab;
 pub mod bevy_light;
 pub mod bevy_mesh;
 pub mod bevy_motion;

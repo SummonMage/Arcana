@@ -11,6 +11,7 @@ pub mod bevy_camera;
 pub mod bevy_controls;
 pub mod bevy_gizmo;
 pub mod bevy_hud;
+pub mod bevy_lab;
 pub mod bevy_light;
 pub mod bevy_flat;
 pub mod bevy_mesh;
@@ -712,6 +713,7 @@ pub fn validate_scene(scene: &Scene) -> Report {
     let mut light_count = 0;
     let mut camera_count = 0;
     let mut hud_count = 0;
+    let mut lab_count = 0;
     let mut has_cursor = false;
     let mut sky_seen = false;
     let mut sun_shafts_seen = false;
@@ -771,6 +773,10 @@ pub fn validate_scene(scene: &Scene) -> Report {
                     Some(camera_count == 1 && bevy_camera::Settings::from_data(&component.data)
                         .is_some_and(|s| s.rig != Some(bevy_camera::Rig::LookAtOrigin)
                             || bevy_camera::eye(e).is_some()))
+                }
+                bevy_lab::KIND => {
+                    lab_count += 1;
+                    Some(lab_count == 1 && bevy_lab::valid(&component.data))
                 }
                 bevy_hud::KIND => {
                     hud_count += 1;
