@@ -709,11 +709,16 @@ dependencies = [
 name = "arcana-runtime"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "arcana-bevy-delay",
  "arcana-project",
  "arcana-terrain",
+ "async-channel",
  "bevy 0.20.1",
+ "bevy_remote",
+ "hound",
  "image",
+ "rodio",
  "ron",
  "serde",
  "serde_json",
@@ -1903,9 +1908,12 @@ dependencies = [
  "bevy_transform 0.20.1",
  "bevy_ui",
  "bevy_ui_widgets",
+ "bevy_utils 0.20.1",
  "bevy_window",
  "bevy_world_serialization",
+ "ron",
  "serde",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -1985,6 +1993,7 @@ dependencies = [
  "indexmap",
  "log",
  "nonmax",
+ "rand 0.10.5",
  "serde",
  "slotmap",
  "smallvec",
@@ -2807,6 +2816,28 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "uuid",
+]
+
+[[package]]
+name = "bevy_remote"
+version = "0.20.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c229dec78a70b24cac779fcb0e019fa86e980f9463bb931258776efcfbdabfa0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bevy_app 0.20.1",
+ "bevy_color",
+ "bevy_derive 0.20.1",
+ "bevy_dev_tools",
+ "bevy_ecs 0.20.1",
+ "bevy_log 0.20.1",
+ "bevy_platform",
+ "bevy_reflect 0.20.1",
+ "bevy_tasks 0.20.1",
+ "bevy_utils 0.20.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7901,6 +7932,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hound"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11996,6 +12033,7 @@ checksum = "d0a536bb79db59098ef71a4dd4246c02eb87b316deceb1b68e0cde7167ec01eb"
 dependencies = [
  "cpal",
  "dasp_sample",
+ "hound",
  "lewton",
  "num-rational",
  "thiserror 2.0.21",

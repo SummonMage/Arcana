@@ -12,12 +12,17 @@ sky = ["bevy/bevy_render", "bevy/bevy_core_pipeline", "dep:wgpu"]
 arcana-bevy-delay = { path = "../bevy-delay" }
 arcana-project = { workspace = true, features = ["bevy"] }
 arcana-terrain = { path = "../terrain" }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+async-channel = "2"
+bevy_remote = { version = "=0.20.1", default-features = false }
 bevy = { workspace = true, features = [
+    "bevy_debug_stepping", "wav",
     "area_light_luts", "bevy_ui_widgets", "bevy_feathers", "bluenoise_texture", "experimental_pbr_pcss",
     "ghost_nodes", "reflect_functions", "system_font_discovery",
     "pbr_clustered_decals", "pbr_light_textures", "pbr_anisotropy_texture",
 ] }
 ron = "0.12"
+hound = "3.5"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 ureq.workspace = true
 serde.workspace = true
@@ -26,6 +31,9 @@ serde_json.workspace = true
 # concurrently with Bevy's pipeline compilation without interleaving scopes.
 wgpu = { version = "30", default-features = false, features = ["naga-ir", "std"], optional = true }
 winit = { version = "0.30", default-features = false }
+
+[dev-dependencies]
+rodio = { version = "0.22", default-features = false }
 
 [lints]
 workspace = true
