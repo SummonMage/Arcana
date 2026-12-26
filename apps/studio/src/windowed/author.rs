@@ -1720,7 +1720,14 @@ mod tests {
             let scene = session.scene().unwrap();
             assert!(!scene.entities.is_empty(), "{id}: {reply:?}");
             bevy_examples::verify_player_scene(id, scene);
-            verify_exports(id, &mut session, folder.path());
+            // Keep the verified projects only when the Vulkan comparison requests them.
+            if let Some(root) = std::env::var_os("ARCANA_TEST_BUNDLES") {
+                let path = Path::new(&root).join((applied + unsupported).to_string());
+                std::fs::create_dir(&path).unwrap();
+                verify_exports(id, &mut session, &path);
+            } else {
+                verify_exports(id, &mut session, folder.path());
+            }
             session.undo().unwrap();
             assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             eprintln!("example-chat applied {id}");

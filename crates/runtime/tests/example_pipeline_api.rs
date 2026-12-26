@@ -61,7 +61,6 @@ fn headless_with(configure: impl FnOnce(&mut App)) -> App {
 fn lab_update_and_undo() {
     use arcana_runtime::bevy_lab;
     use bevy::camera::visibility::RenderLayers;
-    use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 
     let mut app = headless_with(|app| {
         app.add_plugins((
@@ -82,52 +81,99 @@ fn lab_update_and_undo() {
         RenderLayers::layer(0),
     )).id();
     app.update();
-    let ids = arcana_project::bevy_lab::IDS;
-    let start = std::env::var("ARCANA_LAB_START").ok().map_or(0, |start| {
-        ids.iter().position(|id| *id == start).expect("unknown ARCANA_LAB_START")
-    });
-    for &id in &ids[start..] {
+    let corpus = std::env::var_os("ARCANA_TEST_BUNDLES").map(std::path::PathBuf::from);
+    let mut differences = Vec::new();
+    if corpus.is_some() {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    }
+    let queue: Vec<_> = bundles::queue().collect();
+    for &id in arcana_project::bevy_lab::IDS {
         eprintln!("updating lab {id}");
-        let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[
-            {"id":"lab","components":[{"kind":"BevyLab","data":{"id":id,"caption":"Check"}}]}
-        ]})).unwrap();
-        let root = bevy_lab::spawn(&mut app.world_mut().commands(), camera, &scene).unwrap();
-        app.world_mut().flush();
-        app.update();
-        app.update();
-        // Wait for an actual image from this scene before tearing down its cameras.
-        // A successful schedule tick alone doesn't prove the target rendered.
-        let (tx, rx) = mpsc::sync_channel(1);
-        app.world_mut().spawn(Screenshot::image(target.clone()))
-            .observe(move |capture: On<ScreenshotCaptured>| {
-                tx.send(capture.image.clone()).unwrap();
-            });
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let frame = loop {
+        let mut render = |scene: &arcana_project::Scene| {
+            let root = bevy_lab::spawn(&mut app.world_mut().commands(), camera, scene).unwrap();
+            app.world_mut().flush();
+            let warmup = if corpus.is_some() { 5 } else { 2 };
+            for _ in 0..warmup {
+                app.update();
+            }
+            // A successful schedule tick alone doesn't prove the target rendered.
+            let frame = read_frame(&mut app, &target, id);
+            app.world_mut().despawn(root);
             app.update();
-            let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
-            for pipeline in cache.pipelines() {
-                if let CachedPipelineState::Err(err) = &pipeline.state {
-                    panic!("pipeline failed in {id}: {err:?}");
+            let world = app.world_mut();
+            assert!(world.get_entity(camera).is_ok(), "{id}");
+            assert_eq!(world.query::<&bevy_lab::LabRoot>().iter(world).count(), 0, "{id}");
+            assert_eq!(world.query::<&Camera>().iter(world).count(), 1, "{id}");
+            frame
+        };
+        if let Some(root) = &corpus {
+            let index = queue.iter().position(|entry| entry == id).unwrap();
+            let mut source: Option<Image> = None;
+            let mut matched = true;
+            for name in bundles::TARGETS {
+                let loaded = bundles::load(root, index, name);
+                assert!(loaded.scene.entities.iter().flat_map(|e| &e.components)
+                    .any(|c| c.kind == arcana_project::bevy_lab::KIND && c.data["id"] == id), "{id} {name}");
+                if name == "project" && matches!(id, "compute_shader_game_of_life" | "gpu_readback") {
+                    // The first dispatch queues the compute pipeline instead of
+                    // advancing the simulation. Warm the cache in a separate
+                    // instance, then start each measured scene from generation 0.
+                    render(&loaded.scene);
+                }
+                let frame = render(&loaded.scene);
+                if let Some(expected) = &source {
+                    if expected.data != frame.data {
+                        matched = false;
+                        bundles::report_difference(id, name, expected, &frame);
+                    }
+                } else {
+                    source = Some(frame);
                 }
             }
-            if let Ok(frame) = rx.try_recv() {
-                break frame;
+            if !matched {
+                differences.push(id);
             }
-            assert!(std::time::Instant::now() < deadline, "capture timeout: {id}");
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert_eq!(frame.size(), UVec2::new(320, 240), "{id}");
-        let pixels = frame.data.as_deref().expect("GPU readback");
-        assert!(pixels.chunks_exact(4).any(|p| p != &pixels[..4]), "solid frame: {id}");
-        app.world_mut().despawn(root);
-        app.update();
-        let world = app.world_mut();
-        assert!(world.get_entity(camera).is_ok(), "{id}");
-        assert_eq!(world.query::<&bevy_lab::LabRoot>().iter(world).count(), 0, "{id}");
-        assert_eq!(world.query::<&Camera>().iter(world).count(), 1, "{id}");
+            eprintln!("{} lab {id}", if matched { "matched" } else { "different" });
+        } else {
+            let scene = serde_json::from_value(serde_json::json!({"name":"check","entities":[
+                {"id":"lab","components":[{"kind":"BevyLab","data":{"id":id,"caption":"Check"}}]}
+            ]})).unwrap();
+            render(&scene);
+        }
     }
+    assert!(differences.is_empty(), "source/export frame differences: {differences:?}");
 }
+
+fn read_frame(app: &mut App, target: &Handle<Image>, id: &str) -> Image {
+    use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+    let (tx, rx) = mpsc::sync_channel(1);
+    app.world_mut().spawn(Screenshot::image(target.clone()))
+        .observe(move |capture: On<ScreenshotCaptured>| {
+            tx.send(capture.image.clone()).unwrap();
+        });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let frame = loop {
+        app.update();
+        let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        for pipeline in cache.pipelines() {
+            if let CachedPipelineState::Err(err) = &pipeline.state {
+                panic!("pipeline failed in {id}: {err:?}");
+            }
+        }
+        if let Ok(frame) = rx.try_recv() {
+            break frame;
+        }
+        assert!(std::time::Instant::now() < deadline, "capture timeout: {id}");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(frame.size(), UVec2::new(320, 240), "{id}");
+    let pixels = frame.data.as_deref().expect("GPU readback");
+    assert!(pixels.chunks_exact(4).any(|p| p != &pixels[..4]), "solid frame: {id}");
+    frame
+}
+
+#[path = "example_pipeline_api/bundles.rs"]
+mod bundles;
 
 const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const SHADER: &str = r#"

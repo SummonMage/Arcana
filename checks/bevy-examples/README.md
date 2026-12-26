@@ -28,10 +28,11 @@ creations and updates; pose locks and revision checks still apply. Camera and HU
 are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
-retrieve starter operations: 95 build scenes from the existing components and 365 use
+retrieve starter operations: 93 build scenes from the existing components and 367 use
 the in-process examples below. The tool never runs arbitrary Rust code.
 The starter scenes represent selected behaviors, not verified reproductions. For
-example, `many_lights` demonstrates the eight-light budget, not the upstream stress test.
+example, `many_lights` and `many_materials` animate bounded grids in a separate view,
+with an editable `grid_size` (16–40 per side).
 The player uses the shared runtime components. A packaged headless test verifies both
 independent and Cosmos bundles. Input monitors use real Bevy events; gamepad, touch,
 gesture and cursor behavior still require checks on the corresponding devices.
@@ -48,9 +49,10 @@ procedural fallbacks unless their project-relative assets are configured.
 **A successful starter is not a feature-parity verdict.** The following distinctions
 matter when reviewing the results:
 
-- The remote demos exercise a local JSON-RPC subset, not a server or the BRP plugin.
-  The clipboard is internal to the demo. System stepping, live system replacement,
-  and registration do not require a debugger, binary hotpatching or a custom build.
+- Remote demos use the Bevy Remote Protocol in a local scratch world, without HTTP.
+  The clipboard lab uses the system clipboard on copy, cut and paste, falling back
+  to local text when unavailable. System stepping uses Bevy's debug stepping support.
+  Live system replacement is not binary hotpatching.
 - The portable meshlet and Solari scenes demonstrate CPU cluster LOD or CPU ray
   tracing. They do not establish support for native GPU meshlets or Solari.
   `mesh_shader_intro` reports when it uses the vertex-index fallback. The
@@ -70,8 +72,16 @@ cargo test --locked -p arcana-runtime --features sky --test example_pipeline_api
     lab_update_and_undo -- --ignored --test-threads=1
 ```
 
-The last check requires Vulkan. It drives representative scenes through real frames
-and checks that the host camera survives undo. It is not a pixel comparison.
+The last check requires Vulkan. It reads back a nonblank frame for every lab and
+checks for pipeline, validation and teardown errors.
+
+Run `bash checks/bevy-examples/compare-catalogue.sh` to submit all prompts, save
+and reopen each scene, export both bundles, and render all three persisted projects.
+It uses offscreen Bevy rendering, not separate player processes. It compares raw
+320×240 frames at frozen virtual time, reports differences by ID and exits nonzero
+on mismatch. Set `ARCANA_TEST_IMAGES` to a private directory for mismatch PNGs.
+Live diagnostics, generated IDs and draw order can cause differences. Passing this
+check establishes neither upstream equivalence nor correct responses to input.
 
 ### Chat coverage
 
