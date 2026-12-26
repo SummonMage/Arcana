@@ -768,7 +768,9 @@ fn architecture(
         Demo::Hangar => {
             for z in [-6., -3., 0., 3., 6.] {
                 for x in [-5., 5.] {
-                    block(Vec3::new(x, 3., z), Vec3::new(0.6, 6., 0.6), &rust);
+                    // The overhead beam starts at 5.75. Its front face
+                    // must not share a plane with the top of this post.
+                    block(Vec3::new(x, 2.875, z), Vec3::new(0.6, 5.75, 0.6), &rust);
                     block(Vec3::new(x, 4., z), Vec3::new(0.7, 2., 0.7), &gold);
                 }
                 block(Vec3::new(0., 6., z), Vec3::new(11., 0.5, 0.6), &ink);

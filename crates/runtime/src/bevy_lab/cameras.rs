@@ -332,8 +332,10 @@ fn scene_3d(
                 let index = ((x * x + 5 * z + x + 32) % 4) as usize;
                 let height = 1.0 + index as f32 * 0.7;
                 block(
-                    Vec3::new(x as f32 * 3.0, height * 0.5 - 1.0, z as f32 * 3.0),
-                    Vec3::new(1.2, height, 1.2),
+                    // Embed each base slightly below the floor. Coplanar base
+                    // edges otherwise fight the floor in orthographic MSAA.
+                    Vec3::new(x as f32 * 3.0, height * 0.5 - 1.01, z as f32 * 3.0),
+                    Vec3::new(1.2, height + 0.02, 1.2),
                     index,
                 );
             }
