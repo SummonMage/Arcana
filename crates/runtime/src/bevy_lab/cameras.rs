@@ -6,7 +6,7 @@ use bevy::{
         visibility::RenderLayers, CameraProjection, RenderTarget, ScalingMode, SubCameraView,
     },
     core_pipeline::Skybox,
-    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine},
     prelude::*,
     render::render_resource::TextureFormat,
     ui::{FocusPolicy, RelativeCursorPosition},
@@ -50,7 +50,6 @@ struct Rig {
     screen: Entity,
     focus: Vec3,
     distance: f32,
-    speed: f32,
     shake: f32,
     fixed_up: bool,
     exploded: bool,
@@ -58,7 +57,7 @@ struct Rig {
 }
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(Update, (setup, resize, control).chain());
+    app.add_systems(Update, (setup, resize, control, fly_control).chain());
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
@@ -141,7 +140,6 @@ fn setup(
             screen,
             focus: Vec3::ZERO,
             distance: 11.0,
-            speed: 5.0,
             shake: 0.0,
             fixed_up: true,
             exploded: false,
@@ -171,6 +169,30 @@ fn setup(
                 rig,
             ));
             scene_2d(&mut commands, root, overlay);
+        } else if demo == Demo::Fly {
+            let status = commands
+                .spawn((
+                    Text::default(),
+                    TextFont::from_font_size(15.0),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: percent(3),
+                        left: percent(6),
+                        padding: UiRect::all(px(8)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.025, 0.045, 0.075, 0.9)),
+                    Pickable::IGNORE,
+                    FocusPolicy::Pass,
+                    ChildOf(screen),
+                ))
+                .id();
+            commands.entity(camera).insert((
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 1.0, 0.0).looking_to(Vec3::X, Vec3::Y),
+                Fly::new(screen, status),
+            ));
+            fly_scene(&mut commands, root, &mut meshes, &mut materials);
         } else {
             let projection = match demo {
                 Demo::Ortho => ortho(rig.distance),
@@ -280,6 +302,278 @@ fn scene_2d(commands: &mut Commands, root: Entity, overlay: bool) {
         RenderLayers::layer(WORLD),
         ChildOf(root),
     ));
+}
+
+// Keep the controller on the render-to-texture camera. Bevy's FreeCameraPlugin
+// grabs OS windows, which would also lock the editor around this preview.
+#[derive(Component)]
+struct Fly {
+    screen: Entity,
+    status: Entity,
+    enabled: bool,
+    local_up: bool,
+    mouse_look: bool,
+    sensitivity: f32,
+    friction: f32,
+    scroll_factor: f32,
+    multiplier: f32,
+    velocity: Vec3,
+    target: Option<Quat>,
+}
+
+impl Fly {
+    fn new(screen: Entity, status: Entity) -> Self {
+        Self {
+            screen,
+            status,
+            enabled: true,
+            local_up: false,
+            mouse_look: false,
+            sensitivity: 0.2,
+            friction: 25.0,
+            scroll_factor: 0.04879016,
+            multiplier: 1.0,
+            velocity: Vec3::ZERO,
+            target: None,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.velocity = Vec3::ZERO;
+        self.mouse_look = false;
+        self.target = None;
+    }
+
+    fn step(&mut self, pose: &mut Transform, keys: &ButtonInput<KeyCode>, dt: f32, scroll: f32, delta: Vec2) {
+        use KeyCode::*;
+        let axis = |plus, minus| keys.pressed(plus) as i8 as f32 - keys.pressed(minus) as i8 as f32;
+        self.sensitivity = (self.sensitivity + axis(KeyX, KeyZ) * 0.005).max(0.005);
+        self.friction = (self.friction + axis(KeyV, KeyC) * 0.2).max(0.0);
+        self.scroll_factor = (self.scroll_factor + axis(KeyG, KeyF) * 0.02).max(0.02);
+        if keys.just_pressed(KeyT) {
+            self.local_up = !self.local_up;
+        }
+        if keys.just_pressed(KeyB) {
+            self.enabled = !self.enabled;
+        }
+        if !self.enabled {
+            self.stop();
+            return;
+        }
+        self.multiplier = (self.multiplier * (self.scroll_factor * scroll).exp())
+            .clamp(f32::EPSILON, f32::MAX / 9.0);
+        let direction = Vec3::new(axis(KeyD, KeyA), axis(KeyE, KeyQ), axis(KeyW, KeyS));
+        if direction != Vec3::ZERO {
+            let speed = if keys.any_pressed([ShiftLeft, ShiftRight]) { 9.0 } else { 3.0 };
+            self.velocity = direction.normalize() * (speed * self.multiplier);
+        } else {
+            self.velocity *= (-self.friction * dt).exp();
+            if self.velocity.length_squared() < 1e-6 {
+                self.velocity = Vec3::ZERO;
+            }
+        }
+        let up = if self.local_up { *pose.up() } else { Vec3::Y };
+        let motion = *pose.right() * self.velocity.x
+            + up * self.velocity.y
+            + *pose.forward() * self.velocity.z;
+        pose.translation += motion * dt;
+
+        if delta != Vec2::ZERO {
+            let (yaw, pitch, _) = pose.rotation.to_euler(EulerRot::YXZ);
+            let turn = delta * (self.sensitivity / 180.0);
+            pose.rotation = Quat::from_euler(
+                EulerRot::YXZ,
+                yaw - turn.x,
+                (pitch - turn.y).clamp(-PI / 2.0, PI / 2.0),
+                0.0,
+            );
+        }
+        let sign = if keys.any_pressed([ControlLeft, ControlRight]) { -1.0 } else { 1.0 };
+        for (key, forward, up) in [
+            (Numpad1, Vec3::NEG_Z * sign, Vec3::Y),
+            (Numpad3, Vec3::X * sign, Vec3::Y),
+            (Numpad7, Vec3::Y * sign, Vec3::Z * sign),
+        ] {
+            if keys.just_pressed(key) {
+                self.target = Some(Transform::IDENTITY.looking_to(forward, up).rotation);
+            }
+        }
+        if let Some(target) = self.target {
+            let step = PI / 16.0 * 60.0 * dt;
+            let angle = pose.rotation.angle_between(target);
+            if angle <= step {
+                pose.rotation = target;
+                self.target = None;
+            } else {
+                pose.rotation = pose.rotation.slerp(target, step / angle);
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        format!(
+            "B: {}   T: {} up   M: look {}\nZ/X sensitivity {:.3}   C/V friction {:.1}   F/G scroll {:.2}\nWalk {:.2}   Run {:.2}   Speed {:.2}",
+            if self.enabled { "enabled" } else { "disabled" },
+            if self.local_up { "local" } else { "world" },
+            if self.mouse_look { "on" } else { "off" },
+            self.sensitivity, self.friction, self.scroll_factor, 3.0 * self.multiplier,
+            9.0 * self.multiplier, self.velocity.length(),
+        )
+    }
+}
+
+fn fly_control(
+    time: Option<Res<Time>>,
+    blocked: Option<Res<ControlsBlocked>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    buttons: Option<Res<ButtonInput<MouseButton>>>,
+    motion: Option<Res<AccumulatedMouseMotion>>,
+    scroll: Option<Res<AccumulatedMouseScroll>>,
+    conversion: Option<Res<MouseScrollPixelsPerLine>>,
+    screens: Query<&RelativeCursorPosition, With<Screen>>,
+    mut cameras: Query<(&mut Fly, &mut Transform)>,
+    mut labels: Query<&mut Text>,
+) {
+    let (Some(time), Some(keys)) = (time, keys) else {
+        return;
+    };
+    for (mut fly, mut pose) in &mut cameras {
+        if blocked.as_ref().is_some_and(|b| b.0) {
+            fly.stop();
+        } else {
+            let hover = screens.get(fly.screen).is_ok_and(|c| c.cursor_over());
+            if keys.just_pressed(KeyCode::KeyM) {
+                fly.mouse_look = !fly.mouse_look;
+            }
+            let look = fly.mouse_look || buttons.as_ref().is_some_and(|b| b.pressed(MouseButton::Right));
+            let delta = if hover && look {
+                motion.as_ref().map_or(Vec2::ZERO, |m| m.delta)
+            } else {
+                Vec2::ZERO
+            };
+            let lines = if hover {
+                scroll.as_ref().map_or(0.0, |s| {
+                    s.to_lines(conversion.as_deref().unwrap_or(&default())).delta.y
+                })
+            } else {
+                0.0
+            };
+            fly.step(&mut pose, &keys, time.delta_secs(), lines, delta);
+        }
+        if let Ok(mut label) = labels.get_mut(fly.status) {
+            let text = fly.label();
+            if label.0 != text {
+                label.0 = text;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fly_snaps_reverses_and_changes_settings_only_when_enabled() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs(1));
+        app.insert_resource(time)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(ControlsBlocked(true))
+            .add_systems(Update, fly_control);
+        let label = app.world_mut().spawn(Text::default()).id();
+        let id = app.world_mut().spawn((
+            Fly::new(Entity::PLACEHOLDER, label),
+            Transform::default(),
+        )).id();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::Numpad3);
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyX);
+        app.update();
+        assert_eq!(app.world().get::<Fly>(id).unwrap().sensitivity, 0.2);
+        app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+        app.update();
+        let fly = app.world().get::<Fly>(id).unwrap();
+        assert!(fly.sensitivity > 0.2);
+        assert!(fly.target.is_none());
+        assert!(app.world().get::<Transform>(id).unwrap().forward().dot(Vec3::NEG_X) > 0.999);
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Numpad7);
+        keys.press(KeyCode::KeyM);
+        app.update();
+        let fly = app.world().get::<Fly>(id).unwrap();
+        assert!(fly.mouse_look);
+        assert!(fly.target.is_none());
+        assert!(app.world().get::<Transform>(id).unwrap().forward().dot(Vec3::Y) > 0.999);
+        assert!(app.world().get::<Text>(label).unwrap().contains("look on"));
+    }
+}
+
+fn fly_scene(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    use bevy::color::palettes::tailwind;
+
+    let floor = meshes.add(Plane3d::new(Vec3::Y, Vec2::splat(10.0)));
+    let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let blue = materials.add(Color::from(tailwind::BLUE_700));
+    let red = materials.add(Color::from(tailwind::RED_950));
+    let white = materials.add(Color::WHITE);
+    for (mesh, paint, pose) in [
+        (floor.clone(), white.clone(), Transform::IDENTITY),
+        (
+            floor,
+            white.clone(),
+            Transform::from_xyz(0.0, -0.01, 0.0).with_rotation(Quat::from_rotation_x(PI)),
+        ),
+        (
+            meshes.add(Sphere::new(0.5)),
+            blue.clone(),
+            Transform::from_xyz(3.0, 1.5, 0.0),
+        ),
+        (
+            meshes.add(Cuboid::new(0.2, 4.0, 3.0)),
+            white,
+            Transform::from_xyz(-3.0, 2.0, 0.0),
+        ),
+        (cube.clone(), blue, Transform::from_xyz(-4.2, 0.5, 0.0)),
+        (
+            cube,
+            red,
+            Transform::from_xyz(3.0, -2.0, 0.0)
+                .with_rotation(Quat::from_euler(EulerRot::YXZEx, PI / 4.0, PI / 4.0, 0.0)),
+        ),
+    ] {
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(paint),
+            pose,
+            RenderLayers::layer(WORLD),
+            ChildOf(root),
+        ));
+    }
+    for (color, pose) in [
+        (Color::from(tailwind::ORANGE_300), Transform::from_xyz(0.0, 3.0, 0.0)),
+        (Color::WHITE, Transform::from_xyz(-3.5, 3.0, 0.0)),
+        (Color::from(tailwind::RED_300), Transform::from_xyz(0.0, -0.5, 0.0)),
+    ] {
+        commands.spawn((
+            PointLight {
+                color,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            pose,
+            RenderLayers::layer(WORLD),
+            ChildOf(root),
+        ));
+    }
 }
 
 fn scene_3d(
@@ -471,19 +765,12 @@ fn control(
                     transform.translation.y = transform.translation.y.clamp(-600.0, 600.0);
                 }
             }
-            Demo::Fly | Demo::ViewModel => {
-                if right || (left && rig.demo == Demo::ViewModel) {
+            Demo::Fly => continue, // Uses Fly instead of Rig.
+            Demo::ViewModel => {
+                if right || left {
                     look(&mut transform, delta, true);
                 }
-                if rig.demo == Demo::Fly {
-                    rig.speed = (rig.speed * wheel.exp()).clamp(0.25, 50.0);
-                    let run = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-                    let up = axis(KeyCode::KeyE, KeyCode::KeyQ);
-                    let velocity =
-                        transform.rotation * Vec3::new(wasd.x, 0.0, -wasd.y) + Vec3::Y * up;
-                    transform.translation +=
-                        velocity.normalize_or_zero() * rig.speed * dt * if run { 3.0 } else { 1.0 };
-                } else if let Projection::Perspective(p) = &mut *projection {
+                if let Projection::Perspective(p) = &mut *projection {
                     p.fov = (p.fov - arrows.y * dt).clamp(0.35, 1.9);
                 }
             }

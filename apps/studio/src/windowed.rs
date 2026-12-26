@@ -350,6 +350,7 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
             arcana_runtime::bevy_playback::plugin,
             arcana_runtime::bevy_lab::plugin,
         ))
+        .add_systems(PreUpdate, bevy_effects::gate_controls.after(bevy::input::InputSystems))
         .add_systems(
             Update,
             (bevy_effects::sync, arcana_runtime::bevy_controls::update)

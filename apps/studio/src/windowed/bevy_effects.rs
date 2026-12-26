@@ -13,27 +13,23 @@ use bevy::prelude::*;
 #[derive(Component)]
 pub(super) struct Drawing;
 
-pub(super) fn sync(
-    mut commands: Commands,
+// Refresh before any lab reads input, including on the first frame of a shortcut.
+pub(super) fn gate_controls(
     session: Res<StudioSession>,
     editor: Res<Editor>,
     settings: Res<SettingsView>,
     menu: Res<FileMenu>,
     keys: Res<ButtonInput<KeyCode>>,
     mut blocked: ResMut<ControlsBlocked>,
-    cameras: Query<Entity, With<SceneCameraEntity>>,
-    roots: Query<Entity, Or<(With<Drawing>, With<bevy_sprite::SpriteRoot>,
-        With<arcana_runtime::bevy_flat::FlatCamera>)>>,
-    subjects: Query<(Entity, &LiveSubject), With<super::bevy_mesh::AuthoredMesh>>,
-    mut shown: Local<Option<(Entity, u64)>>,
 ) {
-    let clipboard_shortcut = keys.any_just_pressed([
-        KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyV, KeyCode::KeyX,
-    ]) && session.scene().is_some_and(|scene| {
+    let active = |id: &str| session.scene().is_some_and(|scene| {
         scene.entities.iter().flat_map(|e| &e.components).any(|component| {
-            component.kind == arcana_project::bevy_lab::KIND && component.data["id"] == "clipboard"
+            component.kind == arcana_project::bevy_lab::KIND && component.data["id"] == id
         })
     });
+    let clipboard_shortcut = keys.any_just_pressed([
+        KeyCode::KeyA, KeyCode::KeyC, KeyCode::KeyV, KeyCode::KeyX,
+    ]) && active("clipboard");
     blocked.0 = editor.modeling.open
         || editor.chat().chat_focus
         || chat::history_open(&editor)
@@ -43,6 +39,8 @@ pub(super) fn sync(
         || (!clipboard_shortcut && keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]))
         || (keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
             && !clipboard_shortcut
+            && !(keys.any_just_pressed([KeyCode::Numpad1, KeyCode::Numpad3, KeyCode::Numpad7])
+                && active("free_camera_controller"))
             && !(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
                 && keys.just_pressed(KeyCode::KeyA)
                 && session.scene().is_some_and(|scene| {
@@ -55,6 +53,18 @@ pub(super) fn sync(
                                 && component.data["input"] == "modifiers"
                         })
                 })));
+}
+
+pub(super) fn sync(
+    mut commands: Commands,
+    session: Res<StudioSession>,
+    editor: Res<Editor>,
+    cameras: Query<Entity, With<SceneCameraEntity>>,
+    roots: Query<Entity, Or<(With<Drawing>, With<bevy_sprite::SpriteRoot>,
+        With<arcana_runtime::bevy_flat::FlatCamera>)>>,
+    subjects: Query<(Entity, &LiveSubject), With<super::bevy_mesh::AuthoredMesh>>,
+    mut shown: Local<Option<(Entity, u64)>>,
+) {
     let key = cameras
         .single()
         .ok()
@@ -145,6 +155,7 @@ mod tests {
                 Update,
                 (
                     super::super::bevy_mesh::sync,
+                    gate_controls,
                     sync,
                     arcana_runtime::bevy_controls::update,
                 )

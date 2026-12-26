@@ -6,7 +6,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "pan_camera_controller" => "WASD / arrows to pan • scroll or + / − to zoom",
         "custom_projection" => "Drag to orbit • arrows shift the perspective projection",
         "free_camera_controller" => {
-            "Right drag to look • WASD fly • Q/E down/up • Shift run • scroll speed"
+            "Right drag or M to look • WASD fly • Q/E down/up • Shift run • scroll speed\nNumpad 1/3/7 front/right/top • Ctrl for opposite views"
         }
         "first_person_view_model" => {
             "Drag to look • Up / Down adjust world FOV, not the view model"
