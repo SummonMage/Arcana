@@ -13,6 +13,12 @@ pub(super) fn render_contact_sheet(bytes: &[u8]) -> Result<(Vec<u8>, Value), Str
     render::render(bytes)
 }
 
+pub(super) fn visual_check_sheet(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let asset = arcana_content::import_local(arcana_content::ContentFormat::Glb, path)
+        .map_err(|error| format!("read visual check GLB: {error}"))?;
+    render::render_validated(&asset.bytes).map(|(png, _)| png)
+}
+
 pub(super) const SKILLS: &str = include_str!("modeling-skills.md");
 const MAX_MODELS: usize = 4;
 const MAX_DRAFTS_PER_MODEL: u32 = 6;

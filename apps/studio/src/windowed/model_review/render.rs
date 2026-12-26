@@ -2,9 +2,11 @@
 //! (+X/+Y/+Z), in reading order. The first three panels share an orthographic
 //! scale. GLB coordinates are +Y up; world extents are reported in meters.
 
-use arcana_content::{validate, ContentFormat};
+use arcana_content::{validate, ContentFormat, MAX_IMAGE_EDGE};
 use bevy::math::{DMat4, DVec3};
+use gltf::texture::WrappingMode;
 use serde_json::{json, Value};
+use std::io::Cursor;
 
 const PANEL: usize = 224;
 const GUTTER: usize = 4;
@@ -16,25 +18,44 @@ const PIXEL_BUDGET: usize = 8_000_000;
 struct Vertex {
     position: DVec3,
     color: [f32; 4],
+    uv: [f32; 2],
 }
 
 struct Face {
     indices: [usize; 3],
-    material: [f32; 4],
+    surface: usize,
+}
+
+struct Surface {
+    factor: [f32; 4],
+    texture: Option<Texture>,
     alpha: gltf::material::AlphaMode,
     cutoff: f32,
+}
+
+struct Texture {
+    image: usize,
+    wrap: [WrappingMode; 2],
 }
 
 struct Mesh {
     vertices: Vec<Vertex>,
     faces: Vec<Face>,
+    surfaces: Vec<Surface>,
+    images: Vec<Option<image::RgbaImage>>,
     min: DVec3,
     max: DVec3,
 }
 
+pub(super) fn render(bytes: &[u8]) -> Result<(Vec<u8>, Value), String> {
+    validate(ContentFormat::Glb, bytes).map_err(|error| error.to_string())?;
+    render_validated(bytes)
+}
+
 /// Count triangle and POSITION entries in the selected scene, including
 /// instances. Bounds cover the transformed, referenced positions only.
-pub(super) fn render(bytes: &[u8]) -> Result<(Vec<u8>, Value), String> {
+/// Only call after GLB validation (including `import_local`).
+pub(super) fn render_validated(bytes: &[u8]) -> Result<(Vec<u8>, Value), String> {
     let mut mesh = read_mesh(bytes)?;
     let dimensions = mesh.max - mesh.min;
     let metrics = json!({
@@ -95,9 +116,6 @@ pub(super) fn render(bytes: &[u8]) -> Result<(Vec<u8>, Value), String> {
 }
 
 fn read_mesh(bytes: &[u8]) -> Result<Mesh, String> {
-    // The shared validator checks all buffer/accessor ranges, limits geometry
-    // and scene instances, and rejects external resources and cyclic hierarchies.
-    validate(ContentFormat::Glb, bytes).map_err(|error| error.to_string())?;
     let glb = gltf::Gltf::from_slice(bytes).map_err(|error| format!("read GLB: {error}"))?;
     let scene = glb
         .default_scene()
@@ -107,6 +125,8 @@ fn read_mesh(bytes: &[u8]) -> Result<Mesh, String> {
     let mut mesh = Mesh {
         vertices: Vec::new(),
         faces: Vec::new(),
+        surfaces: Vec::new(),
+        images: vec![None; glb.images().len()],
         min: DVec3::splat(f64::INFINITY),
         max: DVec3::splat(f64::NEG_INFINITY),
     };
@@ -120,6 +140,49 @@ fn read_mesh(bytes: &[u8]) -> Result<Mesh, String> {
         return Err("GLB scene bounds exceed the supported numeric range".into());
     }
     Ok(mesh)
+}
+
+// Validation caps all embedded images together at 32 Mi pixels. Cache RGBA8
+// once per image (not per sampler, primitive or instance), at most 128 MiB.
+fn read_texture(
+    texture: gltf::Texture<'_>,
+    blob: &[u8],
+    mesh: &mut Mesh,
+) -> Result<Texture, String> {
+    let source = texture.source();
+    let image = source.index();
+    if mesh.images[image].is_none() {
+        let gltf::image::Source::View { view, mime_type } = source.source() else {
+            return Err("GLB base color texture must be embedded".into());
+        };
+        let format = image::ImageFormat::from_mime_type(mime_type)
+            .ok_or("unsupported GLB base color texture")?;
+        let bytes = &blob[view.offset()..][..view.length()];
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_EDGE);
+        limits.max_image_height = Some(MAX_IMAGE_EDGE);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader
+            .decode()
+            .map_err(|error| format!("decode GLB base color texture: {error}"))?;
+        mesh.images[image] = Some(decoded.into_rgba8());
+    }
+    let sampler = texture.sampler();
+    Ok(Texture {
+        image,
+        wrap: [sampler.wrap_s(), sampler.wrap_t()],
+    })
+}
+
+fn texel(coord: f64, wrap: WrappingMode, size: u32) -> u32 {
+    let unit = match wrap {
+        WrappingMode::ClampToEdge => coord.clamp(0.0, 1.0),
+        WrappingMode::Repeat => coord.rem_euclid(1.0),
+        WrappingMode::MirroredRepeat => 1.0 - (coord.rem_euclid(2.0) - 1.0).abs(),
+    };
+    ((unit * f64::from(size)) as u32).min(size - 1)
 }
 
 fn read_node(
@@ -141,6 +204,17 @@ fn read_node(
             let reader = primitive.reader(|_| Some(blob));
             let positions = reader.read_positions().ok_or("GLB is missing positions")?;
             let mut colors = reader.read_colors(0).map(|colors| colors.into_rgba_f32());
+            let material = primitive.material();
+            let pbr = material.pbr_metallic_roughness();
+            let info = pbr.base_color_texture();
+            let mut uvs = info
+                .as_ref()
+                .and_then(|info| reader.read_tex_coords(info.tex_coord()))
+                .map(|coords| coords.into_f32());
+            let texture = info
+                .filter(|_| uvs.is_some())
+                .map(|info| read_texture(info.texture(), blob, mesh))
+                .transpose()?;
             let base = mesh.vertices.len();
             for position in positions {
                 let position = world.transform_point3(DVec3::from_array(position.map(f64::from)));
@@ -150,19 +224,24 @@ fn read_node(
                 mesh.vertices.push(Vertex {
                     position,
                     color: colors.as_mut().and_then(Iterator::next).unwrap_or([1.0; 4]),
+                    uv: uvs.as_mut().and_then(Iterator::next).unwrap_or([0.0; 2]),
                 });
             }
 
-            let material = primitive.material();
-            // Sculta colors are exported as linear base-color factors. Honor
-            // COLOR_0 as a multiplier; this preview does not sample textures.
             let factor = if material.index().is_some() {
-                material.pbr_metallic_roughness().base_color_factor()
+                pbr.base_color_factor()
             } else if colors.is_some() {
                 [1.0; 4]
             } else {
                 [0.46, 0.53, 0.65, 1.0]
             };
+            let surface = mesh.surfaces.len();
+            mesh.surfaces.push(Surface {
+                factor,
+                texture,
+                alpha: material.alpha_mode(),
+                cutoff: material.alpha_cutoff().unwrap_or(0.5),
+            });
             let len = mesh.vertices.len() - base;
             if let Some(indices) = reader.read_indices() {
                 let mut indices = indices.into_u32();
@@ -172,16 +251,11 @@ fn read_node(
                     if [a, b, c].into_iter().any(|index| index as usize >= len) {
                         return Err("GLB triangle index is out of range".into());
                     }
-                    add_face(
-                        mesh,
-                        [a, b, c].map(|index| base + index as usize),
-                        &material,
-                        factor,
-                    );
+                    add_face(mesh, [a, b, c].map(|index| base + index as usize), surface);
                 }
             } else {
                 for a in (base..mesh.vertices.len()).step_by(3) {
-                    add_face(mesh, [a, a + 1, a + 2], &material, factor);
+                    add_face(mesh, [a, a + 1, a + 2], surface);
                 }
             }
         }
@@ -192,18 +266,13 @@ fn read_node(
     Ok(())
 }
 
-fn add_face(mesh: &mut Mesh, indices: [usize; 3], material: &gltf::Material<'_>, factor: [f32; 4]) {
+fn add_face(mesh: &mut Mesh, indices: [usize; 3], surface: usize) {
     for index in indices {
         let position = mesh.vertices[index].position;
         mesh.min = mesh.min.min(position);
         mesh.max = mesh.max.max(position);
     }
-    mesh.faces.push(Face {
-        indices,
-        material: factor,
-        alpha: material.alpha_mode(),
-        cutoff: material.alpha_cutoff().unwrap_or(0.5),
-    });
+    mesh.faces.push(Face { indices, surface });
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +352,16 @@ fn draw_view(
     }
 
     let light = (camera + up * 0.55 - right * 0.35).normalize();
+    // glTF base-color texture RGB is sRGB. All other multipliers and alpha
+    // are linear. Use a small lookup table rather than expanding the images.
+    let linear_rgb: [f64; 256] = std::array::from_fn(|i| {
+        let c = i as f64 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
     let mut pixels = vec![BACKGROUND; resolution * resolution];
     let mut depth = vec![f64::NEG_INFINITY; pixels.len()];
     for face in &mesh.faces {
@@ -302,6 +381,12 @@ fn draw_view(
         }
         let shade = 0.42 + 0.58 * normal.dot(light).max(0.0);
         let colors = face.indices.map(|i| mesh.vertices[i].color);
+        let surface = &mesh.surfaces[face.surface];
+        let texture = surface.texture.as_ref().map(|texture| {
+            let image = mesh.images[texture.image].as_ref().unwrap();
+            let uvs = face.indices.map(|i| mesh.vertices[i].uv);
+            (image, texture.wrap, uvs)
+        });
         for y in rect.top..=rect.bottom {
             for x in rect.left..=rect.right {
                 let px = x as f64 + 0.5;
@@ -324,16 +409,32 @@ fn draw_view(
                 } else {
                     w
                 };
+                let interpolate = |a: f32, b: f32, c: f32| {
+                    w[0] * f64::from(a) + w[1] * f64::from(b) + w[2] * f64::from(c)
+                };
+                let sample = if let Some((image, [s, t], [a, b, c])) = texture {
+                    // glTF and the decoded image both start at the top left.
+                    let u = texel(interpolate(a[0], b[0], c[0]), s, image.width());
+                    let v = texel(interpolate(a[1], b[1], c[1]), t, image.height());
+                    let [r, g, b, a] = image.get_pixel(u, v).0;
+                    [
+                        linear_rgb[r as usize],
+                        linear_rgb[g as usize],
+                        linear_rgb[b as usize],
+                        f64::from(a) / 255.0,
+                    ]
+                } else {
+                    [1.0; 4]
+                };
                 let channel = |i| {
-                    f64::from(face.material[i])
-                        * (w[0] * f64::from(colors[0][i])
-                            + w[1] * f64::from(colors[1][i])
-                            + w[2] * f64::from(colors[2][i]))
+                    f64::from(surface.factor[i])
+                        * sample[i]
+                        * interpolate(colors[0][i], colors[1][i], colors[2][i])
                 };
                 use gltf::material::AlphaMode;
-                let opacity = match face.alpha {
+                let opacity = match surface.alpha {
                     AlphaMode::Opaque => 1.0,
-                    AlphaMode::Mask if channel(3) < f64::from(face.cutoff) => continue,
+                    AlphaMode::Mask if channel(3) < f64::from(surface.cutoff) => continue,
                     AlphaMode::Mask => 1.0,
                     // Approximate transparent materials against the panel
                     // background; this preview does not sort transparent faces.
@@ -361,9 +462,12 @@ fn edge(a: DVec3, b: DVec3, x: f64, y: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     fn fixture() -> Vec<u8> {
+        make_fixture(false)
+    }
+
+    fn make_fixture(textured: bool) -> Vec<u8> {
         let points: [[f32; 3]; 4] = [
             [0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0],
@@ -374,10 +478,11 @@ mod tests {
         for component in points.into_iter().flatten() {
             bin.extend(component.to_le_bytes());
         }
-        bin.extend([255, 12, 0, 255].repeat(4));
+        let color = if textured { [255; 4] } else { [255, 12, 0, 255] };
+        bin.extend(color.repeat(4));
         // Four indexed faces.
         bin.extend([0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]);
-        let mut doc = serde_json::to_vec(&json!({
+        let mut doc = json!({
             "asset": {"version": "2.0"},
             "scene": 0,
             "scenes": [{"nodes": [0]}],
@@ -403,8 +508,28 @@ mod tests {
                  "count": 4, "type": "VEC4"},
                 {"bufferView": 2, "componentType": 5121, "count": 12, "type": "SCALAR"}
             ]
-        }))
-        .unwrap();
+        });
+        if textured {
+            for uv in [[0.75f32, 0.5]; 4] {
+                bin.extend(uv.into_iter().flat_map(f32::to_le_bytes));
+            }
+            let image = image::RgbImage::from_raw(2, 1, vec![0, 255, 0, 0, 0, 255]).unwrap();
+            let mut encoded = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+            let png = encoded.into_inner();
+            let views = doc["bufferViews"].as_array_mut().unwrap();
+            views.push(json!({"buffer":0,"byteOffset":76,"byteLength":32}));
+            views.push(json!({"buffer":0,"byteOffset":108,"byteLength":png.len()}));
+            doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView":3,"componentType":5126,"count":4,"type":"VEC2"}));
+            doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(3);
+            doc["images"] = json!([{"mimeType":"image/png","bufferView":4}]);
+            doc["textures"] = json!([{"source":0}]);
+            doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index":0});
+            bin.extend(png);
+            doc["buffers"][0]["byteLength"] = json!(bin.len());
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let mut doc = serde_json::to_vec(&doc).unwrap();
         doc.resize(doc.len().next_multiple_of(4), b' ');
         let mut glb = b"glTF".to_vec();
         glb.extend(2u32.to_le_bytes());
@@ -416,6 +541,32 @@ mod tests {
         glb.extend(b"BIN\0");
         glb.extend(bin);
         glb
+    }
+
+    #[test]
+    fn critic_sheet_samples_the_embedded_base_color_at_mesh_uvs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("textured.glb");
+        std::fs::write(&path, make_fixture(true)).unwrap();
+        let png = super::super::visual_check_sheet(&path).unwrap();
+        let image = image::load_from_memory(&png).unwrap().into_rgb8();
+        assert!(image.pixels().filter(|p| p[2] > 90 && p[0] < 20 && p[1] < 20).count() > 1000);
+    }
+
+    #[test]
+    #[ignore = "requires installed local Qwen3-VL and a compatible checkpoint"]
+    fn qwen_reviews_the_studio_texture_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = dir.path().join("textured.glb");
+        let reference = dir.path().join("reference.png");
+        std::fs::write(&mesh, make_fixture(true)).unwrap();
+        let png = super::super::visual_check_sheet(&mesh).unwrap();
+        std::fs::write(&reference, png).unwrap();
+        let verdict = crate::windowed::generation_ports::review(
+            &reference, &mesh, true, &std::sync::atomic::AtomicBool::new(false),
+        ).unwrap();
+        assert!(verdict.accepted, "{verdict:?}");
+        eprintln!("Identical texture contact sheet: {verdict:?}");
     }
 
     #[test]
