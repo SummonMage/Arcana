@@ -89,6 +89,7 @@ pub const IDS: &[&str] = &[
     "gltf_extension_blend_graph", "gltf_extension_mesh_2d", "custom_gltf_vertex_attribute",
     "compute_shader_game_of_life", "gpu_readback", "compute_mesh", "fallback_image",
     "bevy_mobile_example", "compressed_image_saver",
+    "bevy_mobile_example:bin",
     "many_foxes",
     "specialized_mesh_pipeline", "custom_shader_instancing", "texture_binding_array",
     "manual_material", "fullscreen_material", "deferred_raymarch",

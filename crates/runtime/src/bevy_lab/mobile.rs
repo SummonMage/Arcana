@@ -1,4 +1,4 @@
-//! The portable touch scene, not the native iOS app entry point.
+//! Shared touch scene for the embedded preview and standalone mobile entry point.
 use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     audio::Volume,
@@ -20,8 +20,25 @@ pub(super) fn plugin(app: &mut App) {
     app.add_systems(Update, animate.run_if(any_with_component::<MobileCube>));
 }
 
+pub fn mobile_main() -> AppExit {
+    let mut app = App::new();
+    app.add_plugins((DefaultPlugins, plugin))
+        .add_systems(Startup, standalone);
+    app.run()
+}
+
+fn standalone(mut commands: Commands) {
+    let camera = commands.spawn(Camera3d::default()).id();
+    let root = commands.spawn((
+        Node { width: percent(100), height: percent(100), ..default() },
+        Transform::default(),
+        UiTargetCamera(camera),
+    )).id();
+    spawn("bevy_mobile_example:bin", root, &mut commands);
+}
+
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
-    if id != "bevy_mobile_example" {
+    if !matches!(id, "bevy_mobile_example" | "bevy_mobile_example:bin") {
         return false;
     }
     commands.queue(move |world: &mut World| {
@@ -169,11 +186,7 @@ mod tests {
                 UiTargetCamera(camera),
             ))
             .id();
-        assert!(!spawn(
-            "bevy_mobile_example:bin",
-            root,
-            &mut world.commands()
-        ));
+        assert!(!spawn("unknown", root, &mut world.commands()));
         assert!(spawn("bevy_mobile_example", root, &mut world.commands()));
         world.flush();
         app.update();

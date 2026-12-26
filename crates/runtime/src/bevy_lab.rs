@@ -28,6 +28,7 @@ mod lighting;
 mod math;
 mod materials;
 mod mobile;
+pub use mobile::mobile_main;
 mod pacing;
 mod picking;
 mod postfx;
