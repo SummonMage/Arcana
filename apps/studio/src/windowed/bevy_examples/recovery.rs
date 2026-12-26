@@ -4,6 +4,6 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
     }
     Some(super::lab(
         id,
-        "R • simulated target loss; device remains live • the hand resumes after rebuild",
+        "R: rebuild this view | D: lose and recover an isolated GPU device",
     ))
 }

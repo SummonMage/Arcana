@@ -1,4 +1,5 @@
-//! Simulated target loss only: the renderer and the host camera stay live.
+//! Lose the sample view locally or exercise device loss in a separate renderer.
+mod device;
 use crate::bevy_controls::ControlsBlocked;
 use bevy::{
     camera::{visibility::RenderLayers, RenderTarget},
@@ -26,6 +27,7 @@ struct Recovery {
 
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Update, update);
+    device::plugin(app);
 }
 
 pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
