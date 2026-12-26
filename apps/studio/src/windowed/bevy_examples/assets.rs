@@ -4,7 +4,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "alter_sprite" => "Space: change one image handle | Enter: edit the shared image.",
         "asset_decompression" => "Expand a run-length encoded RON asset into a nested loader (RLE, not gzip).",
         "asset_loading" => "Load the same PNG twice and compare cached handles.",
-        "asset_processing" => "Transform a scratch image and encode the result as PNG in memory.",
+        "asset_processing" => "Change a local source file and watch Bevy regenerate the processed value.",
         "asset_saving" => "Left/right drag: paint/erase | 1–9: color | F5: save PNG | R: reload.",
         "asset_saving_with_subassets" => "Save a labeled child in RON and recover its handle on load.",
         "asset_settings" => "Compare default and nearest sampling on two in-memory PNGs.",

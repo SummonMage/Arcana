@@ -1,5 +1,6 @@
 //! Interactive image and local file demos plus isolated scratch sources.
 pub(super) mod alter;
+mod process;
 pub(super) mod reload;
 pub(super) mod saving;
 use bevy::{
@@ -12,9 +13,8 @@ use bevy::{
             PathStream, Reader, VecReader, Writer,
         },
         saver::{AssetSaver, SavedAsset, SavedAssetBuilder},
-        transformer::{AssetTransformer, TransformedAsset},
         AssetLoader, AssetLoadFailedEvent, AssetMetaCheck, AssetPath, AssetServerMode, AsyncWriteExt, LoadContext,
-        LoadedAsset, UnapprovedPathMode, UntypedAssetLoadFailedEvent,
+        UnapprovedPathMode, UntypedAssetLoadFailedEvent,
     },
     image::{
         CompressedImageFormats, ImageAddressMode, ImageLoader, ImageLoaderSettings, ImageSampler,
@@ -38,7 +38,8 @@ use std::{
 pub(super) fn run(id: &str) -> Option<String> {
     let demo = match id {
         "alter_mesh" => edit_mesh,
-        "asset_decompression" | "asset_loading" | "asset_processing"
+        "asset_processing" => return process::run(id),
+        "asset_decompression" | "asset_loading"
         | "asset_saving_with_subassets" | "asset_settings" | "custom_asset"
         | "custom_asset_loader" | "custom_asset_reader" | "embedded_asset" | "extra_asset_source"
         | "generated_assets" | "multi_asset_sync" | "repeated_texture" => {
@@ -380,37 +381,9 @@ fn pipeline(id: &str) -> Result<String> {
     })
 }
 
-#[derive(TypePath)]
-struct SwapChannels;
-
-impl AssetTransformer for SwapChannels {
-    type AssetInput = Image;
-    type AssetOutput = Image;
-    type Settings = ();
-    type Error = io::Error;
-
-    async fn transform(
-        &self,
-        mut image: TransformedAsset<Image>,
-        _: &(),
-    ) -> io::Result<TransformedAsset<Image>> {
-        let bytes = image.data.as_mut().ok_or_else(|| io::Error::other("missing pixels"))?;
-        for pixel in bytes.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        Ok(image)
-    }
-}
-
 fn png_demo(id: &str, mut lab: Scratch) -> Result<String> {
     let server = lab.server.clone();
-    let mut image = tile();
-    if id == "asset_processing" {
-        let loaded = LoadedAsset::new_with_dependencies(image);
-        let input = TransformedAsset::from_loaded(loaded.into()).ok_or("wrong asset type")?;
-        let output = block_on(SwapChannels.transform(input, &())).map_err(debug)?;
-        image = output.get().clone();
-    }
+    let image = tile();
     let mut png = Vec::new();
     block_on(ImageSaver.save(
         &mut png,
