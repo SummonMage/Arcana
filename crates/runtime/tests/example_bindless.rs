@@ -266,7 +266,9 @@ fn shader_material_bindless() {
 
 #[derive(Asset, Clone, Reflect, AsBindGroup)]
 #[data(50, Tint, binding_array(101))]
-#[bindless(limit(16), index_table(range(50..53), binding(100)))]
+// The limit counts resources, not materials. Use the upstream slab size:
+// StandardMaterial plus the extension can exhaust 16 slots before draw three.
+#[bindless(index_table(range(50..53), binding(100)))]
 struct Modulate {
     tint: LinearRgba,
     #[texture(51)]
