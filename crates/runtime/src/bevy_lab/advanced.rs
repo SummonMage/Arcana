@@ -61,13 +61,39 @@ impl Material for DistanceField {
 #[derive(Component)]
 struct Turntable;
 
+#[derive(Component)]
+struct LensView(Entity);
+
+fn toggle_lens(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    blocked: Option<Res<crate::bevy_controls::ControlsBlocked>>,
+    cameras: Query<(Entity, &LensView, Has<Lens>)>,
+    mut labels: Query<&mut Text>,
+) {
+    if blocked.is_some_and(|b| b.0) || !keys.is_some_and(|k| k.just_pressed(KeyCode::KeyT)) {
+        return;
+    }
+    for (camera, view, enabled) in &cameras {
+        if enabled {
+            commands.entity(camera).remove::<Lens>();
+        } else {
+            commands.entity(camera).insert(Lens::default());
+        }
+        if let Ok(mut title) = labels.get_mut(view.0) {
+            title.0 = format!("(T) Fullscreen effect: {}", if enabled { "Off" } else { "On" });
+        }
+    }
+}
+
 fn animate(
     time: Res<Time>,
     mut lenses: Query<&mut Lens>,
     mut models: Query<&mut Transform, With<Turntable>>,
 ) {
     for mut lens in &mut lenses {
-        lens.phase.x = time.elapsed_secs();
+        lens.phase.x += 2.0 * time.delta_secs();
+        lens.phase.y = 0.0075 * (1.0 + lens.phase.x.sin());
     }
     for mut model in &mut models {
         model.rotate_y(time.delta_secs() * 0.42);
@@ -98,7 +124,7 @@ pub(super) fn plugin(app: &mut App) {
         MaterialPlugin::<DistanceField>::default(),
         MaterialPlugin::<array::Swatches>::default(),
     ))
-    .add_systems(Update, animate);
+    .add_systems(Update, (animate, toggle_lens).chain());
     manual::install(app);
     pipeline::install(app);
 }
@@ -175,22 +201,26 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         }
         match scene {
             0 => {
-                world.entity_mut(camera).insert(Lens::default());
-                let sphere = world.resource_mut::<Assets<Mesh>>().add(Sphere::new(0.36));
-                for x in -4..=4 {
-                    let material = world.resource_mut::<Assets<StandardMaterial>>().add(
-                        Color::hsl((x + 4) as f32 * 35.0, 0.9, 0.57),
-                    );
-                    for y in -2..=2 {
-                        world.spawn((
-                            Mesh3d(sphere.clone()),
-                            MeshMaterial3d(material.clone()),
-                            Transform::from_xyz(x as f32 * 0.84, y as f32 * 0.84, 0.0),
-                            layers.clone(),
-                            ChildOf(root),
-                        ));
-                    }
-                }
+                let label = world.spawn((
+                    Text::new("(T) Fullscreen effect: On"),
+                    TextFont::from_font_size(16.),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: px(12),
+                        left: px(12),
+                        ..default()
+                    },
+                    ChildOf(root),
+                )).id();
+                world.entity_mut(camera).insert((
+                    Lens::default(),
+                    LensView(label),
+                    Transform::from_xyz(0., 0., 5.),
+                ));
+                let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+                let paint = world.resource_mut::<Assets<StandardMaterial>>()
+                    .add(Color::srgb(0.8, 0.7, 0.6));
+                world.spawn((Mesh3d(mesh), MeshMaterial3d(paint), layers, ChildOf(root)));
             }
             1 => {
                 world.entity_mut(camera).insert((DepthPrepass, DeferredPrepass));
@@ -220,4 +250,35 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         }
     });
     true
+}
+
+#[cfg(test)]
+#[test]
+fn toggling_restarts_only_the_lab_fullscreen_effect() {
+    use crate::bevy_controls::ControlsBlocked;
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .insert_resource(ControlsBlocked(true))
+        .add_systems(Update, (animate, toggle_lens).chain());
+    let label = app.world_mut().spawn(Text::default()).id();
+    let view = app.world_mut().spawn((LensView(label), Lens::default())).id();
+    let host = app.world_mut().spawn(Lens::default()).id();
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyT);
+    app.update();
+    assert!(app.world().get::<Lens>(view).unwrap().phase.y > 0.);
+    app.world_mut().resource_mut::<ControlsBlocked>().0 = false;
+    app.update();
+    assert!(app.world().get::<Lens>(view).is_none());
+    assert!(app.world().get::<Lens>(host).is_some());
+    assert!(app.world().get::<Text>(label).unwrap().ends_with("Off"));
+    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+    app.update();
+    assert!(app.world().get::<Lens>(view).is_none());
+    let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    keys.reset_all();
+    keys.press(KeyCode::KeyT);
+    app.update();
+    assert_eq!(app.world().get::<Lens>(view).unwrap().phase, Vec4::ZERO);
+    assert!(app.world().get::<Text>(label).unwrap().ends_with("On"));
 }

@@ -35,14 +35,10 @@ pub(super) const SOURCES: [&str; 5] = [
 @group(0) @binding(2) var<uniform> phase: vec4<f32>;
 
 @fragment fn fragment(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    let delta = uv - vec2<f32>(0.5);
-    let radius = length(delta * vec2<f32>(1.778, 1.0));
-    let wave = 0.10 * cos(32.0 * radius - 2.0 * phase.x);
-    let p = uv + delta * wave;
-    let fringe = 0.021 * delta;
-    let r = textureSample(scene, scene_sampler, p + fringe).r;
-    let g = textureSample(scene, scene_sampler, p).g;
-    let b = textureSample(scene, scene_sampler, p - fringe).b;
+    let offset = phase.y;
+    let r = textureSample(scene, scene_sampler, uv + vec2<f32>(offset, -offset)).r;
+    let g = textureSample(scene, scene_sampler, uv - vec2<f32>(offset, 0.0)).g;
+    let b = textureSample(scene, scene_sampler, uv + vec2<f32>(0.0, offset)).b;
     return vec4<f32>(r, g, b, 1.0);
 }
 "#,
