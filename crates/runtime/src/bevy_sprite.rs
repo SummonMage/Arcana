@@ -1,16 +1,18 @@
 //! Scene-authored UI sprites on the existing game camera, shared by Studio and Player.
 
 use arcana_project::{
-    bevy_sprite::{parse, Cursor, Shape, Sprite as Spec, KIND},
+    bevy_sprite::{parse, Cursor, Flipbook, Shape, Sprite as Spec, KIND},
     Scene,
 };
 use bevy::{
     camera::{CameraUpdateSystems, RenderTarget},
+    image::ImageSampler,
     prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     ui::{FocusPolicy, UiScale, UiSystems, Val2},
     window::{PrimaryWindow, WindowRef},
 };
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, time::Duration};
 
 /// Despawn this root on scene replacement to also remove its sprites.
 #[derive(Component)]
@@ -48,14 +50,7 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
         },
     ));
     root.with_children(|parent| {
-        for spec in sprites {
-            let mut motion = Motion {
-                position: spec.position.into(),
-                velocity: spec.velocity.into(),
-                angle: spec.rotation,
-                phase: 0.0,
-                spec,
-            };
+        for mut spec in sprites {
             let mut sprite = parent.spawn((
                 Pickable::IGNORE,
                 FocusPolicy::Pass,
@@ -72,10 +67,14 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
                     },
                     ..default()
                 },
-                motion.step(0.0, Vec2::INFINITY, None),
             ));
             let color = |[r, g, b, a]: [f32; 4]| Color::srgba(r, g, b, a);
-            if let Some(end) = spec.gradient {
+            if let Some(book) = spec.flipbook.take() {
+                let tint = color(spec.color);
+                sprite.queue(move |mut entity: EntityWorldMut| {
+                    insert_flipbook(&mut entity, book, tint);
+                });
+            } else if let Some(end) = spec.gradient {
                 sprite.insert(BackgroundGradient::from(LinearGradient::to_right(vec![
                     color(spec.color).into(),
                     color(end).into(),
@@ -83,16 +82,110 @@ pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<E
             } else {
                 sprite.insert(BackgroundColor(color(spec.color)));
             }
-            if spec.cursor != Cursor::None
+            let moving = spec.cursor != Cursor::None
                 || spec.velocity != [0.0; 2]
                 || spec.spin != 0.0
-                || spec.pulse.is_some()
-            {
+                || spec.pulse.is_some();
+            let mut motion = Motion {
+                position: spec.position.into(),
+                velocity: spec.velocity.into(),
+                angle: spec.rotation,
+                phase: 0.0,
+                spec,
+            };
+            sprite.insert(motion.step(0.0, Vec2::INFINITY, None));
+            if moving {
                 sprite.insert(motion);
             }
         }
     });
     Some(root.id())
+}
+
+/// Pack validated rows side by side in one nearest-sampled sRGBA strip.
+/// Only the ImageNode's source rectangle changes during playback.
+fn insert_flipbook(entity: &mut EntityWorldMut, book: Flipbook, tint: Color) {
+    let rows = &book.frames[0].rows;
+    let (width, height) = (rows[0].len(), rows.len());
+    let palette: Vec<_> = book
+        .palette
+        .iter()
+        .map(|rgba| rgba.map(|v| (v * 255.0).round() as u8))
+        .collect();
+    let mut pixels = Vec::with_capacity(width * height * book.frames.len() * 4);
+    for y in 0..height {
+        for frame in &book.frames {
+            for index in frame.rows[y].bytes() {
+                let rgba = match index {
+                    b'.' => [0; 4],
+                    digit => palette[(digit - b'0') as usize],
+                };
+                pixels.extend_from_slice(&rgba);
+            }
+        }
+    }
+    let mut strip = Image::new(
+        Extent3d {
+            width: (width * book.frames.len()) as u32,
+            height: height as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    strip.sampler = ImageSampler::nearest();
+    let image = entity.world_scope(|world| world.resource_mut::<Assets<Image>>().add(strip));
+    let size = Vec2::new(width as f32, height as f32);
+    entity.insert(ImageNode {
+        image,
+        color: tint,
+        flip_x: book.flip_x,
+        flip_y: book.flip_y,
+        image_mode: NodeImageMode::Stretch,
+        rect: Some(Rect::from_corners(Vec2::ZERO, size)),
+        ..default()
+    });
+    if !book.paused && book.frames.len() > 1 {
+        entity.insert(Playback::new(&book, size));
+    }
+}
+
+#[derive(Component)]
+struct Playback {
+    timer: Timer,
+    size: Vec2,
+    ends: Vec<Duration>,
+}
+
+impl Playback {
+    fn new(book: &Flipbook, size: Vec2) -> Self {
+        let mut total = Duration::ZERO;
+        let mut ends = Vec::with_capacity(book.frames.len());
+        for frame in &book.frames {
+            total += Duration::from_millis(frame.ms.into());
+            ends.push(total);
+        }
+        let mode = if book.repeat {
+            TimerMode::Repeating
+        } else {
+            TimerMode::Once
+        };
+        Self {
+            timer: Timer::new(total, mode),
+            size,
+            ends,
+        }
+    }
+
+    fn tick(&mut self, delta: Duration) -> Rect {
+        let elapsed = self.timer.tick(delta).elapsed();
+        // Ignore the final boundary so a completed one-shot holds its last frame.
+        let frame = self.ends[..self.ends.len() - 1].partition_point(|&end| end <= elapsed);
+        let origin = Vec2::new(frame as f32 * self.size.x, 0.0);
+        Rect::from_corners(origin, origin + self.size)
+    }
 }
 
 #[derive(Component)]
@@ -163,11 +256,11 @@ fn reflect(position: &mut f32, velocity: &mut f32, limit: f32) {
 fn animate(
     time: Res<Time>,
     scale: Res<UiScale>,
-    primary: Query<Entity, With<PrimaryWindow>>,
-    windows: Query<&Window>,
+    (primary, windows): (Query<Entity, With<PrimaryWindow>>, Query<&Window>),
     cameras: Query<(&Camera, &RenderTarget)>,
     roots: Query<(&UiTargetCamera, &Children), With<SpriteRoot>>,
     mut sprites: Query<(&mut Motion, &mut UiTransform)>,
+    mut books: Query<(&mut Playback, &mut ImageNode)>,
 ) {
     for (target, children) in &roots {
         let Ok((camera, target)) = cameras.get(target.0) else {
@@ -189,6 +282,12 @@ fn animate(
             if let Ok((mut motion, mut transform)) = sprites.get_mut(child) {
                 *transform = motion.step(time.delta_secs(), viewport.size() / scale.0, cursor);
             }
+            if let Ok((mut playback, mut image)) = books.get_mut(child) {
+                let rect = Some(playback.tick(time.delta()));
+                if image.rect != rect {
+                    image.rect = rect;
+                }
+            }
         }
     }
 }
@@ -206,6 +305,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(plugin)
             .init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
             .insert_resource(UiScale(2.0));
         let world = app.world_mut();
         let mut window = Window::default();
@@ -238,6 +338,14 @@ mod tests {
                     kind: KIND.into(),
                     data: json!({"cursor":"follow","size":[20,20]}),
                 },
+                SceneComponent {
+                    kind: KIND.into(),
+                    data: json!({"color":[1,1,1,0.5],"flipbook":{
+                        "palette":[[1,0.5,0,1],[0,0,1,0.5]],
+                        "frames":[{"rows":[".0","11"],"ms":60},{"rows":["10","0."],"ms":90}],
+                        "flip_x":true, "flip_y":true
+                    }}),
+                },
             ],
         });
         let root = spawn(&mut world.commands(), camera, &scene).unwrap();
@@ -251,8 +359,28 @@ mod tests {
         assert!(world.get::<BackgroundGradient>(child).is_some());
         assert!(world.get::<Motion>(child).is_none());
         let follower = world.get::<Children>(root).unwrap()[1];
+        let animated = world.get::<Children>(root).unwrap()[2];
+        let image = world.get::<ImageNode>(animated).unwrap();
+        assert!(image.flip_x && image.flip_y);
+        assert_eq!(image.color, Color::srgba(1.0, 1.0, 1.0, 0.5));
+        assert_eq!(image.rect, Some(Rect::new(0., 0., 2., 2.)));
+        let strip = world.resource::<Assets<Image>>().get(&image.image).unwrap();
+        assert_eq!(strip.size(), UVec2::new(4, 2));
+        assert_eq!(strip.sampler, ImageSampler::nearest());
+        let orange = [255, 128, 0, 255];
+        let blue = [0, 0, 255, 128];
+        let clear = [0; 4];
+        let expected = [clear, orange, blue, orange, blue, blue, orange, clear].concat();
+        assert_eq!(strip.data.as_ref(), Some(&expected));
+        world
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(60));
         app.update();
         let world = app.world_mut();
+        assert_eq!(
+            world.get::<ImageNode>(animated).unwrap().rect,
+            Some(Rect::new(2., 0., 4., 2.))
+        );
         assert_eq!(
             world.get::<UiTransform>(follower).unwrap().translation,
             Val2::px(10, -30)
@@ -260,7 +388,38 @@ mod tests {
         world.despawn(root);
         assert!(world.get_entity(child).is_err());
         assert!(world.get_entity(follower).is_err());
+        assert!(world.get_entity(animated).is_err());
         assert!(world.get_entity(camera).is_ok());
+    }
+
+    #[test]
+    fn bevy_sprite_flipbook_variable_timing_repeat_stop_and_pause() {
+        let mut book = parse(&json!({"flipbook":{
+            "palette":[[1,1,1,1]],
+            "frames":[{"rows":["0"],"ms":10},{"rows":["."],"ms":20},{"rows":["0"],"ms":30}]
+        }}))
+        .unwrap()
+        .flipbook
+        .unwrap();
+        let mut looping = Playback::new(&book, Vec2::ONE);
+        for (delta, frame) in [(9, 0.), (1, 1.), (19, 1.), (1, 2.), (30, 0.), (190, 1.)] {
+            assert_eq!(looping.tick(Duration::from_millis(delta)).min.x, frame);
+        }
+        book.repeat = false;
+        let mut once = Playback::new(&book, Vec2::ONE);
+        assert_eq!(once.tick(Duration::from_millis(60)).min.x, 2.);
+        assert_eq!(once.tick(Duration::from_secs(1)).min.x, 2.);
+
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        let mut entity = world.spawn_empty();
+        book.paused = true;
+        insert_flipbook(&mut entity, book, Color::WHITE);
+        assert!(entity.get::<Playback>().is_none());
+        assert_eq!(
+            entity.get::<ImageNode>().unwrap().rect,
+            Some(Rect::new(0., 0., 1., 1.))
+        );
     }
 
     #[test]
