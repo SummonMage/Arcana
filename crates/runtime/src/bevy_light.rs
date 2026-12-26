@@ -1,6 +1,7 @@
-//! Shadow-free Bevy lights shared by scene spawning and Studio's live mirrors.
+//! Bevy lights shared by scene spawning and Studio's live mirrors.
 
 use arcana_project::bevy_light::{Light, KIND};
+use bevy::light::{gizmos::ShowLightGizmo, CascadeShadowConfigBuilder, RectLight};
 use bevy::prelude::*;
 
 pub fn read(def: &arcana_project::Entity) -> Option<Light> {
@@ -21,19 +22,32 @@ fn srgb([r, g, b]: [f64; 3]) -> Color {
 
 /// Insert a new light or update one of the same kind.
 pub fn insert(entity: &mut EntityWorldMut, light: Light) {
-    match light {
+    let show_gizmo = match light {
         Light::Point {
             color,
             intensity,
             range,
+            radius,
+            shadow_maps_enabled,
+            shadow_depth_bias,
+            shadow_normal_bias,
+            shadow_map_near_z,
+            affects_lightmapped_mesh_diffuse,
+            show_gizmo,
         } => {
             entity.insert(PointLight {
                 color: srgb(color),
                 intensity: intensity as f32,
                 range: range as f32,
-                shadow_maps_enabled: false,
+                radius: radius as f32,
+                shadow_maps_enabled,
+                shadow_depth_bias: shadow_depth_bias as f32,
+                shadow_normal_bias: shadow_normal_bias as f32,
+                shadow_map_near_z: shadow_map_near_z as f32,
+                affects_lightmapped_mesh_diffuse,
                 ..default()
             });
+            show_gizmo
         }
         Light::Spot {
             color,
@@ -41,6 +55,13 @@ pub fn insert(entity: &mut EntityWorldMut, light: Light) {
             range,
             inner_degrees,
             outer_degrees,
+            radius,
+            shadow_maps_enabled,
+            shadow_depth_bias,
+            shadow_normal_bias,
+            shadow_map_near_z,
+            affects_lightmapped_mesh_diffuse,
+            show_gizmo,
         } => {
             entity.insert(SpotLight {
                 color: srgb(color),
@@ -48,18 +69,74 @@ pub fn insert(entity: &mut EntityWorldMut, light: Light) {
                 range: range as f32,
                 inner_angle: (inner_degrees as f32).to_radians(),
                 outer_angle: (outer_degrees as f32).to_radians(),
-                shadow_maps_enabled: false,
+                radius: radius as f32,
+                shadow_maps_enabled,
+                shadow_depth_bias: shadow_depth_bias as f32,
+                shadow_normal_bias: shadow_normal_bias as f32,
+                shadow_map_near_z: shadow_map_near_z as f32,
+                affects_lightmapped_mesh_diffuse,
                 ..default()
             });
+            show_gizmo
         }
-        Light::Directional { color, illuminance } => {
-            entity.insert(DirectionalLight {
+        Light::Directional {
+            color,
+            illuminance,
+            shadow_maps_enabled,
+            shadow_depth_bias,
+            shadow_normal_bias,
+            affects_lightmapped_mesh_diffuse,
+            cascades,
+            show_gizmo,
+        } => {
+            // The builder asserts its input constraints even outside debug builds.
+            if !cascades.valid() {
+                return;
+            }
+            let config = CascadeShadowConfigBuilder {
+                num_cascades: cascades.num_cascades,
+                minimum_distance: cascades.minimum_distance as f32,
+                maximum_distance: cascades.maximum_distance as f32,
+                first_cascade_far_bound: cascades.first_cascade_far_bound as f32,
+                overlap_proportion: cascades.overlap_proportion as f32,
+            }
+            .build();
+            entity.insert((
+                DirectionalLight {
+                    color: srgb(color),
+                    illuminance: illuminance as f32,
+                    shadow_maps_enabled,
+                    shadow_depth_bias: shadow_depth_bias as f32,
+                    shadow_normal_bias: shadow_normal_bias as f32,
+                    affects_lightmapped_mesh_diffuse,
+                    ..default()
+                },
+                config,
+            ));
+            show_gizmo
+        }
+        Light::Rect {
+            color,
+            intensity,
+            range,
+            width,
+            height,
+            show_gizmo,
+        } => {
+            entity.insert(RectLight {
                 color: srgb(color),
-                illuminance: illuminance as f32,
-                shadow_maps_enabled: false,
-                ..default()
+                intensity: intensity as f32,
+                range: range as f32,
+                width: width as f32,
+                height: height as f32,
             });
+            show_gizmo
         }
+    };
+    if show_gizmo {
+        entity.insert(ShowLightGizmo::default());
+    } else {
+        entity.remove::<ShowLightGizmo>();
     }
 }
 
