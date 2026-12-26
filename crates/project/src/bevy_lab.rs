@@ -21,6 +21,11 @@ pub const IDS: &[&str] = &[
     "error_handling", "startup_system", "delayed_commands", "system_piping", "state_scoped",
     "system_closure", "system_param", "nondeterministic_system_order", "observers",
     "observer_propagation", "contiguous_query",
+    "states", "sub_states", "computed_states", "custom_transitions", "log_diagnostics",
+    "custom_diagnostic", "enabling_disabling_diagnostic", "async_compute", "async_channel_pattern",
+    "external_source_external_thread", "reflection", "serialization", "custom_attributes",
+    "annotations", "dynamic_types", "function_reflection", "generic_reflection", "reflection_types",
+    "type_data", "mutation_by_reflection", "auto_register_static", "world_serialization", "bsn",
 ];
 
 pub fn parse(data: &Value) -> Option<Lab<'_>> {

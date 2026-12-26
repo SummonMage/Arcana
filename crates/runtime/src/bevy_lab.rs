@@ -6,6 +6,8 @@ use bevy::{prelude::*, ui::FocusPolicy};
 mod ecs_a;
 mod ecs_b;
 mod lifecycle;
+mod reflection;
+mod tasks;
 
 #[derive(Component)]
 pub struct LabRoot;
@@ -14,6 +16,8 @@ fn trace(id: &str) -> Option<String> {
     lifecycle::run(id)
         .or_else(|| ecs_a::run(id))
         .or_else(|| ecs_b::run(id))
+        .or_else(|| tasks::run(id))
+        .or_else(|| reflection::run(id))
 }
 
 pub fn spawn(commands: &mut Commands, camera: Entity, scene: &Scene) -> Option<Entity> {

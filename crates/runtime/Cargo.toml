@@ -14,7 +14,9 @@ arcana-terrain = { path = "../terrain" }
 bevy = { workspace = true, features = [
     "area_light_luts", "bevy_ui_widgets", "bluenoise_texture", "experimental_pbr_pcss",
     "ghost_nodes", "reflect_functions", "system_font_discovery",
+    "pbr_clustered_decals", "pbr_light_textures", "pbr_anisotropy_texture",
 ] }
+ron = "0.12"
 serde.workspace = true
 serde_json.workspace = true
 # With `std`, error scopes are thread-local, so shader validation can run

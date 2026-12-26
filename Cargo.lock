@@ -705,6 +705,7 @@ dependencies = [
  "arcana-project",
  "arcana-terrain",
  "bevy 0.20.1",
+ "ron",
  "serde",
  "serde_json",
  "wgpu",

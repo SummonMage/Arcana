@@ -10,8 +10,10 @@ mod flat;
 mod inputs;
 mod lifecycle;
 mod movement;
+mod reflection;
 mod scenes;
 mod sprites;
+mod tasks;
 mod text_gizmos;
 
 fn lab(id: &str, caption: &str) -> Value {
@@ -233,6 +235,8 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 .or_else(|| lifecycle::starter(id))
                 .or_else(|| ecs_a::starter(id))
                 .or_else(|| ecs_b::starter(id))
+                .or_else(|| tasks::starter(id))
+                .or_else(|| reflection::starter(id))
                 .or_else(|| movement::starter(id))
                 .or_else(|| sprites::starter(id))
                 .or_else(|| text_gizmos::starter(id))
