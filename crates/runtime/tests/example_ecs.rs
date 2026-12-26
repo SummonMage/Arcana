@@ -837,21 +837,10 @@ fn nondeterministic_system_order() {
 }
 
 /// This executor only drives unconditional systems without deferred commands.
-/// In stepping mode it consumes at most one request per schedule invocation.
-#[derive(Default)]
-struct ManualExecutor {
-    cursor: usize,
-}
-
-#[derive(Resource)]
-struct Paused {
-    advance: bool,
-}
+struct ManualExecutor;
 
 impl SystemExecutor for ManualExecutor {
-    fn init(&mut self, _: &SystemSchedule) {
-        self.cursor = 0;
-    }
+    fn init(&mut self, _: &SystemSchedule) {}
 
     #[expect(
         unsafe_code,
@@ -868,18 +857,11 @@ impl SystemExecutor for ManualExecutor {
         // SAFETY: Hold exclusive world and schedule borrows, call only System::run,
         // and never move, add or replace any system.
         let systems = unsafe { schedule.systems_mut() };
-        if let Some(mut paused) = world.get_resource_mut::<Paused>() {
-            if std::mem::take(&mut paused.advance) {
-                systems[self.cursor].run((), world).unwrap();
-                self.cursor = (self.cursor + 1) % systems.len();
-            }
-        } else {
-            world.resource_mut::<Trace>().0.push("executor entered");
-            for system in systems {
-                system.run((), world).unwrap();
-            }
-            world.resource_mut::<Trace>().0.push("executor finished");
+        world.resource_mut::<Trace>().0.push("executor entered");
+        for system in systems {
+            system.run((), world).unwrap();
         }
+        world.resource_mut::<Trace>().0.push("executor finished");
     }
 
     fn set_apply_final_deferred(&mut self, _: bool) {
@@ -893,7 +875,7 @@ fn custom_executor() {
     world.init_resource::<Trace>();
     world.init_resource::<Counter>();
     let mut schedule = Schedule::default();
-    schedule.set_executor(ManualExecutor::default());
+    schedule.set_executor(ManualExecutor);
     schedule.add_systems(
         (
             |mut n: ResMut<Counter>| n.0 += 3,
@@ -911,21 +893,25 @@ fn custom_executor() {
 
 #[test]
 fn system_stepping() {
-    // Arcana does not enable Bevy's optional `bevy_debug_stepping` feature.
-    // Exercise pause/step via a Bevy schedule executor, not the gated Stepping API.
+    use bevy::ecs::schedule::Stepping;
     let mut world = World::new();
     world.init_resource::<Trace>();
-    world.insert_resource(Paused { advance: false });
-    let mut schedule = Schedule::default();
-    schedule.set_executor(ManualExecutor::default());
+    world.init_resource::<Stepping>();
+    world.resource_mut::<Stepping>().add_schedule(Update).enable();
+    let mut first = Schedule::new(First);
+    first.add_systems(Stepping::begin_frame);
+    let mut schedule = Schedule::new(Update);
     let expected = ["input", "simulate", "publish"];
     schedule.add_systems((record("input"), record("simulate"), record("publish")).chain());
+    first.run(&mut world);
     schedule.run(&mut world);
     assert!(world.resource::<Trace>().0.is_empty());
     for count in 1..=expected.len() {
-        world.resource_mut::<Paused>().advance = true;
+        world.resource_mut::<Stepping>().step_frame();
+        first.run(&mut world);
         schedule.run(&mut world);
         assert_eq!(world.resource::<Trace>().0, expected[..count]);
+        first.run(&mut world);
         schedule.run(&mut world);
         assert_eq!(world.resource::<Trace>().0, expected[..count]);
     }

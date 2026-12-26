@@ -1,5 +1,6 @@
 use crate::bevy_controls::ControlsBlocked;
 use bevy::{
+    ecs::schedule::{NodeId, Schedules, Stepping},
     prelude::*,
     reflect::{TypePath, TypeRegistry},
 };
@@ -13,7 +14,7 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
     let (body, stepper) = match id {
         "system_stepping" => {
             let stepper = Stepper::new();
-            (stepper.0.resource::<Trace>().panel(), Some(stepper))
+            (stepper.panel(), Some(stepper))
         }
         "auto_register_static:main" => {
             let result = startup_lookup().unwrap_or_else(|| "Startup lookup failed".into());
@@ -49,54 +50,79 @@ struct Stepper(World);
 
 #[derive(Resource, Default)]
 struct Trace {
-    next: usize,
     count: usize,
     calls: Vec<&'static str>,
 }
 
-const SYSTEMS: [&str; 3] = ["sample", "simulate", "publish"];
-
 impl Trace {
-    fn record(&mut self, name: &'static str) {
-        if self.next == 0 {
-            self.calls.clear();
-        }
+    fn record(&mut self, name: &'static str, stepping: &Stepping) {
         self.calls.push(name);
         self.count += 1;
-        info!("Bevy system_stepping · {}: {name}", self.count);
+        if stepping.is_enabled() {
+            info!("Bevy system_stepping · {}: {name}", self.count);
+        }
     }
+}
 
-    fn panel(&self) -> String {
-        format!(
-            "Paused  /  {} calls  /  Next: {}\n\nCurrent pass: {}",
-            self.count,
-            SYSTEMS[self.next],
-            self.calls.join(" → ")
-        )
-    }
+fn sample(mut trace: ResMut<Trace>, stepping: Res<Stepping>) {
+    trace.calls.clear();
+    trace.record("sample", &stepping);
+}
+
+fn simulate(mut trace: ResMut<Trace>, stepping: Res<Stepping>) {
+    trace.record("simulate", &stepping);
+}
+
+fn publish(mut trace: ResMut<Trace>, stepping: Res<Stepping>) {
+    trace.record("publish", &stepping);
 }
 
 impl Stepper {
     fn new() -> Self {
         let mut world = World::new();
         world.init_resource::<Trace>();
-        let mut schedule = Schedule::new(Update);
-        for (index, name) in SYSTEMS.into_iter().enumerate() {
-            schedule.add_systems(
-                (move |mut trace: ResMut<Trace>| trace.record(name))
-                    .run_if(move |trace: Res<Trace>| trace.next == index),
-            );
-        }
-        world.add_schedule(schedule);
-        Self(world)
+        let mut stepping = Stepping::default();
+        stepping.add_schedule(Update).enable();
+        world.insert_resource(stepping);
+
+        // This private world has no MainSchedulePlugin to apply queued stepping actions.
+        let mut first = Schedule::new(First);
+        first.add_systems(Stepping::begin_frame);
+        world.add_schedule(first);
+        let mut update = Schedule::new(Update);
+        update.add_systems((sample, simulate, publish).chain());
+        world.add_schedule(update);
+        let mut stepper = Self(world);
+        stepper.frame();
+        stepper
     }
 
-    fn advance(&mut self) -> String {
-        // Keep the selector fixed until every run condition has been evaluated.
+    fn frame(&mut self) {
+        self.0.run_schedule(First);
         self.0.run_schedule(Update);
-        let mut trace = self.0.resource_mut::<Trace>();
-        trace.next = (trace.next + 1) % SYSTEMS.len();
-        trace.panel()
+    }
+
+    fn panel(&self) -> String {
+        let trace = self.0.resource::<Trace>();
+        let stepping = self.0.resource::<Stepping>();
+        let mode = if stepping.is_enabled() {
+            // Between passes Bevy clears the cursor until the next begin_frame.
+            let cursor = stepping.cursor();
+            let schedule = self.0.resource::<Schedules>().get(Update).unwrap();
+            let (_, next) = schedule
+                .systems()
+                .unwrap()
+                .find(|(key, _)| cursor.is_none_or(|(_, id)| id == NodeId::System(*key)))
+                .unwrap();
+            format!("Paused  /  Next: {}", next.name().shortname())
+        } else {
+            "Running".into()
+        };
+        format!(
+            "{mode}  /  {} calls\n\nCurrent pass: {}",
+            trace.count,
+            trace.calls.join(" → ")
+        )
     }
 }
 
@@ -105,11 +131,26 @@ fn step(
     blocked: Option<Res<ControlsBlocked>>,
     mut panels: Query<(&mut Stepper, &mut Text)>,
 ) {
-    if blocked.as_deref().is_some_and(|b| b.0) || !keys.just_pressed(KeyCode::Space) {
-        return;
-    }
+    let pressed = |key| !blocked.as_deref().is_some_and(|b| b.0) && keys.just_pressed(key);
     for (mut stepper, mut text) in &mut panels {
-        text.0 = stepper.advance();
+        let mut stepping = stepper.0.resource_mut::<Stepping>();
+        if pressed(KeyCode::KeyP) {
+            if stepping.is_enabled() {
+                stepping.disable();
+            } else {
+                stepping.enable();
+            }
+        } else if pressed(KeyCode::Space) {
+            stepping.enable().step_frame();
+        } else if pressed(KeyCode::Enter) {
+            stepping.enable().continue_frame();
+        } else if stepping.is_enabled() {
+            // Keep ticking: the schedule executor, not the input handler, pauses the systems.
+            stepper.frame();
+            continue;
+        }
+        stepper.frame();
+        text.0 = stepper.panel();
     }
 }
 
@@ -160,34 +201,93 @@ fn startup_lookup() -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn each_press_runs_one_system_then_waits() {
+    fn setup() -> (App, Entity, Entity) {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>();
         plugin(&mut app);
-        let panel = app
-            .world_mut()
-            .spawn((Stepper::new(), Text::default()))
-            .id();
-        for count in 0..=4_usize {
-            if count > 0 {
-                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-                keys.release(KeyCode::Space);
-                keys.press(KeyCode::Space);
-            }
+        let world = app.world_mut();
+        let root = world.spawn(Node::default()).id();
+        assert!(spawn("system_stepping", root, &mut world.commands()));
+        world.flush();
+        let panel = world.get::<Children>(root).unwrap()[0];
+        (app, root, panel)
+    }
+
+    fn scratch(app: &App, panel: Entity) -> &World {
+        &app.world().get::<Stepper>(panel).unwrap().0
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(key);
+        keys.press(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+    }
+
+    #[test]
+    fn each_press_runs_one_system_then_waits() {
+        let (mut app, _, panel) = setup();
+        app.update();
+        assert_eq!(scratch(&app, panel).resource::<Trace>().count, 0);
+        for (index, [name, next]) in [
+            ["sample", "simulate"],
+            ["simulate", "publish"],
+            ["publish", "sample"],
+            ["sample", "simulate"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            press(&mut app, KeyCode::Space);
             app.update();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .clear();
-            app.update();
-            let scratch = &app.world().get::<Stepper>(panel).unwrap().0;
-            let trace = scratch.resource::<Trace>();
-            assert_eq!(trace.count, count);
-            assert_eq!(
-                trace.calls.last(),
-                count.checked_sub(1).map(|i| &SYSTEMS[i % SYSTEMS.len()])
-            );
+            let world = scratch(&app, panel);
+            assert!(world.resource::<Stepping>().cursor().is_some());
+            let text = app.world().get::<Text>(panel).unwrap();
+            assert!(text.0.contains(&format!("Next: {next}")));
+            let trace = world.resource::<Trace>();
+            assert_eq!(trace.count, index + 1);
+            assert_eq!(trace.calls.last(), Some(&name));
         }
+    }
+
+    #[test]
+    fn continue_finishes_the_pass_and_resume_runs_until_paused() {
+        let (mut app, _, panel) = setup();
+        press(&mut app, KeyCode::Space);
+        press(&mut app, KeyCode::Enter);
+        app.update();
+        let trace = scratch(&app, panel).resource::<Trace>();
+        assert_eq!(trace.count, 3);
+        assert_eq!(trace.calls, ["sample", "simulate", "publish"]);
+
+        press(&mut app, KeyCode::KeyP);
+        assert!(!scratch(&app, panel).resource::<Stepping>().is_enabled());
+        assert_eq!(scratch(&app, panel).resource::<Trace>().count, 6);
+        app.update();
+        assert_eq!(scratch(&app, panel).resource::<Trace>().count, 9);
+        press(&mut app, KeyCode::KeyP);
+        app.update();
+        assert!(scratch(&app, panel).resource::<Stepping>().is_enabled());
+        assert_eq!(scratch(&app, panel).resource::<Trace>().count, 9);
+    }
+
+    #[test]
+    fn removing_root_drops_the_running_world_without_changing_host_stepping() {
+        let (mut app, root, panel) = setup();
+        app.insert_resource(ControlsBlocked(true));
+        press(&mut app, KeyCode::KeyP);
+        assert_eq!(scratch(&app, panel).resource::<Trace>().count, 0);
+        app.insert_resource(ControlsBlocked(false));
+        press(&mut app, KeyCode::KeyP);
+        assert!(!app.world().contains_resource::<Stepping>());
+        app.world_mut().despawn(root);
+        app.update();
+        assert!(app.world().get_entity(panel).is_err());
+        assert!(!app.world().contains_resource::<Stepping>());
+        assert!(!app.world().contains_resource::<Trace>());
     }
 
     #[test]
