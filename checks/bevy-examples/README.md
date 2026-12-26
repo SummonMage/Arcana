@@ -53,11 +53,15 @@ matter when reviewing the results:
   The clipboard lab uses the system clipboard on copy, cut and paste, falling back
   to local text when unavailable. System stepping uses Bevy's debug stepping support.
   Live system replacement is not binary hotpatching.
-- The portable meshlet and Solari scenes demonstrate CPU cluster LOD or CPU ray
-  tracing. They do not establish support for native GPU meshlets or Solari.
-  `mesh_shader_intro` reports when it uses the vertex-index fallback. The
-  recovery example replaces a render target, not the device. Frame pacing and
-  low-power behavior affect the example only.
+- Press **T** in the meshlet or Solari labs to switch from the portable CPU
+  preview to a private native renderer on supported GPUs. `mesh_shader_intro`
+  reports when it uses the vertex-index fallback. In `render_recovery`, **R**
+  replaces the view; **D** exercises actual loss and recovery of a disposable
+  GPU device. Neither operation destroys the editor's device. Frame pacing
+  and low-power behavior affect the example only.
+- `hot_asset_reloading` watches only the local model named by `ARCANA_HOT_GLTF`.
+  In `asset_saving`, **F5** writes a numbered PNG and **R** reloads the latest
+  one. The screenshot example saves a new file on **Space** in its own window.
 - The `bevy_mobile_example:bin` preview shares its scene with the standalone entry
   (`cargo run -p arcana-player --example mobile`). A desktop launch or simulated
   touch is not an iOS launch test. Audio tests do not verify physical audio output.
@@ -70,6 +74,15 @@ cargo test --locked -p arcana-runtime -p arcana-project --features sky --lib bev
 cargo test --locked -p arcana-studio every_registered_lab_round_trips_through_the_catalogue
 cargo test --locked -p arcana-runtime --features sky --test example_pipeline_api \
     lab_update_and_undo -- --ignored --test-threads=1
+```
+
+On a Vulkan GPU supporting ray queries, mesh shaders, subgroups and 64-bit
+texture atomics, run the opt-in device checks separately:
+
+```sh
+cargo test --locked -p arcana-runtime --features sky --lib -- --ignored \
+    --test-threads=1 solari_native_readback native_meshlet_readback \
+    actual_device_loss_recovers_pixels native_rosette_matches_vertex_fallback
 ```
 
 The last check requires Vulkan. It reads back a nonblank frame for every lab and
