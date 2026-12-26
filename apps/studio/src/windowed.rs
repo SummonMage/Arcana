@@ -3,6 +3,7 @@
 mod author;
 mod bevy_camera;
 mod bevy_effects;
+mod bevy_examples;
 mod bevy_hud;
 mod bevy_light;
 mod bevy_mesh;

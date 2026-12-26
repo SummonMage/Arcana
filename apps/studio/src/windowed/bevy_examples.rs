@@ -1,0 +1,234 @@
+//! Search the embedded inventory; never execute reference code or open a
+//! chat-supplied path. Example operations use Studio's normal edit protocol.
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Search {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    id: String,
+    category: String,
+    expected: String,
+    reference: String,
+    requires: Vec<String>,
+    required_features: Vec<String>,
+}
+
+fn catalogue() -> &'static [Reference] {
+    static ROWS: OnceLock<Vec<Reference>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        include_str!("../../../../checks/bevy-examples/queue.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("checked Bevy reference"))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+pub(super) fn ids() -> impl Iterator<Item = &'static str> {
+    catalogue().iter().map(|row| row.id.as_str())
+}
+
+pub(super) fn lookup(search: Search) -> Result<Value, String> {
+    let query = search.query.trim().to_ascii_lowercase();
+    if query.is_empty() || query.len() > 128 {
+        return Err("Use a Bevy example ID or 1–128 bytes of search text".into());
+    }
+    let mut matches = Vec::new();
+    for row in catalogue() {
+        if row.id.eq_ignore_ascii_case(&query) || row.reference.eq_ignore_ascii_case(&query) {
+            matches = vec![(0, row)];
+            break;
+        }
+        let text = format!("{} {} {}", row.id, row.category, row.expected).to_ascii_lowercase();
+        if query.split_whitespace().all(|word| text.contains(word)) {
+            matches.push((if row.id.contains(&query) { 1 } else { 2 }, row));
+        }
+    }
+    matches.sort_by_key(|(score, _)| *score);
+    let rows: Vec<_> = matches
+        .iter()
+        .take(5)
+        .map(|(_, row)| {
+            let mut value = json!({"id":row.id, "goal":row.expected, "reference":row.reference,
+            "requires":row.requires, "features":row.required_features});
+            if matches.len() == 1 {
+                value["starterOperations"] = starter(&row.id).unwrap_or(Value::Null);
+            }
+            value
+        })
+        .collect();
+    Ok(json!({"total":matches.len(), "examples":rows,
+        "note":"Unverified references. Query one ID for a partial starter if available. A goal is not an editable schema or proof of parity."}))
+}
+
+pub(super) fn starter(id: &str) -> Option<Value> {
+    let mut operations = Vec::new();
+    let mut add = |components: Value| {
+        let index = operations.len();
+        operations.push(
+            json!({"op":"createEntity","id":format!("demo-{index}"),"components":components}),
+        );
+    };
+    let mesh = json!({"kind":"BevyMesh","data":{"shape":"cuboid","color":[0.18,0.62,0.96]}});
+    match id {
+        "3d_shapes" | "2d_shapes" => {
+            let shapes = if id == "3d_shapes" {
+                [
+                    "cuboid",
+                    "sphere",
+                    "cylinder",
+                    "cone",
+                    "torus",
+                    "capsule",
+                    "tetrahedron",
+                    "frustum",
+                    "ico_sphere",
+                ]
+            } else {
+                [
+                    "extruded_triangle",
+                    "extruded_hexagon",
+                    "extruded_rhombus",
+                    "extruded_capsule",
+                    "extruded_annulus",
+                    "extruded_sector",
+                    "rectangle_frame",
+                    "capsule_frame",
+                    "hexagon_frame",
+                ]
+            };
+            for (i, shape) in shapes.iter().enumerate() {
+                let x = (i % 3) as f32 - 1.;
+                let y = 1. - (i / 3) as f32;
+                let depth = if id == "3d_shapes" { 1.0 } else { 0.04 };
+                add(json!([
+                    {"kind":"Transform","data":{"translation":[x*1.5,y*1.5,0],"scale":[1,1,depth]}},
+                    {"kind":"BevyMesh","data":{"shape":shape,"color":[0.6+x*0.3,0.6+y*0.3,0.9]}}
+                ]));
+            }
+        }
+        "3d_rotation" | "rotation" | "animated_transform" | "scale" | "translation"
+        | "transform" => {
+            let data = match id {
+                "scale" => json!({"breathe":{"amplitude":0.45,"hz":0.6}}),
+                "translation" => json!({"bob":{"axis":[1,0,0],"amplitude":2,"hz":0.25}}),
+                "animated_transform" | "transform" => {
+                    json!({"spin":{"degrees_per_second":70},"bob":{"amplitude":1,"hz":0.4}})
+                }
+                _ => json!({"spin":{"degrees_per_second":90}}),
+            };
+            add(json!([mesh,{"kind":"BevyMotion","data":data}]));
+        }
+        "keyboard_input" | "keyboard_input_events" => {
+            add(json!([mesh,{"kind":"BevyControls","data":{"bindings":[
+            {"key":"ArrowLeft","translate":[-2,0,0]},{"key":"ArrowRight","translate":[2,0,0]},
+            {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}]))
+        }
+        "sprite" | "move_sprite" | "sprite_scale" | "rotate_to_cursor" | "transparency_2d"
+        | "gradients" | "animated_ui" => {
+            let mut data = json!({"size":[112,64],"color":[0.2,0.8,1,1]});
+            match id {
+                "move_sprite" => {
+                    data["velocity"] = json!([170, 110]);
+                    data["bounce"] = json!(true);
+                }
+                "sprite_scale" => data["pulse"] = json!({"amplitude":0.5,"hz":0.7}),
+                "rotate_to_cursor" => data["cursor"] = json!("rotate"),
+                "transparency_2d" => data["color"][3] = json!(0.45),
+                "gradients" => data["gradient"] = json!([1, 0.2, 0.5, 1]),
+                "animated_ui" => data["spin"] = json!(45),
+                _ => {}
+            }
+            add(json!([{"kind":"BevySprite","data":data}]));
+        }
+        "3d_gizmos" | "axes" | "transform_gizmo" | "lines" | "cubic_splines" | "wireframe" => {
+            let data = match id {
+                "axes" | "transform_gizmo" => json!({"kind":"axes","length":2}),
+                "lines" => {
+                    json!({"kind":"line","start":[-2,0,0],"end":[2,1,0],"end_color":[0,1,1]})
+                }
+                "cubic_splines" => {
+                    json!({"kind":"bezier","points":[[-2,0,0],[-1,3,0],[1,-3,0],[2,0,0]]})
+                }
+                "wireframe" => json!({"kind":"cuboid","size":[2,2,2]}),
+                _ => json!({"kind":"grid","cells":[12,12],"spacing":0.5}),
+            };
+            add(json!([{"kind":"BevyGizmo","data":data}]));
+        }
+        "pbr" | "specular_tint" | "clearcoat" | "blend_modes" | "transparency_3d" => {
+            for i in 0..3 {
+                let mut data =
+                    json!({"shape":"sphere","color":[0.8,0.28,0.15],"roughness":0.1+0.35*i as f32});
+                match id {
+                    "clearcoat" => data["clearcoat"] = json!(i as f32 * 0.5),
+                    "specular_tint" => data["specular_tint"] = json!([0.1, 0.4, 1]),
+                    "blend_modes" | "transparency_3d" => {
+                        data["alpha"] = json!(0.25 + 0.3 * i as f32);
+                        if id == "blend_modes" {
+                            data["alpha_mode"] = json!(["blend", "add", "multiply"][i]);
+                        }
+                    }
+                    _ => data["metallic"] = json!(i as f32 * 0.5),
+                }
+                add(
+                    json!([{"kind":"Transform","data":{"translation":[(i as f32-1.)*1.4,0,0]}},{"kind":"BevyMesh","data":data}]),
+                );
+            }
+        }
+        "tonemapping" | "bloom_3d" => {
+            add(json!([{"kind":"BevyCamera","data":{"tonemapping":"agx","bloom_intensity":0.3}}]));
+            add(
+                json!([{"kind":"BevyMesh","data":{"shape":"torus","emissive":[0.1,0.8,1],"emissive_strength":10}}]),
+            );
+        }
+        "lighting" | "spotlight" | "light_gizmos" => {
+            let kind = if id == "spotlight" { "spot" } else { "point" };
+            add(json!([mesh]));
+            let mut components = json!([{"kind":"Transform","data":{"translation":[0,0,3]}},{"kind":"BevyLight","data":{"kind":kind}}]);
+            if id == "light_gizmos" {
+                components
+                    .as_array_mut()?
+                    .push(json!({"kind":"BevyGizmo","data":{"kind":"sphere","radius":0.25}}));
+            }
+            add(components);
+        }
+        "text" | "text_background_colors" | "transparency_ui" | "borders" => {
+            add(
+                json!([{"kind":"BevyHud","data":{"items":[{"anchor":"top_center","text":"Arcana","font_size":24,
+                "background":[0.12,0.18,0.35,0.65],"radius":12,"padding":16}]}}]),
+            );
+        }
+        _ => return None,
+    }
+    Some(Value::Array(operations))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_reference_resolves_unambiguously_without_filesystem_access() {
+        assert_eq!(catalogue().len(), 460);
+        for id in ids() {
+            let result = lookup(Search { query: id.into() }).unwrap();
+            assert_eq!(result["total"], 1);
+            assert_eq!(result["examples"][0]["id"], id);
+        }
+        assert_eq!(
+            lookup(Search {
+                query: "../../Cargo.toml".into()
+            })
+            .unwrap()["total"],
+            0
+        );
+        assert!(lookup(Search { query: "  ".into() }).is_err());
+    }
+}

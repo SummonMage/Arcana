@@ -77,6 +77,8 @@ Call screenshot first when the user asks to see the game, reports that something
 Choose the framing before taking the first shot. For clouds, sky, or atmosphere use framing "sky", including on short follow-up requests about the same subject. It looks up at an angle to show cloud profiles and depth. Reuse it on subsequent iterations; do not take a preliminary shot at the player. Use framing "current" to explicitly capture the user's view. You can override either framing with a world-space target [x,y,z] (point to look at) or direction [x,y,z] (vector to look along); Y is up. Omit position to keep the live camera position. Aim for one screenshot per iteration; only retry when the first image cannot answer the question. Do not treat an out-of-frame object as missing.
 Studio attaches the latest PNG to your next round and shows each capture in chat. Captures do not move the user's camera and do not include Studio panels, the desktop, or unapplied drafts. If capture fails or no angle shows the issue, say what you could not verify. Do not treat an image of the current scene as verification of unapplied edits.
 If a user reports cloud banding or scanlines, use framing "sky_horizon" so the first screenshot includes distant cloud profiles. Repeated, evenly spaced horizontal stripes through clouds are a rendering artifact, not normal layering or shading. Investigate the volumetric shader's ray sampling before tuning cloud appearance; verify the same angle after a fix so the artifact isn't merely out of frame.
+Bevy examples: {"tool":"bevy_examples","args":{"query":"3d_shapes"}}
+Search by exact name or short phrase. Adapt starter operations to the current scene. References describe goals, not verified support; report gaps and never run reference code.
 Inspect: {"tool":"inspect","args":{"target":"entity","id":"exact-id","path":"/components"}}
 target is entity or asset; optional filters: id (exact), contains (ID/prefab or asset path), component (entity kind), offset, limit (1–20). path is a JSON pointer and requires id. Use nextOffset to page.
 To locate the current sky before a sky edit when the snapshot is compact, use {"tool":"inspect","args":{"target":"entity","component":"SkyEnvironment"}}.
@@ -137,6 +139,7 @@ enum ToolCall {
     ModelReview(model_review::Action),
     ModelingExamples(modeling_examples::Query),
     Inspect(Value),
+    BevyExamples(bevy_examples::Search),
     Playtest(Value),
     Terrain(scene_tools::TerrainQuery),
     Content(scene_tools::ContentQuery),
@@ -189,6 +192,7 @@ impl Snapshot {
             ToolCall::ModelReview(_) => unreachable!("handled in the author loop"),
             ToolCall::ModelingExamples(_) => unreachable!("handled in the author loop"),
             ToolCall::Inspect(args) => ("Inspect", self.inspect.query(args)),
+            ToolCall::BevyExamples(search) => ("Bevy examples", bevy_examples::lookup(search)),
             ToolCall::Playtest(args) => ("Playtest", self.playtest(args)),
             ToolCall::Terrain(args) => ("Terrain", self.inspect.terrain(args)),
             ToolCall::Content(args) => ("Content", self.inspect.content(args)),
@@ -1543,6 +1547,29 @@ mod tests {
         )
         .unwrap();
         review_with_models(session, proposal, EditSource::Generated, race, None).unwrap()
+    }
+
+    #[test]
+    fn example_starters_apply_and_undo_through_native_chat() {
+        let mut session = StudioSession::new();
+        session.set_scene("Examples").unwrap();
+        let mut editor = Editor::default();
+        let mut count = 0;
+        for id in bevy_examples::ids() {
+            let Some(operations) = bevy_examples::starter(id) else {
+                continue;
+            };
+            eprintln!("Applying {id}");
+            let draft = visual_draft(&session, operations);
+            assert!(live_visual_edit(&draft, &session), "{id}");
+            super::super::apply_pending(&mut editor, &mut session, draft, false).unwrap();
+            assert!(!session.scene().unwrap().entities.is_empty(), "{id}");
+            session.undo().unwrap();
+            assert!(session.scene().unwrap().entities.is_empty(), "{id}");
+            count += 1;
+        }
+        assert!(count >= 32, "only {count} executable examples");
+        eprintln!("Applied and undid {count} native example starters");
     }
 
     #[test]
