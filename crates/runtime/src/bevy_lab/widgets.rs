@@ -1,5 +1,6 @@
 //! Interactive UI examples. State and observers live under the lab root, not in a shared demo.
 use bevy::{
+    input::mouse::MouseScrollUnit,
     input_focus::{
         AutoFocus, InputFocus,
         directional_navigation::{DirectionalNavigationMap, DirectionalNavigationPlugin},
@@ -48,9 +49,9 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         },
         "ui_drag_and_drop" => tiles,
         "vertical_slider" => levels,
-        "scroll" => |c, p| scroll(c, p, false, false),
-        "drag_to_scroll" => |c, p| scroll(c, p, true, false),
-        "scrollbars" => |c, p| scroll(c, p, false, true),
+        "scroll" => nested_scroll,
+        "drag_to_scroll" => |c, p| scroll(c, p, false),
+        "scrollbars" => |c, p| scroll(c, p, true),
         "headless_tree" => tree,
         "headless_split_pane" => |c, p| panes(c, p, false),
         "headless_tabs" => |c, p| tabs(c, p, &["Home", "Edit", "View"], false),
@@ -246,6 +247,7 @@ fn slider(c: &mut Commands, parent: Entity, vertical: bool, value: f32) -> Entit
         widgets::SliderValue(value),
         widgets::SliderRange::new(0., 100.),
         widgets::SliderStep(1.),
+        widgets::SliderPrecision(0),
         TabIndex(0),
     )).observe(widgets::slider_self_update).id();
     // Percent travel is measured inside a rail one thumb shorter than the track.
@@ -393,36 +395,77 @@ mod tile_tests {
     }
 }
 
-fn scroll(c: &mut Commands, p: Entity, grab: bool, bars: bool) {
-    let frame = row(c, p);
-    let list = c.spawn((
-        ChildOf(frame),
+fn scroll_limit(node: &ComputedNode) -> Vec2 {
+    (node.content_size - node.size).max(Vec2::ZERO) * node.inverse_scale_factor
+}
+
+fn wheel(
+    mut on: On<PointerScroll>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut lists: Query<(&Node, &ComputedNode, &mut ScrollPosition)>,
+) {
+    let Ok((style, node, mut pos)) = lists.get_mut(on.event_target()) else { return };
+    let limit = scroll_limit(node);
+    let step = match on.unit {
+        MouseScrollUnit::Line => 21.,
+        MouseScrollUnit::Pixel => 1.,
+    };
+    let event = on.event_mut();
+    let (x, y) = if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) {
+        (&mut event.y, &mut event.x)
+    } else {
+        (&mut event.x, &mut event.y)
+    };
+    // Only consume axes that moved. An enclosing scroller can use the other
+    // axis or take over when a list has reached its edge.
+    for (axis, overflow, delta) in [(0, style.overflow.x, x), (1, style.overflow.y, y)] {
+        if overflow != OverflowAxis::Scroll || *delta == 0. {
+            continue;
+        }
+        let next = (pos.0[axis] - *delta * step).clamp(0., limit[axis]);
+        if next != pos.0[axis] {
+            pos.0[axis] = next;
+            *delta = 0.;
+        }
+    }
+    if on.x == 0. && on.y == 0. {
+        on.propagate(false);
+    }
+}
+
+fn nested_scroll(c: &mut Commands, p: Entity) {
+    text(c, p, "Nested lists");
+    let panel = c.spawn((
+        ChildOf(p),
         Node {
-            width: px(298),
+            width: px(440),
+            max_width: percent(100),
             height: px(240),
+            overflow: Overflow::scroll(),
+            column_gap: px(12),
+            ..default()
+        },
+        ScrollPosition::default(),
+    )).observe(wheel).id();
+    for column in 0..5 {
+        scroll_list(c, panel, 180, 320, column * 32);
+    }
+}
+
+fn scroll_list(c: &mut Commands, p: Entity, width: i32, height: i32, offset: i32) -> Entity {
+    let list = c.spawn((
+        ChildOf(p),
+        Node {
+            width: px(width),
+            height: px(height),
+            flex_shrink: 0.,
             overflow: Overflow::scroll_y(),
             flex_direction: FlexDirection::Column,
             ..default()
         },
         ScrollPosition::default(),
         BackgroundColor(PANEL),
-    ))
-    .observe(|on: On<PointerScroll>, mut positions: Query<&mut ScrollPosition>| {
-        if let Ok(mut pos) = positions.get_mut(on.event_target()) {
-            let scale = match on.unit {
-                bevy::input::mouse::MouseScrollUnit::Line => 32.,
-                bevy::input::mouse::MouseScrollUnit::Pixel => 1.,
-            };
-            pos.0.y -= on.y * scale;
-        }
-    }).id();
-    if grab {
-        c.entity(list).observe(|on: On<PointerDrag>, mut positions: Query<&mut ScrollPosition>| {
-            if let Ok(mut pos) = positions.get_mut(on.event_target()) {
-                pos.0.y -= on.delta.y;
-            }
-        });
-    }
+    )).observe(wheel).id();
     for i in 1..=32 {
         let stripe = c.spawn((
             ChildOf(list),
@@ -436,7 +479,22 @@ fn scroll(c: &mut Commands, p: Entity, grab: bool, bars: bool) {
             },
             BackgroundColor(if i % 2 == 0 { IDLE } else { PANEL }),
         )).id();
-        text(c, stripe, &format!("Item  {i:02}"));
+        text(c, stripe, &format!("Item  {:02}", offset + i));
+    }
+    list
+}
+
+#[derive(Component, Default)]
+struct DragOrigin(f32);
+
+fn scroll(c: &mut Commands, p: Entity, bars: bool) {
+    let frame = row(c, p);
+    let list = scroll_list(c, frame, 298, 240, 0);
+    if !bars {
+        c.entity(list)
+            .insert((DragOrigin::default(), super::layout::ScaleSample::default()))
+            .observe(start_scroll)
+            .observe(drag_scroll);
     }
     if bars {
         let track = c.spawn((
@@ -457,6 +515,158 @@ fn scroll(c: &mut Commands, p: Entity, grab: bool, bars: bool) {
             Node { position_type: PositionType::Absolute, ..default() },
             BackgroundColor(ACTIVE),
         ));
+    }
+}
+
+fn start_scroll(
+    on: On<PointerDragStart>,
+    mut lists: Query<(&ComputedNode, &mut DragOrigin)>,
+) {
+    if let Ok((node, mut origin)) = lists.get_mut(on.entity) {
+        origin.0 = node.scroll_position.y * node.inverse_scale_factor;
+    }
+}
+
+fn drag_scroll(
+    on: On<PointerDrag>,
+    scale: Res<UiScale>,
+    mut lists: Query<(&ComputedNode, &DragOrigin, &mut ScrollPosition)>,
+) {
+    if let Ok((node, origin, mut pos)) = lists.get_mut(on.entity) {
+        pos.0.y = (origin.0 - on.distance.y / scale.0).clamp(0., scroll_limit(node).y);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use bevy::{
+        camera::NormalizedRenderTarget,
+        input::touch::TouchPhase,
+        picking::{backend::HitData, pointer::{Location, PointerId}},
+    };
+
+    fn pointer() -> Pointer {
+        Pointer::new(PointerId::Mouse, Location {
+            target: NormalizedRenderTarget::None { width: 800, height: 600 },
+            position: Vec2::ZERO,
+        })
+    }
+
+    fn begin(world: &mut World, entity: Entity) {
+        world.trigger(PointerDragStart {
+            entity,
+            pointer: pointer(),
+            button: PointerButton::Primary,
+            hit: HitData::new(entity, 0., None, None),
+        });
+    }
+
+    fn drag(world: &mut World, entity: Entity, distance: Vec2) {
+        world.trigger(PointerDrag {
+            entity,
+            pointer: pointer(),
+            button: PointerButton::Primary,
+            distance,
+            delta: Vec2::ZERO,
+        });
+        world.flush();
+    }
+
+    #[test]
+    fn slider_drags_round_the_value_before_updating_the_thumb_and_label() {
+        let mut app = App::new();
+        app.add_plugins(widgets::SliderPlugin)
+            .init_resource::<UiScale>()
+            .init_resource::<PointerCaptureMap>()
+            .add_systems(Update, show_slider);
+        let root = app.world_mut().spawn_empty().id();
+        for vertical in [false, true] {
+            let world = app.world_mut();
+            let track = slider(&mut world.commands(), root, vertical, 50.);
+            world.flush();
+            let mut node = world.get_mut::<ComputedNode>(track).unwrap();
+            node.size = Vec2::splat(100.);
+            node.inverse_scale_factor = 1.;
+            begin(world, track);
+            drag(world, track, if vertical { Vec2::NEG_Y } else { Vec2::X } * 2.7);
+            app.update();
+            let world = app.world();
+            let meter = world.get::<Meter>(track).unwrap();
+            let thumb = world.get::<Node>(meter.thumb).unwrap();
+            assert_eq!(world.get::<widgets::SliderValue>(track).unwrap().0, 53.);
+            assert_eq!(world.get::<Text>(meter.label).unwrap().0, "53%");
+            assert_eq!(if vertical { thumb.top } else { thumb.left },
+                percent(if vertical { 47. } else { 53. }));
+        }
+    }
+
+    fn bounds(world: &mut World, entity: Entity) {
+        let mut node = world.get_mut::<ComputedNode>(entity).unwrap();
+        node.size = Vec2::splat(200.);
+        node.content_size = Vec2::splat(400.);
+        node.inverse_scale_factor = 0.5;
+    }
+
+    fn offset(world: &World, entity: Entity) -> Vec2 {
+        world.get::<ScrollPosition>(entity).unwrap().0
+    }
+
+    #[test]
+    fn drag_uses_the_start_offset_and_logical_distance_at_each_scale() {
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        scroll(&mut world.commands(), root, false);
+        world.flush();
+        let list = world.query_filtered::<Entity, With<DragOrigin>>().single(&world).unwrap();
+        bounds(&mut world, list);
+        for scale in [1., 2.] {
+            world.insert_resource(UiScale(scale));
+            world.get_mut::<ComputedNode>(list).unwrap().scroll_position.y = 30.;
+            begin(&mut world, list);
+            drag(&mut world, list, Vec2::ZERO);
+            assert_eq!(offset(&world, list).y, 15.);
+            drag(&mut world, list, Vec2::NEG_Y * 300.);
+            assert_eq!(offset(&world, list).y, 100.);
+            drag(&mut world, list, Vec2::NEG_Y * 30.);
+            assert_eq!(offset(&world, list).y, 15. + 30. / scale);
+        }
+    }
+
+    #[test]
+    fn wheel_routes_each_axis_to_the_nearest_list_that_can_scroll() {
+        let mut world = World::new();
+        // PointerTraversal reads both ChildOf and Window, including when
+        // the event starts on a descendant in a headless test.
+        world.register_component::<Window>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        let root = world.spawn_empty().id();
+        nested_scroll(&mut world.commands(), root);
+        world.flush();
+        let panel = world.query::<(Entity, &Node)>().iter(&world)
+            .find(|(_, node)| node.overflow == Overflow::scroll()).unwrap().0;
+        let list = world.get::<Children>(panel).unwrap()[0];
+        let item = world.get::<Children>(list).unwrap()[0];
+        bounds(&mut world, panel);
+        bounds(&mut world, list);
+        let wheel = |world: &mut World, unit, x, y| world.trigger(PointerScroll {
+            entity: item,
+            pointer: pointer(),
+            unit, x, y,
+            phase: TouchPhase::Moved,
+            hit: HitData::new(item, 0., None, None),
+        });
+        wheel(&mut world, MouseScrollUnit::Line, -2., -1.);
+        assert_eq!(offset(&world, list), Vec2::new(0., 21.));
+        assert_eq!(offset(&world, panel), Vec2::new(42., 0.));
+        wheel(&mut world, MouseScrollUnit::Pixel, 0., -90.);
+        assert_eq!(offset(&world, list).y, 100.);
+        wheel(&mut world, MouseScrollUnit::Pixel, 0., -8.);
+        assert_eq!(offset(&world, panel).y, 8.);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlRight);
+        wheel(&mut world, MouseScrollUnit::Line, 0., 1.);
+        assert_eq!(offset(&world, panel), Vec2::new(21., 8.));
+        assert_eq!(offset(&world, list).y, 100.);
     }
 }
 

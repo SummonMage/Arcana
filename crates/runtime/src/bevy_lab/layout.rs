@@ -23,8 +23,8 @@ enum Control {
     ImageFrame,
 }
 
-#[derive(Component)]
-struct ScaleSample(Option<f32>);
+#[derive(Component, Default)]
+pub(super) struct ScaleSample(Option<f32>);
 
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Update, (animate, adjust, scale_ui))
