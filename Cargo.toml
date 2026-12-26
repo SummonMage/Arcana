@@ -119,6 +119,15 @@ opt-level = 3
 [profile.dev.package.triposg]
 opt-level = 3
 
+[profile.dev.package.direct3d-v3]
+opt-level = 3
+
+[profile.dev.package.candle-core]
+opt-level = 3
+
+[profile.dev.package.gemm-f32]
+opt-level = 3
+
 [profile.dev.package.arcana-studio]
 opt-level = 2
 

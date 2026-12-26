@@ -1,9 +1,14 @@
-//! Visualize button states and edges instead of printing them to a console.
+//! Pair the live input readout with the starter's physical button indicators.
 use serde_json::{json, Value};
 
 pub(super) fn starter(id: &str) -> Option<Value> {
     let mut operations = Vec::new();
-    let mut indicator = |x: f32, y: f32, size: [f32; 3], color: [f32; 3], controls: Value| {
+    let indicator = |operations: &mut Vec<Value>,
+                     x: f32,
+                     y: f32,
+                     size: [f32; 3],
+                     color: [f32; 3],
+                     controls: Value| {
         let index = operations.len();
         operations.push(
             json!({"op":"createEntity","id":format!("demo-{index}"),"components":[
@@ -16,10 +21,11 @@ pub(super) fn starter(id: &str) -> Option<Value> {
     let cyan = [0.18, 0.82, 1.0];
     let amber = [1.0, 0.58, 0.12];
     let needle = [0.18, 1.3, 0.18];
-    let text = match id {
+    let (input, text) = match id {
         "keyboard_input_events" => {
             for (i, key) in ["KeyD", "KeyF", "KeyJ", "KeyK"].iter().enumerate() {
                 indicator(
+                    &mut operations,
                     i as f32 - 1.5,
                     0.0,
                     [0.85, 1.25, 0.4],
@@ -30,7 +36,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     ],"translation_bounds":{"min":[-2,-0.5,0],"max":[2,0,0]}}),
                 );
             }
-            "D  F  J  K   |   Press to lower each key, release to lift it."
+            ("keyboard_events", "D  F  J  K   |   Press to lower each key, release to lift it. All keys appear below.")
         }
         "keyboard_modifiers" => {
             let mut preview = Vec::new();
@@ -43,12 +49,13 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     shortcut.push(json!({"key":"KeyA","chord":[ctrl,shift],"trigger":"pressed","rotate":[0,0,30]}));
                 }
             }
-            indicator(-1., 0., needle, cyan, json!({"bindings":preview}));
-            indicator(1., 0., needle, amber, json!({"bindings":shortcut}));
-            "Shift + A turns blue. Ctrl + Shift + A also turns gold in the player (Studio reserves Ctrl)."
+            indicator(&mut operations, -1., 0., needle, cyan, json!({"bindings":preview}));
+            indicator(&mut operations, 1., 0., needle, amber, json!({"bindings":shortcut}));
+            ("modifiers", "Shift + A turns blue. Ctrl + Shift + A also turns gold.")
         }
         "mouse_input" => {
             indicator(
+                &mut operations,
                 0.,
                 0.,
                 [0.5, 1.5, 0.5],
@@ -59,7 +66,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     {"key":"MouseLeft","trigger":"released","scale":-0.5}
                 ],"scale_bounds":[0.5,2.2]}),
             );
-            "Left mouse: press to enlarge, hold to spin, release to shrink."
+            ("mouse", "Left mouse: press to enlarge, hold to spin, release to shrink. Move and scroll to see deltas.")
         }
         "mouse_input_events" => {
             for (i, key) in ["MouseLeft", "MouseMiddle", "MouseRight"]
@@ -68,6 +75,7 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             {
                 for (trigger, y, color) in [("pressed", 0.85, cyan), ("released", -0.85, amber)] {
                     indicator(
+                        &mut operations,
                         (i as f32 - 1.) * 1.6,
                         y,
                         needle,
@@ -76,10 +84,22 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     );
                 }
             }
-            "Left / middle / right mouse: blue needles count presses, gold needles count releases."
+            ("mouse_events", "Left / middle / right mouse: blue needles count presses, gold needles count releases. Move, scroll or use trackpad gestures.")
         }
+        "char_input_events" => ("characters", "Type characters to inspect logical key presses, including repeats. Non-character keys are ignored."),
+        "mouse_grab" => ("mouse_grab", "Space: lock and hide the cursor. Escape: release and show it."),
+        "touch_input" => ("touch", "Touch and drag with one or more fingers to track each contact. Lift to see releases."),
+        "touch_input_events" => ("touch_events", "Touch, drag and lift. Each event shows the contact ID, phase and position."),
+        "gamepad_input" => ("gamepad", "Connect a gamepad. Press South, then move the left stick or squeeze the left trigger."),
+        "gamepad_input_events" => ("gamepad_events", "Connect or disconnect a gamepad, press buttons and move the sticks to see the event stream."),
+        "gamepad_rumble" => ("gamepad_rumble", "Gamepad vibration: North adds a half-strength pulse, East runs both motors, South runs the strong motor. West stops."),
         _ => return None,
     };
+    if operations.is_empty() {
+        // Input-only monitors still live on a native mesh, like bound controls.
+        indicator(&mut operations, 0., 0., [3.5, 0.06, 0.1], cyan, json!({}));
+    }
+    operations[0]["components"][2]["data"]["input"] = json!(input);
     operations.push(json!({"op":"createEntity","id":"demo-guide","components":[
         {"kind":"BevyHud","data":{"items":[{"text":text,"width":390,"font_size":18}]}}
     ]}));

@@ -4,6 +4,7 @@ use super::{LiveSubject, StudioSession};
 use arcana_project::bevy_mesh::MeshSpec;
 use arcana_runtime::bevy_extra_mesh::{material, primitive};
 use arcana_runtime::bevy_mesh::mesh_spec;
+use arcana_runtime::bevy_playback::{track_for, Playback};
 use arcana_runtime::scene::parse_transform;
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
@@ -14,6 +15,7 @@ pub(super) struct AuthoredMesh {
     spec: MeshSpec,
     // Compare against the authored pose, not the potentially animated transform.
     pose: Transform,
+    playback: Option<(arcana_project::bevy_playback::Track, Option<Entity>)>,
 }
 
 pub(super) fn sync(
@@ -42,6 +44,12 @@ pub(super) fn sync(
             .or_insert_with(|| mesh.clone());
         old.insert(&subject.0, (id, state, mat));
     }
+    // Detach before deleting stale parents: linked despawn would otherwise
+    // delete retained children on reparent or undo.
+    for (id, _, _, _, _) in &existing {
+        commands.entity(id).remove::<ChildOf>();
+    }
+    let mut parents = HashMap::new();
     for entity in session.scene().into_iter().flat_map(|s| &s.entities) {
         let Some(spec) = mesh_spec(entity) else {
             continue;
@@ -53,11 +61,21 @@ pub(super) fn sync(
             .filter(|c| c.kind == "Transform")
             .find_map(|c| parse_transform(&c.data))
             .unwrap_or_default();
-        let state = AuthoredMesh { spec, pose };
+        let playback = track_for(entity).map(|track| {
+            let target = track.target().and_then(|id| parents.get(id)).copied();
+            (track, target)
+        });
+        let state = AuthoredMesh { spec, pose, playback };
         let mesh = shapes
             .entry(spec.shape)
             .or_insert_with(|| Mesh3d(meshes.add(primitive(spec.shape))));
         if let Some((id, previous, mat)) = old.remove(&entity.id) {
+            parents.insert(entity.id.0.as_str(), id);
+            if let Some(parent) = arcana_project::bevy_mesh::parent(entity)
+                .and_then(|id| parents.get(id))
+            {
+                commands.entity(id).insert(ChildOf(*parent));
+            }
             if previous == &state {
                 continue;
             }
@@ -65,8 +83,13 @@ pub(super) fn sync(
             if previous.spec.shape != spec.shape {
                 target.insert(mesh.clone()).remove::<Aabb>();
             }
-            if previous.pose != pose {
+            if previous.pose != pose || previous.playback != state.playback {
                 target.insert(pose);
+                if let Some((track, linked)) = &state.playback {
+                    target.insert(Playback::new(track.clone(), pose, *linked));
+                } else {
+                    target.remove::<Playback>();
+                }
             }
             // Materials are private to the entity, unlike the shared geometry.
             if previous.spec != spec && materials.insert(mat.id(), material(spec)).is_err() {
@@ -74,13 +97,22 @@ pub(super) fn sync(
             }
             target.insert(state);
         } else {
-            commands.spawn((
+            let mut target = commands.spawn((
                 mesh.clone(),
                 MeshMaterial3d(materials.add(material(spec))),
                 pose,
-                state,
                 super::LiveSubject(entity.id.clone()),
             ));
+            if let Some((track, linked)) = &state.playback {
+                target.insert(Playback::new(track.clone(), pose, *linked));
+            }
+            target.insert(state);
+            if let Some(parent) = arcana_project::bevy_mesh::parent(entity)
+                .and_then(|id| parents.get(id))
+            {
+                target.insert(ChildOf(*parent));
+            }
+            parents.insert(entity.id.0.as_str(), target.id());
         }
     }
     for (id, _, _) in old.into_values() {
@@ -164,6 +196,32 @@ mod tests {
         };
         app.insert_resource(StudioSession::from_scene(&scene).unwrap());
         app.update();
+    }
+
+    #[test]
+    fn detach_keeps_the_live_child_when_the_parent_is_removed() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .add_systems(Update, sync);
+        let ops = super::super::bevy_examples::starter("parenting").unwrap();
+        let scene: Scene = serde_json::from_value(json!({
+            "name": "hierarchy", "entities": ops.as_array().unwrap().iter()
+                .map(|op| json!({"id":op["id"], "components":op["components"]}))
+                .collect::<Vec<_>>()
+        })).unwrap();
+        app.insert_resource(StudioSession::from_scene(&scene).unwrap());
+        app.update();
+        let world = app.world_mut();
+        let (child, link) = world.query::<(Entity, &ChildOf)>().single(world).unwrap();
+        let parent = link.parent();
+        assert_eq!(world.get::<GlobalTransform>(child).unwrap().translation(), Vec3::Z * 4.);
+        set_scene(&mut app, &[("example-1", "cuboid", 0.5)]);
+        let world = app.world();
+        assert!(world.get_entity(parent).is_err());
+        assert!(world.get::<ChildOf>(child).is_none());
+        assert_eq!(world.get::<GlobalTransform>(child).unwrap().translation(), Vec3::X * 0.5);
     }
 
     #[test]

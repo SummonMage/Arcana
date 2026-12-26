@@ -427,6 +427,7 @@ fn has_viewport_geometry(entity: &SceneEntity) -> bool {
                 | bevy_hud::KIND
                 | arcana_project::bevy_gizmo::KIND
                 | arcana_project::bevy_sprite::KIND
+                | arcana_project::bevy_flat::KIND
         )
     };
     if entity.components.iter().any(|c| effect(&c.kind))

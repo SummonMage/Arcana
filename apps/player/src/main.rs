@@ -21,6 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod cursor;
 mod walking;
 mod walking_customization;
 
@@ -33,7 +34,7 @@ use arcana_runtime::sky::{self, ActiveSky};
 use arcana_runtime::terrain::TerrainGround;
 use bevy::prelude::{
     App, Camera3d, Commands, DefaultPlugins, Entity, IntoScheduleConfigs, PostStartup, PostUpdate,
-    PreStartup, PreUpdate, Query, Res, Update, With,
+    PreStartup, PreUpdate, Query, Res, Resource, Update, With,
 };
 
 /// Default number of fixed simulation steps for a headless run.
@@ -139,6 +140,21 @@ fn run_player(project_dir: &Path, ticks: usize, window: bool) -> ExitCode {
 /// Open a Bevy window with the project's scene spawned into it.
 mod content_models;
 
+// Opt-in screenshot clock: keep rendering and processing input while paused.
+// Each byte in the private clock file requests one quarter-second step.
+#[derive(Resource)]
+struct ScreenshotClock(PathBuf);
+
+fn step_screenshot_clock(
+    path: Res<ScreenshotClock>,
+    time: Res<bevy::prelude::Time>,
+    mut clock: bevy::prelude::ResMut<bevy::time::TimeUpdateStrategy>,
+) {
+    let millis = std::fs::metadata(&path.0).map_or(0, |m| m.len().min(2) * 250);
+    let target = std::time::Duration::from_millis(millis);
+    *clock = bevy::time::TimeUpdateStrategy::ManualDuration(target.saturating_sub(time.elapsed()));
+}
+
 fn run_windowed(project_dir: &Path) -> ExitCode {
     let mut app = App::new();
     use arcana_runtime::{fog, materials, sun_shafts};
@@ -150,6 +166,13 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
             sun_shafts::SunShaftsRenderPlugin,
             fog::FogPlugin,
         ));
+    if let Some(clock_path) = std::env::var_os("ARCANA_SCREENSHOT_CLOCK") {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ))
+        .insert_resource(ScreenshotClock(clock_path.into()))
+        .add_systems(Update, step_screenshot_clock);
+    }
     app.add_plugins(ProjectPlugin {
         project_dir: project_dir.to_path_buf(),
     });
@@ -163,17 +186,26 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
         .as_ref()
         .and_then(|race| walking::WalkingRace::from_scene(race, &loaded.scene));
     let active_sky = ActiveSky(SkyEnvironment::from_scene(&loaded.scene));
+    let slot = std::env::var_os("ARCANA_WALK_SAVE").map(|path| walking::SaveSlot {
+        path: path.into(),
+        scene: format!("{}:{}", loaded.manifest.project.0, loaded.scene.name),
+    });
     let active_materials = materials::ActiveSceneMaterials::from_scene(&loaded.scene);
     let active_sun_shafts =
         sun_shafts::ActiveSunShafts(arcana_project::SunShafts::from_scene(&loaded.scene));
     let active_fog = fog::ActiveFog(arcana_project::Fog::from_scene(&loaded.scene));
+    if let Some(slot) = slot {
+        app.insert_resource(slot);
+    }
     arcana_runtime::bevy_camera::install_player(&mut app);
     arcana_runtime::bevy_hud::install_player(&mut app);
     app.add_plugins((
         arcana_runtime::bevy_gizmo::BevyGizmoPlugin,
         arcana_runtime::bevy_sprite::plugin,
+        arcana_runtime::bevy_flat::plugin,
+        arcana_runtime::bevy_controls::plugin,
+        arcana_runtime::bevy_playback::plugin,
     ))
-    .init_resource::<arcana_runtime::bevy_controls::ControlsBlocked>()
     .add_systems(PreStartup, arcana_runtime::bevy_mesh::materialize)
     .add_systems(PreUpdate, arcana_runtime::bevy_mesh::materialize)
     .add_systems(
@@ -184,19 +216,13 @@ fn run_windowed(project_dir: &Path) -> ExitCode {
         )
             .chain(),
     )
-    .add_systems(PostStartup, spawn_sprites);
+    .add_systems(PostStartup, (spawn_sprites, cursor::prepare))
+    .add_systems(Update, (cursor::install, cursor::animate).chain());
     app.insert_resource(active_sky)
-    let slot = std::env::var_os("ARCANA_WALK_SAVE").map(|path| walking::SaveSlot {
-        path: path.into(),
-        scene: format!("{}:{}", loaded.manifest.project.0, loaded.scene.name),
-    });
         .insert_resource(active_materials)
         .insert_resource(active_sun_shafts)
         .insert_resource(active_fog)
         .add_systems(PostUpdate, materials::sync)
-    if let Some(slot) = slot {
-        app.insert_resource(slot);
-    }
         .add_systems(PostUpdate, sky::sync);
     if app.world().contains_resource::<TerrainGround>()
         || app
@@ -241,6 +267,7 @@ fn spawn_sprites(
 ) {
     if let Ok(camera) = cameras.single() {
         arcana_runtime::bevy_sprite::spawn(&mut commands, camera, &project.scene);
+        arcana_runtime::bevy_flat::spawn(&mut commands, camera, &project.scene);
     }
 }
 

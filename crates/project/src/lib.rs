@@ -12,8 +12,10 @@ pub mod bevy_controls;
 pub mod bevy_gizmo;
 pub mod bevy_hud;
 pub mod bevy_light;
+pub mod bevy_flat;
 pub mod bevy_mesh;
 pub mod bevy_motion;
+pub mod bevy_playback;
 pub mod bevy_sprite;
 pub mod terrain;
 
@@ -710,8 +712,12 @@ pub fn validate_scene(scene: &Scene) -> Report {
     let mut light_count = 0;
     let mut camera_count = 0;
     let mut hud_count = 0;
+    let mut has_cursor = false;
     let mut sky_seen = false;
     let mut sun_shafts_seen = false;
+    // Only allow backward mesh edges: no dangling references or cycles.
+    let mut earlier_meshes = std::collections::HashSet::new();
+    let mut follow_targets = std::collections::HashSet::new();
     for (i, e) in scene.entities.iter().enumerate() {
         if e.id.0.trim().is_empty() {
             report.push(Some(&format!("entities[{i}].id")), "entity id is empty");
@@ -732,8 +738,24 @@ pub fn validate_scene(scene: &Scene) -> Report {
                         light_count <= bevy_light::MAX_LIGHTS && bevy_light::valid(&component.data),
                     )
                 }
+                bevy_flat::KIND => Some(bevy_flat::valid(&component.data)),
                 bevy_mesh::KIND => Some(bevy_mesh::valid(&component.data)),
+                bevy_mesh::PARENT => Some(
+                    e.components.iter().any(|c| c.kind == bevy_mesh::KIND)
+                        && bevy_mesh::parent_id(&component.data)
+                            .is_some_and(|id| earlier_meshes.contains(id)),
+                ),
                 bevy_motion::KIND => Some(bevy_motion::valid(&component.data)),
+                bevy_playback::KIND => Some(
+                    e.components.iter().any(|c| c.kind == bevy_mesh::KIND)
+                        && !e.components.iter().any(|c| {
+                            matches!(c.kind.as_str(), bevy_mesh::PARENT | bevy_motion::KIND | bevy_controls::KIND)
+                        })
+                        && e.components.iter().filter(|c| c.kind == bevy_playback::KIND).count() == 1
+                        && bevy_playback::parse(&component.data).is_some_and(|track| {
+                            track.target().is_none_or(|id| follow_targets.contains(id))
+                        }),
+                ),
                 bevy_controls::KIND => Some(
                     bevy_controls::valid(&component.data)
                         && e.components.iter().any(|c| c.kind == bevy_mesh::KIND)
@@ -741,10 +763,14 @@ pub fn validate_scene(scene: &Scene) -> Report {
                             && e.components.iter().any(|c| c.kind == bevy_motion::KIND)),
                 ),
                 bevy_gizmo::KIND => Some(bevy_gizmo::valid(&component.data)),
-                bevy_sprite::KIND => Some(bevy_sprite::valid(&component.data)),
+                bevy_sprite::KIND => Some(bevy_sprite::parse(&component.data).is_some_and(|s| {
+                    s.cursor_grid.is_none() || !std::mem::replace(&mut has_cursor, true)
+                })),
                 bevy_camera::KIND => {
                     camera_count += 1;
-                    Some(camera_count == 1 && bevy_camera::valid(&component.data))
+                    Some(camera_count == 1 && bevy_camera::Settings::from_data(&component.data)
+                        .is_some_and(|s| s.rig != Some(bevy_camera::Rig::LookAtOrigin)
+                            || bevy_camera::eye(e).is_some()))
                 }
                 bevy_hud::KIND => {
                     hud_count += 1;
@@ -846,6 +872,16 @@ pub fn validate_scene(scene: &Scene) -> Report {
             };
             if let Some(error) = material_error {
                 report.push(Some(&format!("entities[{i}].components[{j}]")), error);
+            }
+        }
+        if e.components.iter().any(|c| c.kind == bevy_mesh::KIND) {
+            earlier_meshes.insert(e.id.0.as_str());
+            if !e.components.iter().any(|c| {
+                c.kind == bevy_mesh::PARENT
+                    || (c.kind == bevy_playback::KIND
+                        && bevy_playback::parse(&c.data).is_some_and(|t| t.target().is_some()))
+            }) {
+                follow_targets.insert(e.id.0.as_str());
             }
         }
         if !seen.insert(e.id.0.clone()) {
@@ -1226,6 +1262,25 @@ mod tests {
         assert!(ProjectId("ok-name_1".into()).validate().is_ok());
         assert!(ProjectId("Has Caps".into()).validate().is_err());
         assert!(ProjectId("".into()).validate().is_err());
+    }
+
+    #[test]
+    fn one_window_cursor_can_coexist_with_ordinary_sprites() {
+        let cursor = serde_json::json!({"kind":"BevySprite","data":{
+            "texture":"crosshairs.png",
+            "cursor_grid":{"columns":20,"rows":10,"gap":5,"tile":64,"fps":4}
+        }});
+        let mut scene: Scene = serde_json::from_value(serde_json::json!({
+            "name":"main","entities":[
+                {"id":"cursor","components":[cursor]},
+                {"id":"sprite","components":[{"kind":"BevySprite","data":{"texture":"bird.png"}}]}
+            ]
+        })).unwrap();
+        assert!(validate_scene(&scene).issues.is_empty());
+        scene.entities[1].components[0] = serde_json::from_value(cursor).unwrap();
+        let report = validate_scene(&scene);
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].path.as_deref().unwrap().starts_with("entities[1]"));
     }
 
     #[test]

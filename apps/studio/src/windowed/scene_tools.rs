@@ -39,6 +39,16 @@ struct ComponentSpec {
 
 const COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec {
+        kind: arcana_project::bevy_playback::KIND,
+        describe: arcana_project::bevy_playback::DESCRIBE,
+        validate: arcana_project::bevy_playback::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_flat::KIND,
+        describe: arcana_project::bevy_flat::DESCRIPTION,
+        validate: arcana_project::bevy_flat::valid,
+    },
+    ComponentSpec {
         kind: arcana_project::bevy_controls::KIND,
         describe: arcana_project::bevy_controls::DESCRIBE,
         validate: arcana_project::bevy_controls::valid,
@@ -52,6 +62,11 @@ const COMPONENTS: &[ComponentSpec] = &[
         kind: arcana_project::bevy_sprite::KIND,
         describe: arcana_project::bevy_sprite::DESCRIBE,
         validate: arcana_project::bevy_sprite::valid,
+    },
+    ComponentSpec {
+        kind: arcana_project::bevy_mesh::PARENT,
+        describe: arcana_project::bevy_mesh::PARENT_DESCRIBE,
+        validate: |data| arcana_project::bevy_mesh::parent_id(data).is_some(),
     },
     ComponentSpec {
         kind: arcana_project::bevy_mesh::KIND,

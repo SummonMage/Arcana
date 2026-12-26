@@ -1,0 +1,2 @@
+# Local development override until the Vulkan encoder is published and pinned.
+paths = ["../Direct3D-V3-rs", "../MAGE-Inference-rs"]

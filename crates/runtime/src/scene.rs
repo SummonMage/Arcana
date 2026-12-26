@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use bevy::log::warn;
 use bevy::math::{Quat, Vec3, Vec4};
-use bevy::prelude::{Component, Resource, World};
+use bevy::prelude::{ChildOf, Component, Resource, World};
 use bevy::transform::components::Transform;
 
 use arcana_project::{Entity, LoadedProject, Scene, SkyEnvironment};
@@ -58,6 +58,7 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
         bevy_sprite,
     };
     let mut stats = SceneSpawnStats::default();
+    let mut meshes = std::collections::HashMap::new();
 
     for entity_def in &scene.entities {
         let mut entity = world.spawn_empty();
@@ -66,11 +67,23 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
         for component in &entity_def.components {
             match component.kind.as_str() {
                 bevy_mesh::KIND if bevy_mesh::valid(&component.data) => {}
+                arcana_project::bevy_playback::KIND
+                    if arcana_project::bevy_playback::valid(&component.data) => {}
+                bevy_mesh::PARENT => {
+                    if let Some(parent) = bevy_mesh::parent_id(&component.data)
+                        .and_then(|id| meshes.get(id))
+                    {
+                        entity.insert(ChildOf(*parent));
+                    } else {
+                        stats.record_skip(bevy_mesh::PARENT);
+                    }
+                }
                 bevy_motion::KIND if bevy_motion::valid(&component.data) => {}
                 bevy_light::KIND if bevy_light::valid(&component.data) => {}
                 bevy_camera::KIND if bevy_camera::valid(&component.data) => {}
                 bevy_hud::KIND if bevy_hud::valid(&component.data) => {}
                 bevy_sprite::KIND if bevy_sprite::valid(&component.data) => {}
+                arcana_project::bevy_flat::KIND if arcana_project::bevy_flat::valid(&component.data) => {}
                 bevy_controls::KIND => {
                     if let Some(controls) =
                         crate::bevy_controls::BevyControls::from_data(&component.data)
@@ -179,11 +192,19 @@ pub fn spawn_scene(world: &mut World, scene: &Scene) -> SceneSpawnStats {
             }
         }
         crate::bevy_mesh::attach(&mut entity, entity_def);
+        if entity_def.components.iter().any(|c| c.kind == bevy_mesh::KIND) {
+            meshes.insert(entity_def.id.0.as_str(), entity.id());
+        }
         if entity.contains::<ControlledCube>() || entity.contains::<PlatformCollider>() {
             entity.remove::<crate::bevy_controls::BevyControls>();
         }
         crate::bevy_light::attach(&mut entity, entity_def);
         crate::bevy_motion::attach(&mut entity, entity_def);
+        if let Some(track) = crate::bevy_playback::track_for(entity_def) {
+            let target = track.target().and_then(|id| meshes.get(id)).copied();
+            let base = entity.get::<Transform>().copied().unwrap_or_default();
+            entity.insert(crate::bevy_playback::Playback::new(track, base, target));
+        }
     }
 
     stats

@@ -4,8 +4,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
+mod flat;
 mod inputs;
+mod movement;
 mod scenes;
+mod sprites;
+mod text_gizmos;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +20,7 @@ pub(super) struct Search {
 #[derive(Deserialize)]
 struct Reference {
     id: String,
+    prompt: String,
     category: String,
     expected: String,
     reference: String,
@@ -36,6 +41,16 @@ fn catalogue() -> &'static [Reference] {
 #[cfg(test)]
 pub(super) fn ids() -> impl Iterator<Item = &'static str> {
     catalogue().iter().map(|row| row.id.as_str())
+}
+
+/// Explicit local command. Ordinary messages still go to the selected agent.
+pub(super) fn local_request(request: &str) -> Result<&'static str, String> {
+    let query = request.strip_prefix("/example ").unwrap_or("").trim();
+    catalogue()
+        .iter()
+        .find(|row| query == row.id || query == row.prompt)
+        .map(|row| row.id.as_str())
+        .ok_or_else(|| "Use /example followed by an exact Bevy example ID or catalogue prompt.".into())
 }
 
 pub(super) fn lookup(search: Search) -> Result<Value, String> {
@@ -102,8 +117,8 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 ]));
             }
         }
-        "3d_shapes" | "2d_shapes" => {
-            let shapes = if id == "3d_shapes" {
+        "3d_shapes" => {
+            let shapes =
                 [
                     "cuboid",
                     "sphere",
@@ -114,26 +129,12 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                     "tetrahedron",
                     "frustum",
                     "ico_sphere",
-                ]
-            } else {
-                [
-                    "extruded_triangle",
-                    "extruded_hexagon",
-                    "extruded_rhombus",
-                    "extruded_capsule",
-                    "extruded_annulus",
-                    "extruded_sector",
-                    "rectangle_frame",
-                    "capsule_frame",
-                    "hexagon_frame",
-                ]
-            };
+                ];
             for (i, shape) in shapes.iter().enumerate() {
                 let x = (i % 3) as f32 - 1.;
                 let y = 1. - (i / 3) as f32;
-                let depth = if id == "3d_shapes" { 1.0 } else { 0.04 };
                 add(json!([
-                    {"kind":"Transform","data":{"translation":[x*1.5,y*1.5,0],"scale":[1,1,depth]}},
+                    {"kind":"Transform","data":{"translation":[x*1.5,y*1.5,0],"scale":[1,1,1.0]}},
                     {"kind":"BevyMesh","data":{"shape":shape,"color":[0.6+x*0.3,0.6+y*0.3,0.9]}}
                 ]));
             }
@@ -150,20 +151,15 @@ pub(super) fn starter(id: &str) -> Option<Value> {
             };
             add(json!([mesh,{"kind":"BevyMotion","data":data}]));
         }
-        "keyboard_input" => add(json!([mesh,{"kind":"BevyControls","data":{"bindings":[
+        "keyboard_input" => add(
+            json!([mesh,{"kind":"BevyHud","data":{"items":[{"text":"Arrows: move   Space: toggle visibility"}]}},
+            {"kind":"BevyControls","data":{"input":"keyboard","bindings":[
             {"key":"ArrowLeft","translate":[-2,0,0]},{"key":"ArrowRight","translate":[2,0,0]},
-            {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}])),
-        "sprite" | "move_sprite" | "sprite_scale" | "rotate_to_cursor" | "transparency_2d"
-        | "gradients" | "animated_ui" => {
+            {"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-4,-4,-4],"max":[4,4,4]}}}]),
+        ),
+        "gradients" | "animated_ui" => {
             let mut data = json!({"size":[112,64],"color":[0.2,0.8,1,1]});
             match id {
-                "move_sprite" => {
-                    data["velocity"] = json!([170, 110]);
-                    data["bounce"] = json!(true);
-                }
-                "sprite_scale" => data["pulse"] = json!({"amplitude":0.5,"hz":0.7}),
-                "rotate_to_cursor" => data["cursor"] = json!("rotate"),
-                "transparency_2d" => data["color"][3] = json!(0.45),
                 "gradients" => data["gradient"] = json!([1, 0.2, 0.5, 1]),
                 "animated_ui" => data["spin"] = json!(45),
                 _ => {}
@@ -223,7 +219,14 @@ pub(super) fn starter(id: &str) -> Option<Value> {
                 "background":[0.12,0.18,0.35,0.65],"radius":12,"padding":16}]}}]),
             );
         }
-        _ => return inputs::starter(id).or_else(|| scenes::starter(id)),
+        _ => {
+            return inputs::starter(id)
+                .or_else(|| movement::starter(id))
+                .or_else(|| sprites::starter(id))
+                .or_else(|| text_gizmos::starter(id))
+                .or_else(|| scenes::starter(id))
+                .or_else(|| flat::starter(id))
+        }
     }
     Some(Value::Array(operations))
 }
@@ -236,10 +239,16 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
     use bevy::prelude::*;
     let mut app = App::new();
     app.init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<ColorMaterial>>()
+        .add_plugins(arcana_runtime::bevy_flat::plugin)
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<Image>>()
         .init_resource::<Assets<GizmoAsset>>()
         .init_resource::<Time>()
+        .init_resource::<Time<Real>>()
+        .init_resource::<Time<Virtual>>()
+        .init_resource::<Time<Fixed>>()
+        .add_plugins(arcana_runtime::bevy_playback::plugin)
         .init_resource::<ButtonInput<KeyCode>>()
         .add_plugins(bevy_gizmo::BevyGizmoPlugin)
         .add_systems(PreUpdate, bevy_mesh::materialize)
@@ -264,10 +273,32 @@ pub(super) fn verify_player_scene(id: &str, scene: &arcana_project::Scene) {
             .count()
     };
     let root = bevy_sprite::spawn(&mut app.world_mut().commands(), camera, scene);
-    assert_eq!(root.is_some(), count("BevySprite") > 0, "{id}");
+    let drawing = arcana_runtime::bevy_flat::spawn(&mut app.world_mut().commands(), camera, scene);
+    assert_eq!(drawing.is_some(), count("BevyMesh2d") > 0, "{id}");
+    // Cursor grids are materialized on the player's window, not the UI canvas.
+    let cursors = scene
+        .entities
+        .iter()
+        .flat_map(|entity| &entity.components)
+        .filter(|component| component.kind == arcana_project::bevy_sprite::KIND)
+        .map(|component| arcana_project::bevy_sprite::parse(&component.data).unwrap())
+        .filter(|sprite| sprite.cursor_grid.is_some())
+        .count();
+    assert_eq!(cursors, usize::from(id == "custom_cursor_image"), "{id}");
+    assert_eq!(root.is_some(), count("BevySprite") > cursors, "{id}");
     for _ in 0..2 {
         app.update();
         let world = app.world_mut();
+        assert_eq!(
+            world.query::<&arcana_runtime::bevy_playback::Playback>().iter(world).count(),
+            count("BevyPlayback"),
+            "{id}"
+        );
+        assert_eq!(
+            world.query::<(&Mesh2d, &MeshMaterial2d<ColorMaterial>)>().iter(world).count(),
+            count("BevyMesh2d"),
+            "{id}"
+        );
         assert_eq!(
             world
                 .query::<(&Mesh3d, &MeshMaterial3d<StandardMaterial>)>()

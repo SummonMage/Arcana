@@ -22,7 +22,8 @@ pub(super) fn sync(
     keys: Res<ButtonInput<KeyCode>>,
     mut blocked: ResMut<ControlsBlocked>,
     cameras: Query<Entity, With<SceneCameraEntity>>,
-    roots: Query<Entity, Or<(With<Drawing>, With<bevy_sprite::SpriteRoot>)>>,
+    roots: Query<Entity, Or<(With<Drawing>, With<bevy_sprite::SpriteRoot>,
+        With<arcana_runtime::bevy_flat::FlatCamera>)>>,
     subjects: Query<(Entity, &LiveSubject), With<super::bevy_mesh::AuthoredMesh>>,
     mut shown: Local<Option<(Entity, u64)>>,
 ) {
@@ -32,12 +33,20 @@ pub(super) fn sync(
         || settings.is_open()
         || menu.active()
         || editor.pending.is_some()
-        || keys.any_pressed([
-            KeyCode::ControlLeft,
-            KeyCode::ControlRight,
-            KeyCode::SuperLeft,
-            KeyCode::SuperRight,
-        ]);
+        || keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
+        || (keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+            && !(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+                && keys.just_pressed(KeyCode::KeyA)
+                && session.scene().is_some_and(|scene| {
+                    scene
+                        .entities
+                        .iter()
+                        .flat_map(|e| &e.components)
+                        .any(|component| {
+                            component.kind == "BevyControls"
+                                && component.data["input"] == "modifiers"
+                        })
+                })));
     let key = cameras
         .single()
         .ok()
@@ -53,6 +62,7 @@ pub(super) fn sync(
     let Some((camera, _)) = key else { return };
     let Some(scene) = session.scene() else { return };
     bevy_sprite::spawn(&mut commands, camera, scene);
+    arcana_runtime::bevy_flat::spawn(&mut commands, camera, scene);
     let meshes: std::collections::HashMap<_, _> = subjects
         .iter()
         .map(|(id, subject)| (&subject.0, id))

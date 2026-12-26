@@ -44,6 +44,12 @@ pub enum Style {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
+    Text {
+        text: String,
+        size: f32,
+        #[serde(default)]
+        anchor: [f32; 2],
+    },
     Line {
         start: Point,
         end: Point,
@@ -133,6 +139,13 @@ impl Shape {
     fn valid(&self) -> bool {
         use Shape::*;
         match self {
+            Text { text, size, anchor } => {
+                !text.trim().is_empty()
+                    && text.len() <= 512
+                    && text.bytes().all(|b| matches!(b, b'\n' | b'\t' | 32..=126))
+                    && (0.001..=1000.).contains(size)
+                    && anchor.iter().all(|x| (-0.5..=0.5).contains(x))
+            }
             Line {
                 start,
                 end,

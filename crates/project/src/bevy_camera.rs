@@ -4,7 +4,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyCamera";
-pub const DESCRIBE: &str = r#"BevyCamera: one per scene, on any entity; overrides the existing camera, not its pose. Nonempty settings, e.g. {"fov_degrees":60,"exposure_ev100":9.7,"tonemapping":"agx","bloom_intensity":0.15,"fxaa":true,"msaa_samples":1,"chromatic_aberration":0.02,"focus_distance":4,"aperture_f_stops":1.4,"sharpen_strength":0.6,"vignette_intensity":0.5}. Vertical perspective FOV 10..150 degrees; EV100 0..18 (higher is darker). Tonemapping: linear, reinhard, reinhard_luminance, aces_fitted, agx, tony_mc_mapface, blender_filmic, khronos_pbr_neutral. Bloom, chromatic aberration, sharpening and vignette 0..1 (0 disables). FXAA boolean; true disables MSAA. msaa_samples 1 (off) or 4 (disables FXAA). Perspective depth of field: focus_distance 0 (off) or 0.001..100000 metres; optional aperture_f_stops 0.1..128 only with positive focus_distance (lower blurs more). Omitted effects keep camera defaults."#;
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Rig {
+    LookAtOrigin,
+    Orbit,
+    ProjectionZoom,
+}
+
+pub const DESCRIBE: &str = r#"BevyCamera: one per scene, on any entity; overrides the existing camera. Optional rig: look_at_origin (uses this entity's nonzero Transform translation as the eye), orbit, or projection_zoom (space switches projection; omit fov_degrees). Without a rig, preserves the player camera pose. Nonempty settings, e.g. {"fov_degrees":60,"exposure_ev100":9.7,"tonemapping":"agx","bloom_intensity":0.15,"fxaa":true,"msaa_samples":1,"chromatic_aberration":0.02,"focus_distance":4,"aperture_f_stops":1.4,"sharpen_strength":0.6,"vignette_intensity":0.5}. Vertical perspective FOV 10..150 degrees; EV100 0..18 (higher is darker). Tonemapping: linear, reinhard, reinhard_luminance, aces_fitted, agx, tony_mc_mapface, blender_filmic, khronos_pbr_neutral. Bloom, chromatic aberration, sharpening and vignette 0..1 (0 disables). FXAA boolean; true disables MSAA. msaa_samples 1 (off) or 4 (disables FXAA). Perspective depth of field: focus_distance 0 (off) or 0.001..100000 metres; optional aperture_f_stops 0.1..128 only with positive focus_distance (lower blurs more). Omitted effects keep camera defaults."#;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +30,7 @@ pub enum Tone {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    pub rig: Option<Rig>,
     pub fov_degrees: Option<f64>,
     pub exposure_ev100: Option<f64>,
     pub tonemapping: Option<Tone>,
@@ -47,6 +56,9 @@ impl Settings {
             return None;
         }
         let settings = Self::deserialize(data).ok()?;
+        if settings.rig == Some(Rig::ProjectionZoom) && settings.fov_degrees.is_some() {
+            return None;
+        }
         // Check the original precision before narrowing to Bevy's f32 values.
         (settings
             .fov_degrees
@@ -78,6 +90,15 @@ impl Settings {
 
 pub fn valid(data: &Value) -> bool {
     Settings::from_data(data).is_some()
+}
+
+/// A fixed camera needs a finite, normalizable vector from the origin.
+pub fn eye(entity: &crate::Entity) -> Option<[f32; 3]> {
+    let transform = &entity.components.iter().find(|c| c.kind == "Transform")?.data;
+    let xyz = transform.get("translation").unwrap_or(transform);
+    let eye = <[f32; 3]>::deserialize(xyz).ok()?;
+    let norm = eye.iter().map(|x| x * x).sum::<f32>();
+    (norm.is_finite() && norm > 0.).then_some(eye)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 pub const KIND: &str = "BevyControls";
 pub const DESCRIBE: &str = r#"BevyControls: {"bindings":[{"key":"KeyW","translate":[0,0,-3]},{"key":"MouseLeft","chord":["ShiftLeft"],"trigger":"pressed","rotate":[0,90,0]},{"key":"KeyE","scale":1},{"key":"Space","toggle_visibility":true}],"translation_bounds":{"min":[-5,-5,-5],"max":[5,5,5]},"scale_bounds":[0.1,10]}
+Optional input monitor (shown on BevyHud): keyboard, keyboard_events, modifiers, characters, mouse, mouse_events, mouse_grab (Space locks, Escape releases), touch, touch_events, gamepad, gamepad_events, gamepad_rumble (face buttons request vibration). With input, bindings may be omitted.
 Use 1..32 bindings. Physical inputs: KeyA..KeyZ, Digit0..Digit9, ArrowUp/Down/Left/Right, Space, Enter, ShiftLeft/Right, ControlLeft/Right, Minus, Equal, MouseLeft/Right/Middle/Back/Forward. Optional chord: 1..3 additional inputs that must all be down. Combine actions for the same key, chord and trigger. Matching bindings add together.
 trigger held (default): translate [x,y,z] in world units/s (±10000), rotate [x,y,z] in local degrees/s (±3600), scale in doublings/s (±8; -1 halves in a second). trigger pressed or released: apply those amounts once per key press or release instead of per second. toggle_visibility:true fires once on press (on release for released). Optional translation_bounds default to ±1000000 per axis; optional scale_bounds default to [0.001,1000] per axis. Bounds must be within these limits. Only visibility-only bindings can coexist with BevyMotion."#;
 
@@ -66,9 +67,28 @@ impl Default for TranslationBounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    Keyboard,
+    KeyboardEvents,
+    Modifiers,
+    Characters,
+    Mouse,
+    MouseEvents,
+    MouseGrab,
+    Touch,
+    TouchEvents,
+    Gamepad,
+    GamepadEvents,
+    GamepadRumble,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Controls {
+    pub input: Option<Input>,
+    #[serde(default)]
     pub bindings: Vec<Binding>,
     pub translation_bounds: Option<TranslationBounds>,
     pub scale_bounds: Option<[f32; 2]>,
@@ -111,8 +131,16 @@ impl Controls {
     pub fn from_data(data: &Value) -> Option<Self> {
         // Limit allocation and rule out serde's positional structs, tagged
         // unit variants and explicit nulls in the authoring format.
-        let bindings = data.get("bindings")?.as_array()?;
-        if !(1..=32).contains(&bindings.len())
+        if data.get("input").is_some_and(|value| !value.is_string()) {
+            return None;
+        }
+        let bindings = match data.get("bindings") {
+            Some(value) => value.as_array()?.as_slice(),
+            None if data.get("input").is_some() => &[],
+            None => return None,
+        };
+        if bindings.len() > 32
+            || (bindings.is_empty() && data.get("bindings").is_some())
             || bindings.iter().any(|b| {
                 !b["key"].is_string()
                     || b.get("trigger").is_some_and(|v| !v.is_string())

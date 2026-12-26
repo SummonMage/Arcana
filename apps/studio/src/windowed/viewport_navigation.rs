@@ -7,6 +7,9 @@ use bevy::prelude::*;
 
 use super::{live, preferences::NavigationPreset};
 
+#[cfg(test)]
+mod examples;
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Modifiers {
     shift: bool,

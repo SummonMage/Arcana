@@ -4,7 +4,19 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub const KIND: &str = "BevyMesh";
-pub const DESCRIBE: &str = r#"BevyMesh: required shape cuboid|sphere|ico_sphere|plane|cylinder|cone|frustum|capsule|torus|tetrahedron|extruded_triangle|extruded_rhombus|extruded_pentagon|extruded_hexagon|extruded_capsule|extruded_annulus|extruded_sector|extruded_segment|rectangle_frame|capsule_frame|hexagon_frame. Centered unit bounds (plane is XZ; extrusions and frames extend along Z); size with Transform.scale. Optional color, emissive and specular_tint are sRGB [r,g,b] in 0..1; metallic, roughness, reflectance, clearcoat, clearcoat_roughness, alpha 0..1; alpha_mode auto|opaque|blend|mask|premultiplied|alpha_to_coverage|add|multiply (auto blends when alpha < 1); alpha_cutoff 0..1 (mask only, default 0.5); emissive_strength 0..1000; unlit and double_sided booleans. Example: {"shape":"extruded_hexagon","color":[0.8,0.2,0.1],"metallic":0.9,"roughness":0.2,"clearcoat":1}"#;
+pub const PARENT: &str = "BevyMeshParent";
+pub const PARENT_DESCRIBE: &str = r#"BevyMeshParent: {"id":"base"} uses an earlier BevyMesh entity as parent. Child Transform is local to that mesh."#;
+
+pub fn parent_id(data: &Value) -> Option<&str> {
+    let object = data.as_object()?;
+    let id = object.get("id")?.as_str()?;
+    (object.len() == 1 && !id.trim().is_empty()).then_some(id)
+}
+
+pub fn parent(entity: &crate::Entity) -> Option<&str> {
+    entity.components.iter().find(|c| c.kind == PARENT).and_then(|c| parent_id(&c.data))
+}
+pub const DESCRIBE: &str = r#"BevyMesh: required shape cuboid|sphere|ico_sphere|plane|circle|cylinder|cone|frustum|capsule|torus|tetrahedron|extruded_triangle|extruded_rhombus|extruded_pentagon|extruded_hexagon|extruded_capsule|extruded_annulus|extruded_sector|extruded_segment|rectangle_frame|capsule_frame|hexagon_frame. Centered unit bounds (plane is XZ; circle is XY; extrusions and frames extend along Z); size with Transform.scale. Optional color, emissive and specular_tint are sRGB [r,g,b] in 0..1; metallic, roughness, reflectance, clearcoat, clearcoat_roughness, alpha 0..1; alpha_mode auto|opaque|blend|mask|premultiplied|alpha_to_coverage|add|multiply (auto blends when alpha < 1); alpha_cutoff 0..1 (mask only, default 0.5); emissive_strength 0..1000; unlit and double_sided booleans. Example: {"shape":"extruded_hexagon","color":[0.8,0.2,0.1],"metallic":0.9,"roughness":0.2,"clearcoat":1}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +26,7 @@ pub enum Shape {
     IcoSphere,
     Plane,
     Cylinder,
+    Circle,
     Cone,
     #[serde(alias = "conical_frustum")]
     Frustum,

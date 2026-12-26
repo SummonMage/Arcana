@@ -69,6 +69,9 @@ fn draw(spec: &GizmoSpec) -> GizmoAsset {
     // Grid, rect, circle and ellipse are XY by default. The arc is already XZ.
     let flat = Isometry3d::from_rotation(Quat::from_rotation_x(FRAC_PI_2));
     match &spec.shape {
+        Shape::Text { text, size, anchor } => {
+            g.text(origin, text, *size, Vec2::from_array(*anchor), c);
+        }
         Shape::Line {
             start,
             end,
@@ -166,6 +169,27 @@ mod tests {
             style: Style::Dashed,
             speed: -1.,
         })
+    }
+
+    #[test]
+    fn stroke_text_respects_anchors_and_rejects_unrenderable_labels() {
+        let label = |anchor: f32| {
+            let spec = example(Shape::Text {
+                text: "Hello".into(),
+                size: 1.,
+                anchor: [anchor, 0.],
+            });
+            draw(&spec.0).buffer().strip_positions.clone()
+        };
+        let left = label(-0.5);
+        let right = label(0.5);
+        assert!(left.len() > 20);
+        assert_eq!(left.len(), right.len());
+        assert!(left[0].x > right[0].x + 1.);
+        for bad in [" ", "a\0b", "☀"] {
+            let value = serde_json::json!({"kind":"text","text":bad,"size":1.0});
+            assert!(arcana_project::bevy_gizmo::parse(&value).is_none());
+        }
     }
 
     #[test]

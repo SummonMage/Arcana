@@ -345,8 +345,10 @@ pub(super) fn run(session: StudioSession) -> ExitCode {
         .add_plugins((
             arcana_runtime::bevy_gizmo::BevyGizmoPlugin,
             arcana_runtime::bevy_sprite::plugin,
+            arcana_runtime::bevy_flat::plugin,
+            arcana_runtime::bevy_controls::plugin,
+            arcana_runtime::bevy_playback::plugin,
         ))
-        .init_resource::<arcana_runtime::bevy_controls::ControlsBlocked>()
         .add_systems(
             Update,
             (bevy_effects::sync, arcana_runtime::bevy_controls::update)

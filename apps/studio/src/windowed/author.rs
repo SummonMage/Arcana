@@ -22,6 +22,7 @@ mod model_seed;
 pub(super) struct Job {
     events: Mutex<Receiver<Event>>,
     cancelled: Arc<AtomicBool>,
+    local_starter: bool,
 }
 
 impl Drop for Job {
@@ -537,6 +538,23 @@ pub(super) fn start(editor: &Editor, session: &StudioSession) -> Result<Job, Str
     if request.is_empty() {
         return Err("Write a message first.".into());
     }
+    if request == "/example" || request.starts_with("/example ") {
+        if !editor.scene_chat.references.is_empty() {
+            return Err("Local example starters do not use image attachments.".into());
+        }
+        let id = bevy_examples::local_request(request)?;
+        let operations = bevy_examples::starter(id)
+            .ok_or_else(|| format!("No editable Studio starter for {id} yet."))?;
+        let batch = serde_json::json!({"version":1, "operations":operations});
+        let reply = format!("Local Bevy starter: {id} (partial).\n{FENCE}\n{batch}\n```");
+        let (send, receive) = mpsc::channel();
+        send.send(Event::TurnDone(Ok((reply, model_review::Review::default())))).expect("receiver is live");
+        return Ok(Job {
+            events: Mutex::new(receive),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            local_starter: true,
+        });
+    }
     let bin = super::settings::mage_bin()?;
     let context = scene_tools::context(scene, session, editor.selected.as_ref())?;
     let snapshot = Snapshot {
@@ -570,6 +588,7 @@ pub(super) fn start(editor: &Editor, session: &StudioSession) -> Result<Job, Str
     Ok(Job {
         events: Mutex::new(receive),
         cancelled,
+        local_starter: false,
     })
 }
 
@@ -1330,13 +1349,16 @@ fn live_visual_edit(review: &Pending, session: &StudioSession) -> bool {
         matches!(
             kind,
             bevy_mesh::KIND
+                | bevy_mesh::PARENT
                 | bevy_light::KIND
                 | bevy_motion::KIND
                 | bevy_camera::KIND
                 | bevy_hud::KIND
                 | arcana_project::bevy_controls::KIND
+                | arcana_project::bevy_playback::KIND
                 | arcana_project::bevy_gizmo::KIND
                 | arcana_project::bevy_sprite::KIND
+                | arcana_project::bevy_flat::KIND
         )
     };
     let visual = |entity: &arcana_project::Entity| {
@@ -1377,6 +1399,7 @@ pub(super) fn poll(
     let Some(job) = &editor.author_job else {
         return;
     };
+    let local_starter = job.local_starter;
     let (delta, tools, screenshots, draft, result) = {
         let job = job.events.lock().expect("author receiver lock");
         let mut delta = String::new();
@@ -1493,6 +1516,7 @@ pub(super) fn poll(
             let error = match review {
                 Ok(review)
                     if active
+                        && !local_starter
                         && !review.proposal.requires_explicit_approval()
                         && (live.is_walking()
                             || (!editor.modeling.open && live_visual_edit(&review, &session))) =>
@@ -1550,6 +1574,118 @@ mod tests {
     }
 
     #[test]
+    fn example_starters_submit_catalogue_through_chat() {
+        use super::super::{
+            Action, DockLayout, chat, game_capture, keyboard, live, panel_actions, preferences,
+            project_lifecycle, settings, update_readouts,
+        };
+        use bevy::window::{Ime, PrimaryWindow};
+
+        fn build(mut commands: Commands, style: Res<chat::Style>) {
+            commands.spawn(Node::default()).with_children(|root| {
+                chat::build(root, &style, false);
+            });
+        }
+
+        // Press the action on the actual panel, not a stand-in entity or a
+        // direct execute() call. Missing/duplicated controls must fail.
+        fn press(app: &mut App, action: Action) {
+            let target = std::mem::discriminant(&action);
+            let world = app.world_mut();
+            let mut buttons = world.query::<(&Action, &mut Interaction)>();
+            let mut count = 0;
+            for (binding, mut interaction) in buttons.iter_mut(world) {
+                if std::mem::discriminant(binding) == target {
+                    *interaction = Interaction::Pressed;
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 1);
+            app.update();
+            for (binding, mut interaction) in buttons.iter_mut(app.world_mut()) {
+                if std::mem::discriminant(binding) == target {
+                    *interaction = Interaction::None;
+                }
+            }
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Editor>()
+            .init_resource::<live::LiveWalk>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Font>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<DockLayout>()
+            .init_resource::<preferences::InteractionPreferences>()
+            .init_resource::<settings::SettingsView>()
+            .init_resource::<project_lifecycle::FileMenu>()
+            .add_message::<project_lifecycle::Command>()
+            .add_message::<KeyboardInput>()
+            .add_message::<Ime>()
+            .add_message::<game_capture::Request>()
+            .add_systems(Startup, (chat::load_style, build).chain())
+            .add_systems(Update, (
+                keyboard, panel_actions(), poll, chat::refresh, chat::sync_visibility,
+                update_readouts,
+            ).chain());
+        let mut session = StudioSession::new();
+        session.set_scene("Chat examples").unwrap();
+        app.insert_resource(session);
+        let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        app.update();
+        let review = app.world_mut().query_filtered::<Entity, With<chat::Review>>()
+            .single(app.world()).unwrap();
+        let mut applied = 0;
+        let mut unsupported = 0;
+        for line in include_str!("../../../../checks/bevy-examples/queue.jsonl").lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let id = row["id"].as_str().unwrap();
+            let prompt = format!("/example {}", row["prompt"].as_str().unwrap());
+            assert_eq!(bevy_examples::local_request(&prompt).unwrap(), id);
+            let mut editor = Editor::default();
+            editor.scene_chat.chat_epoch = applied + unsupported + 1;
+            app.insert_resource(editor);
+            app.update();
+            press(&mut app, Action::OpenChat);
+            assert!(app.world().resource::<Editor>().scene_chat.chat_focus);
+            app.world_mut().write_message(Ime::Commit { window, value: prompt.clone() });
+            app.update();
+            assert_eq!(app.world().resource::<Editor>().scene_chat.command.text(), prompt);
+            press(&mut app, Action::Author);
+            let editor = app.world().resource::<Editor>();
+            assert!(editor.author_job.is_none(), "{id}");
+            if bevy_examples::starter(id).is_none() {
+                assert!(editor.status.contains("No editable Studio starter"), "{id}");
+                assert_eq!(app.world().get::<Node>(review).unwrap().display, Display::None);
+                assert!(app.world().resource::<StudioSession>().scene().unwrap().entities.is_empty());
+                eprintln!("example-chat unsupported {id}");
+                unsupported += 1;
+                continue;
+            }
+            let turns = editor.scene_chat.chat_history.turns();
+            assert_eq!(turns.len(), 1, "{id}: {}", editor.status);
+            assert_eq!(turns[0].prompt, prompt);
+            let reply = turns[0].reply.clone();
+            assert!(editor.pending.is_some(), "{id}: {reply:?} {}", editor.status);
+            assert_eq!(app.world().get::<Node>(review).unwrap().display, Display::Flex);
+            assert!(app.world().resource::<StudioSession>().scene().unwrap().entities.is_empty());
+            press(&mut app, Action::Apply);
+            assert_eq!(app.world().get::<Node>(review).unwrap().display, Display::None);
+            let scene = app.world().resource::<StudioSession>().scene().unwrap();
+            assert!(!scene.entities.is_empty(), "{id}: {reply:?}");
+            bevy_examples::verify_player_scene(id, scene);
+            app.world_mut().resource_mut::<StudioSession>().undo().unwrap();
+            assert!(app.world().resource::<StudioSession>().scene().unwrap().entities.is_empty(), "{id}");
+            eprintln!("example-chat applied {id}");
+            applied += 1;
+        }
+        assert_eq!(applied + unsupported, 460);
+        assert!(applied >= 72);
+        eprintln!("Studio chat: {applied} applied and undone, {unsupported} unsupported");
+    }
+
+    #[test]
     fn example_starters_apply_and_undo_through_native_chat() {
         let mut session = StudioSession::new();
         session.set_scene("Examples").unwrap();
@@ -1570,7 +1706,7 @@ mod tests {
             assert!(session.scene().unwrap().entities.is_empty(), "{id}");
             count += 1;
         }
-        assert!(count >= 60, "only {count} executable examples");
+        assert!(count >= 72, "only {count} executable examples");
         eprintln!("Applied and undid {count} native example starters");
     }
 

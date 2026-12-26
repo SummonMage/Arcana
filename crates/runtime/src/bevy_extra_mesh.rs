@@ -25,6 +25,7 @@ pub fn primitive(shape: Shape) -> Mesh {
         Shape::IcoSphere => fit_solid(Sphere::new(0.5)),
         Shape::Plane => Plane3d::default().mesh().size(1.0, 1.0).build(),
         Shape::Cylinder => Cylinder::default().into(),
+        Shape::Circle => Circle::new(0.5).into(),
         Shape::Cone => Cone::default().into(),
         Shape::Frustum => ConicalFrustum {
             height: 1.0,

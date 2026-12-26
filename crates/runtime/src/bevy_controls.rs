@@ -1,5 +1,5 @@
 //! Insert [`BevyControls::from_data`] on the same mesh as its authored
-//! `Transform`. Add [`update`] once to `Update` in both player and Studio.
+//! `Transform`. Add [`plugin`] and schedule [`update`] after scene sync.
 //! Studio should set [`ControlsBlocked`] before `update` every frame while
 //! editing text, handling shortcuts, or outside play mode. Keep the system
 //! running even then so keys held across the transition stay suppressed.
@@ -8,6 +8,17 @@ use arcana_project::bevy_controls::{self, Controls, Key, Trigger, SCALE_LIMITS};
 use bevy::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
+
+mod monitor;
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<ControlsBlocked>().add_systems(
+        PostUpdate,
+        monitor::observe
+            .before(bevy::gilrs::RumbleSystems)
+            .before(bevy::ui::UiSystems::Prepare),
+    );
+}
 
 #[derive(Resource, Default)]
 pub struct ControlsBlocked(pub bool);

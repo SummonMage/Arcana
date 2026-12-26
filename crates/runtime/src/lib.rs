@@ -31,11 +31,13 @@
 pub mod bevy_camera;
 pub mod bevy_controls;
 pub mod bevy_extra_mesh;
+pub mod bevy_flat;
 pub mod bevy_gizmo;
 pub mod bevy_hud;
 pub mod bevy_light;
 pub mod bevy_mesh;
 pub mod bevy_motion;
+pub mod bevy_playback;
 pub mod bevy_sprite;
 pub mod components;
 #[cfg(feature = "sky")]

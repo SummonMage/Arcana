@@ -1,4 +1,4 @@
-//! Scene lens settings for an existing camera. Navigation owns its pose and projection type.
+//! Scene lens settings and opt-in player controls for an existing camera.
 
 use arcana_project::{
     bevy_camera::{Settings, Tone, KIND},
@@ -23,8 +23,11 @@ use bevy::{
 /// Both the free camera and the walking/follow cameras are `Camera3d` entities.
 /// Apply settings before Bevy updates the camera matrices, without spawning a camera.
 pub fn install_player(app: &mut App) {
+    app.add_systems(PostUpdate, rigs::drive.before(TransformSystems::Propagate).before(sync_player));
     app.add_systems(PostUpdate, sync_player.before(CameraUpdateSystems));
 }
+
+mod rigs;
 
 fn sync_player(project: Res<LoadedProject>, camera: CameraSync<Camera3d>) {
     camera.sync(Some(&project.scene), project.is_changed());
@@ -309,6 +312,84 @@ mod tests {
             .unwrap(),
             ..default()
         }
+    }
+
+    #[test]
+    fn fixed_camera_requires_an_eye_and_follows_edits() {
+        let mut loaded = project(json!({"rig":"look_at_origin"}));
+        assert!(!arcana_project::validate_scene(&loaded.scene).is_valid());
+        loaded.scene.entities[0].components.push(arcana_project::Component {
+            kind: "Transform".into(),
+            data: json!([0., 0., 0.]),
+        });
+        assert!(!arcana_project::validate_scene(&loaded.scene).is_valid());
+        let mut app = App::new();
+        install_player(&mut app);
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        for eye in [Vec3::new(-2.5, 4.5, 9.), Vec3::new(5., 10., 10.)] {
+            loaded.scene.entities[0].components[1].data = json!({"translation":eye.to_array()});
+            assert!(arcana_project::validate_scene(&loaded.scene).is_valid());
+            app.insert_resource(loaded.clone());
+            app.update();
+            let pose = app.world().get::<Transform>(camera).unwrap();
+            assert_eq!(pose.translation, eye);
+            assert!(pose.forward().as_vec3().abs_diff_eq(-eye.normalize(), 1e-5));
+        }
+    }
+
+    #[test]
+    fn camera_orbit() {
+        use bevy::input::mouse::AccumulatedMouseMotion;
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin);
+        app.insert_resource(project(json!({"rig":"orbit"})));
+        install_player(&mut app);
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        app.update();
+        let start = app.world().get::<GlobalTransform>(camera).unwrap().compute_transform();
+        let look = Transform::from_xyz(5., 5., 5.).looking_at(Vec3::ZERO, Vec3::Y);
+        assert!(start.translation.abs_diff_eq(*look.back() * 20., 1e-4));
+        app.insert_resource(AccumulatedMouseMotion { delta: Vec2::new(50., -30.) });
+        app.update();
+        let (yaw, pitch, roll) = look.rotation.to_euler(EulerRot::YXZ);
+        let rotated = Quat::from_euler(EulerRot::YXZ, yaw + 0.2, pitch - 0.09, roll);
+        let expected = rotated * Vec3::Z * 20.;
+        let position = |app: &App| app.world().get::<GlobalTransform>(camera).unwrap().translation();
+        assert!(position(&app).abs_diff_eq(expected, 1e-4));
+        app.insert_resource(AccumulatedMouseMotion::default());
+        app.world_mut().entity_mut(camera).insert(Transform::IDENTITY);
+        app.update();
+        assert!(position(&app).abs_diff_eq(expected, 1e-4));
+    }
+
+    #[test]
+    fn projection_zoom() {
+        use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollPixelsPerLine};
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin);
+        app.insert_resource(project(json!({"rig":"projection_zoom"})));
+        app.init_resource::<MouseScrollPixelsPerLine>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        install_player(&mut app);
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        let scroll = |app: &mut App, lines| {
+            app.insert_resource(AccumulatedMouseScroll {
+                delta: Vec2::new(0., lines),
+                ..default()
+            });
+            app.update();
+            app.world().get::<Projection>(camera).unwrap().clone()
+        };
+        assert!(matches!(scroll(&mut app, 1.), Projection::Orthographic(o) if (o.scale - 0.8).abs() < 1e-6));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+        assert!(matches!(scroll(&mut app, -2.), Projection::Perspective(p)
+            if (p.fov - std::f32::consts::PI / 5. - 0.1).abs() < 1e-6));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert!(matches!(scroll(&mut app, -100.), Projection::Perspective(p)
+            if (p.fov - (std::f32::consts::PI - 0.2)).abs() < 1e-6));
+        let pose = app.world().get::<GlobalTransform>(camera).unwrap();
+        assert!(pose.translation().abs_diff_eq(Vec3::splat(5.), 1e-6));
+        assert!(pose.forward().abs_diff_eq(-Vec3::ONE.normalize(), 1e-6));
     }
 
     #[test]
