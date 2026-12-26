@@ -28,7 +28,7 @@ creations and updates; pose locks and revision checks still apply. Camera and HU
 are scene-wide, with one of each per scene. Lights are capped at eight.
 
 Chat can look up all 460 source references with `bevy_examples`. Use an exact ID to
-retrieve starter operations: 93 build scenes from the existing components and 367 use
+retrieve starter operations: 91 build scenes from the existing components and 369 use
 the in-process examples below. The tool never runs arbitrary Rust code.
 The starter scenes represent selected behaviors, not verified reproductions. For
 example, `many_lights` and `many_materials` animate bounded grids in a separate view,
@@ -49,7 +49,9 @@ procedural fallbacks unless their project-relative assets are configured.
 **A successful starter is not a feature-parity verdict.** The following distinctions
 matter when reviewing the results:
 
-- Remote demos use the Bevy Remote Protocol in a local scratch world, without HTTP.
+- Remote demos use the Bevy Remote Protocol in a local scratch world. On native
+  platforms `client` uses HTTP over a private loopback pair. The listener is
+  dropped before the first request; other demos use the in-memory mailbox.
   The clipboard lab uses the system clipboard on copy, cut and paste, falling back
   to local text when unavailable. System stepping uses Bevy's debug stepping support.
   Live system replacement is not binary hotpatching.

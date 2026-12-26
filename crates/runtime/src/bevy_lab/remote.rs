@@ -1,7 +1,9 @@
-//! In-memory BRP examples. No HTTP listener or access to the host world.
+//! Isolated BRP examples. The native client uses a private loopback HTTP pair.
 pub(super) mod button;
 mod integration;
 pub(super) mod live;
+#[cfg(not(target_arch = "wasm32"))]
+mod loopback;
 use std::time::Duration;
 
 use bevy::{
@@ -69,8 +71,10 @@ fn click(world: &mut World, entity: Entity) {
     world.flush();
 }
 
-// A one-shot transport for the scratch app's BRP mailbox. No HTTP plugin or
-// listener is installed, and the host World is never passed to this module.
+#[derive(Resource)]
+struct Client;
+
+// Dispatch only to the scratch app's BRP mailbox, never to the host.
 fn brp(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
     let bytes = serde_json::to_vec(&BrpRequest {
         method: method.to_owned(),
@@ -78,6 +82,17 @@ fn brp(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
         params: Some(params),
     })
     .ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let pair = if app.world().contains_resource::<Client>() {
+        Some(loopback::Pair::connect().ok()?)
+    } else {
+        None
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = match &pair {
+        Some(pair) => pair.post(&bytes).ok()?,
+        None => bytes,
+    };
     let req: BrpRequest = serde_json::from_slice(&bytes).ok()?;
     let (sender, receiver) = async_channel::bounded(1);
     app.world()
@@ -91,6 +106,11 @@ fn brp(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
     app.update();
     let response = BrpResponse::new(req.id, receiver.try_recv().ok()?);
     let bytes = serde_json::to_vec(&response).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = match &pair {
+        Some(pair) => pair.reply(&bytes).ok()?,
+        None => bytes,
+    };
     let mut response: Value = serde_json::from_slice(&bytes).ok()?;
     if response["jsonrpc"] != "2.0" || response["id"] != id {
         return None;
@@ -183,17 +203,22 @@ fn hierarchy(app: &mut App, inspector: bool) -> Option<String> {
     let all = query(app, 2, json!({}))?;
     let transforms = json!({"with": [Transform::type_path()]});
     if !inspector {
-        let transforms = query(app, 3, transforms)?.len();
+        let transforms = query(app, 3, transforms)?;
         let roots = query(app, 4, json!({"without": [ChildOf::type_path()]}))?.len();
+        let before = translation(transforms.iter().find(|row| row.entity == root)?)?;
+        edit(app, 5, root)?;
+        let updated = query(app, 6, json!({"with": [Transform::type_path()]}))?;
+        let after = translation(updated.iter().find(|row| row.entity == root)?)?;
         brp(
             app,
-            5,
+            7,
             BRP_WRITE_MESSAGE_METHOD,
             json!({"message": AppExit::type_path(), "value": "Success"}),
         )?;
         return Some(format!(
-            "{} named entities, {transforms} transforms, {roots} roots\nScratch exit: {:?}",
+            "{} named entities, {} transforms, {roots} roots\nBase: {before} -> {after}\nScratch exit: {:?}",
             all.len(),
+            transforms.len(),
             app.should_exit()?
         ));
     }
@@ -242,8 +267,14 @@ pub(super) fn run(id: &str) -> Option<String> {
             .add_plugins(RemotePlugin::default());
         app.update(); // PreStartup creates the BRP mailbox.
     }
+    let transport = if id == "client" && cfg!(not(target_arch = "wasm32")) {
+        app.insert_resource(Client);
+        "private loopback HTTP"
+    } else {
+        "in-memory"
+    };
     let result = example(&mut app).unwrap_or_else(|| "Scratch request failed".to_owned());
-    Some(format!("Bevy Remote Protocol (in-memory, no network)\n{result}"))
+    Some(format!("Bevy Remote Protocol ({transport})\n{result}"))
 }
 
 #[cfg(test)]
@@ -258,6 +289,9 @@ mod tests {
             "{client}"
         );
         assert!(client.contains("Scratch exit: Success"), "{client}");
+        assert!(client.contains(" -> [7.0,"), "{client}");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(client.contains("private loopback HTTP"));
         let server = run("server").unwrap();
         assert!(server.contains(" -> [7.0,"), "{server}");
         assert!(server.contains("After marker removal: 0 cubes"), "{server}");
