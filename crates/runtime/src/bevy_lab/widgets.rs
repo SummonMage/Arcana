@@ -22,6 +22,8 @@ const HOVER: Color = Color::srgb(0.21, 0.39, 0.55);
 const ACTIVE: Color = Color::srgb(0.02, 0.45, 0.42);
 const FOCUS: Color = Color::srgb(1.0, 0.76, 0.35);
 
+mod dock;
+
 pub(super) fn plugin(app: &mut App) {
     // DefaultPlugins provides focus dispatch and the headless widget plugins in both clients.
     if !app.is_plugin_added::<TabNavigationPlugin>() {
@@ -31,6 +33,7 @@ pub(super) fn plugin(app: &mut App) {
         app.add_plugins(DirectionalNavigationPlugin);
     }
     app.add_systems(Update, (paint, show_slider, show_tab, update_routes))
+        .add_systems(Update, dock::update)
         .add_systems(
             Update,
             toggle_widgets.before(paint).run_if(resource_exists::<ButtonInput<KeyCode>>),
@@ -57,9 +60,9 @@ pub(super) fn spawn(id: &str, root: Entity, commands: &mut Commands) -> bool {
         "drag_to_scroll" => |c, p| scroll(c, p, false),
         "scrollbars" => |c, p| scroll(c, p, true),
         "headless_tree" => tree,
-        "headless_split_pane" => |c, p| panes(c, p, false),
-        "headless_tabs" => |c, p| tabs(c, p, &["Home", "Edit", "View"], false),
-        "dock" => |c, p| panes(c, p, true),
+        "headless_split_pane" => panes,
+        "headless_tabs" => |c, p| tabs(c, p, &["Home", "Edit", "View"], false, 0),
+        "dock" => dock::spawn,
         "standard_widgets" => |c, p| controls(c, p, false),
         "standard_widgets_observers" => |c, p| controls(c, p, true),
         "tab_navigation" => tab_order,
@@ -882,7 +885,7 @@ fn tree(c: &mut Commands, p: Entity) {
     }
 }
 
-fn panes(c: &mut Commands, p: Entity, dock: bool) {
+fn panes(c: &mut Commands, p: Entity) {
     let container = c.spawn((ChildOf(p), Node {
         width: percent(96),
         max_width: px(760),
@@ -912,55 +915,28 @@ fn panes(c: &mut Commands, p: Entity, dock: bool) {
             }
         });
     let right = c.spawn((ChildOf(container), Node { flex_grow: 1., flex_basis: px(0), ..pane }, BackgroundColor(Color::srgb(0.08, 0.14, 0.22)))).id();
-    if dock {
-        tabs(c, left, &["Scene", "Assets"], true);
-        tabs(c, right, &["Inspector", "Log"], true);
-    } else {
-        text(c, left, "Left pane");
-        text(c, right, "Right pane");
-    }
+    text(c, left, "Left pane");
+    text(c, right, "Right pane");
 }
 
 #[derive(Component)]
 struct Pages {
     body: Entity,
-    dock: bool,
 }
 
 #[derive(Component)]
 struct Page(&'static str);
 
-fn tabs(c: &mut Commands, p: Entity, titles: &[&'static str], dock: bool) {
+fn tabs(c: &mut Commands, p: Entity, titles: &[&'static str], dock: bool, active: usize) {
     let list = row(c, p);
     let body = text(c, p, "");
     c.entity(list)
-        .insert((widgets::TabList::default(), Pages { body, dock }))
+        .insert((widgets::TabList::default(), Pages { body }))
         .observe(widgets::tablist_self_update);
-    if dock {
-        c.entity(p).observe(move |on: On<PointerDragDrop>,
-                                  pages: Query<&ChildOf, With<Page>>,
-                                  strips: Query<&Pages>,
-                                  children: Query<&Children>,
-                                  mut selected: Query<&mut widgets::SelectedTab>,
-                                  mut commands: Commands| {
-            let Ok(parent) = pages.get(on.dropped) else { return };
-            let from = parent.parent();
-            if from == list || !strips.get(from).is_ok_and(|s| s.dock) {
-                return;
-            }
-            if let Ok([mut source, mut dest]) = selected.get_many_mut([from, list]) {
-                if source.0 == Some(on.dropped) {
-                    source.0 = children.get(from).ok().and_then(|items| items.iter().find(|&child| child != on.dropped));
-                }
-                dest.0 = Some(on.dropped);
-                commands.entity(on.dropped).insert(ChildOf(list));
-            }
-        });
-    }
     for (i, &title) in titles.iter().enumerate() {
         let tab = control(c, list, title);
         c.entity(tab).insert((widgets::Tab, Page(title)));
-        if i == 0 {
+        if i == active {
             c.entity(list).insert(widgets::SelectedTab(Some(tab)));
             if !dock {
                 c.entity(tab).insert(AutoFocus);
@@ -977,6 +953,10 @@ fn show_tab(
     for (pages, selected) in &lists {
         let body = match selected.0.and_then(|e| tabs.get(e).ok()).map(|page| page.0) {
             Some("Scene") => "Camera   /   Cube   /   Light",
+            Some("Layers") => "World   /   UI",
+            Some("Viewport") => "Scene viewport",
+            Some("Preview") => "Preview",
+            Some("Note") => "New note",
             Some("Inspector") => "Transform   /   0, 0, 0",
             Some("Assets") => "Meshes   /   Materials",
             Some("Log") => "Scene loaded",

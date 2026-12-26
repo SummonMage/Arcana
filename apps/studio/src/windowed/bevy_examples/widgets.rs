@@ -9,7 +9,7 @@ pub(super) fn starter(id: &str) -> Option<serde_json::Value> {
         "headless_tree" => "Expand folders and select entries in the scene tree.",
         "headless_split_pane" => "Drag the divider to resize the two panes.",
         "headless_tabs" => "Switch tabs by clicking or using the arrow keys.",
-        "dock" => "Drag tabs between docks or resize them with the divider.",
+        "dock" => "Drop tabs at an edge to split or center to merge. Drag dividers. N note, S split, W close, R reset.",
         "standard_widgets" => "Choose Drag, Step or Snap for slider track clicks. D toggles all controls.",
         "standard_widgets_observers" => "Click the button or checkbox, or drag the slider to see events. D toggles all controls.",
         "tab_navigation" => "Use Tab and Shift+Tab to cycle past a disabled control.",
