@@ -1,13 +1,11 @@
-//! Closed, in-memory JSON-RPC examples. Only the fixtures below can issue calls.
+//! In-memory BRP examples. No HTTP listener or access to the host world.
+pub(super) mod button;
+mod integration;
+pub(super) mod live;
 use std::time::Duration;
 
 use bevy::{
     camera::NormalizedRenderTarget,
-    input::{
-        keyboard::{Key, KeyboardInput},
-        ButtonState,
-    },
-    input_focus::{FocusCause, FocusedInput, InputFocus},
     picking::{
         backend::HitData,
         events::{Pointer, PointerClick, PointerPress, PointerRelease},
@@ -15,7 +13,6 @@ use bevy::{
     },
     prelude::*,
     reflect::TypePath,
-    ui_widgets::{Activate, Button, ButtonPlugin},
 };
 use bevy_remote::{
     builtin_methods::{
@@ -30,58 +27,9 @@ use serde_json::{json, Value};
 #[reflect(Component)]
 struct Cube;
 
+#[cfg(test)]
 #[derive(Resource, Default)]
 struct Activations(u32);
-
-// Only the button fixtures use these local input commands.
-fn request(app: &mut App, id: u32, method: &str, params: Value) -> Option<Value> {
-    let bytes = serde_json::to_vec(&json!({
-        "jsonrpc": "2.0", "id": id, "method": method, "params": params
-    }))
-    .ok()?;
-    let req: Value = serde_json::from_slice(&bytes).ok()?;
-    let world = app.world_mut();
-    let params = &req["params"];
-    let result = match req["method"].as_str()? {
-        "input.click" => {
-            let button = world
-                .query_filtered::<Entity, With<Button>>()
-                .single(world)
-                .ok()?;
-            click(world, button);
-            Value::Null
-        }
-        "input.key" if params["key_code"] == "Space" => {
-            let entity = world
-                .query_filtered::<Entity, With<Button>>()
-                .single(world)
-                .ok()?;
-            let mut focus = world.resource_mut::<InputFocus>();
-            focus.set(entity, FocusCause::Navigated);
-            let target = focus.get()?;
-            let window = world.spawn_empty().id();
-            let key = KeyboardInput {
-                key_code: KeyCode::Space,
-                logical_key: Key::Space,
-                state: ButtonState::Pressed,
-                text: None,
-                repeat: false,
-                window,
-            };
-            world.trigger(FocusedInput::new(target, key, window));
-            world.flush();
-            Value::Null
-        }
-        "world.get_resources" => json!({"activations": world.get_resource::<Activations>()?.0}),
-        _ => return None,
-    };
-    let bytes = serde_json::to_vec(&json!({
-        "jsonrpc": "2.0", "id": req["id"], "result": result
-    }))
-    .ok()?;
-    let mut response: Value = serde_json::from_slice(&bytes).ok()?;
-    (response["jsonrpc"] == "2.0" && response["id"] == id).then(|| response["result"].take())
-}
 
 fn click(world: &mut World, entity: Entity) {
     let pointer = Pointer::new(
@@ -119,29 +67,6 @@ fn click(world: &mut World, entity: Entity) {
         hit,
     });
     world.flush();
-}
-
-fn buttons(app: &mut App, keyboard: bool) -> Option<String> {
-    app.add_plugins(ButtonPlugin)
-        .init_resource::<InputFocus>()
-        .init_resource::<Activations>();
-    app.world_mut()
-        .spawn((Button, Node::default()))
-        .observe(|_: On<Activate>, mut count: ResMut<Activations>| count.0 += 1);
-    app.update();
-    request(app, 1, "input.click", json!({}))?;
-    let clicks = request(app, 2, "world.get_resources", json!({}))?["activations"].as_u64()?;
-    if !keyboard {
-        return Some(format!(
-            "Pointer press + click + release: {clicks} activation(s)"
-        ));
-    }
-    request(app, 3, "input.key", json!({"key_code":"Space"}))?;
-    let total = request(app, 4, "world.get_resources", json!({}))?["activations"].as_u64()?;
-    let passed = clicks == 1 && total == 2;
-    Some(format!(
-        "Activations after click: {clicks}; after Space: {total}\nCheck passed: {passed}"
-    ))
 }
 
 // A one-shot transport for the scratch app's BRP mailbox. No HTTP plugin or
@@ -303,15 +228,12 @@ pub(super) fn run(id: &str) -> Option<String> {
     let example: fn(&mut App) -> Option<String> = match id {
         "client" => |app| hierarchy(app, false),
         "server" => server,
-        "app_under_test" => |app| buttons(app, false),
-        "integration_test" => |app| buttons(app, true),
+        "integration_test" => integration::run,
         "remote_inspector" => |app| hierarchy(app, true),
         _ => return None,
     };
     let mut app = App::new();
-    let protocol = if matches!(id, "app_under_test" | "integration_test") {
-        "Local JSON-RPC subset (no network or BRP plugin)"
-    } else {
+    if id != "integration_test" {
         app.register_type::<Transform>()
             .register_type::<Name>()
             .register_type::<ChildOf>()
@@ -319,10 +241,9 @@ pub(super) fn run(id: &str) -> Option<String> {
             .register_type::<AppExit>()
             .add_plugins(RemotePlugin::default());
         app.update(); // PreStartup creates the BRP mailbox.
-        "Bevy Remote Protocol (in-memory, no network)"
-    };
+    }
     let result = example(&mut app).unwrap_or_else(|| "Scratch request failed".to_owned());
-    Some(format!("{protocol}\n{result}"))
+    Some(format!("Bevy Remote Protocol (in-memory, no network)\n{result}"))
 }
 
 #[cfg(test)]
