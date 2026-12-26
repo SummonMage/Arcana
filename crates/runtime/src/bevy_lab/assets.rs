@@ -1,9 +1,11 @@
 //! Interactive image and local file demos plus isolated scratch sources.
 pub(super) mod alter;
 pub(super) mod compound;
+pub(super) mod geometry;
 mod process;
 pub(super) mod reload;
 pub(super) mod saving;
+pub(super) mod sampling;
 use bevy::{
     asset::{
         handle_internal_asset_events,

@@ -91,6 +91,8 @@ pub fn plugin(app: &mut App) {
     tasks::plugin(app);
     assets::alter::plugin(app);
     assets::compound::plugin(app);
+    assets::geometry::plugin(app);
+    assets::sampling::plugin(app);
     assets::reload::plugin(app);
     assets::saving::plugin(app);
     remote::button::plugin(app);
@@ -144,6 +146,8 @@ fn visual(id: &str, root: Entity, commands: &mut Commands) -> bool {
         || tasks::spawn(id, root, commands)
         || assets::alter::spawn(id, root, commands)
         || assets::compound::spawn(id, root, commands)
+        || assets::geometry::spawn(id, root, commands)
+        || assets::sampling::spawn(id, root, commands)
         || assets::reload::spawn(id, root, commands)
         || assets::saving::spawn(id, root, commands)
         || remote::button::spawn(id, root, commands)
